@@ -1,0 +1,7 @@
+/build/
+/target/
+*.exe
+*.exe.built
+*.pdb
+*.obj
+*.str.tmp

@@ -1,0 +1,104 @@
+use engine.render
+use kit.math.linalg as v
+use engine.clock
+use engine.host
+use kit.window.run
+use flight
+use game
+
+test "nearest triangle wins regardless of submission order" {
+    var r = render.Renderer {}
+    assert(r.resize(64, 64))
+    defer r.destroy()
+    loop i in 0..2 {
+        r.begin(render.Camera {}, 0)
+        loop j in 0..2 {
+            let near = i == j
+            let z = if near { 2.0 } else { 4.0 }
+            let color: u32 = if near { 1 as u32 } else { 2 as u32 }
+            r.triangle(v.vec3(-1.0,-1.0,z), v.vec3(1.0,-1.0,z), v.vec3(0.0,1.0,z), color)
+        }
+        assert(r.color.pixels.row(32)[32] == 1)
+    }
+}
+
+test "near clipping keeps visible portions and rejects geometry behind the eye" {
+    var r = render.Renderer {}
+    assert(r.resize(64, 64))
+    defer r.destroy()
+    let a = v.vec3(-1.0, -1.0, 2.0)
+    let b = v.vec3(1.0, -1.0, 2.0)
+    let c = v.vec3(0.0, 1.0, -0.5)
+    r.begin(render.Camera {}, 0)
+    r.triangle(a, b, c, 7)
+    assert(r.color.pixels.row(32)[32] == 7)
+    r.begin(render.Camera {}, 0)
+    r.triangle(c, v.vec3(1.0, 1.0, -0.5), v.vec3(0.0, -1.0, 2.0), 4)
+    assert(r.color.pixels.row(32)[32] == 4)
+    r.begin(render.Camera {}, 0)
+    r.triangle(c, v.vec3(-1.0, -1.0, -0.5), v.vec3(1.0, -1.0, -0.5), 8)
+    r.triangle(a, a, b, 3)
+    assert(r.color.pixels.row(32)[32] == 0)
+    assert(!r.resize(-1, 90))
+    assert(r.color.pixels.width == 64)
+}
+
+test "fixed step carries fractions and limits stalls" {
+    var timer = clock.Clock {}
+    assert(timer.advance(clock.STEP * 0.5) == 0)
+    assert(timer.advance(clock.STEP * 0.5) == 1)
+    assert(timer.advance(5.0) == 12)
+}
+
+test "all eight gates are reachable with keyboard controls" {
+    var g = flight.Flight {}
+    g.toggle()
+    loop i in 0..2400 {
+        if g.finished() { break }
+        let diff = flight.gate(g.passed).sub(g.pos)
+        let x = if diff.x > 0.0 { 1.0 } else { -1.0 }
+        let y = if diff.y > 0.0 { 1.0 } else { -1.0 }
+        g.tick(x, y)
+    }
+    assert(g.finished())
+    assert(g.score == 8)
+    assert(!g.active)
+    g.toggle()
+    assert(g.active && g.passed == 0 && g.score == 0 && g.pos.z == 0.0)
+}
+
+test "a miss advances the course once and a pause freezes simulation" {
+    var g = flight.Flight {}
+    g.toggle()
+    loop i in 0..150 { g.tick(1.0, 0.0) }
+    assert(g.score == 0 && g.passed == 1)
+    let z = g.pos.z
+    g.toggle()
+    g.tick(0.0, 1.0)
+    assert(g.pos.z == z)
+}
+
+test "hidden Win32 host draws, resizes, pauses on lost focus and quits" {
+    var sky = game.Skytrail {}
+    var h = host.Host { game: &sky, config: run.WindowConfig { visible: false } }
+    defer h.renderer.destroy()
+    let app = run.App.new() catch { panic("window setup failed") }
+    defer app.destroy()
+    var cx = run.Context { app: app, flow: run.ControlFlow.Poll, exit: false,
+        close_on_request: true, exit_when_no_windows: true, frame: 0, dt: 0.05, time: 0.0 }
+    h.ready(&cx)
+    assert(!h.failed && h.id != 0)
+    h.frame(&cx)
+    assert(h.renderer.color.pixels.row(0)[0] != 0)
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.Resized(960, 540) })
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.KeyDown(run.SPACE, 0, false) })
+    h.frame(&cx)
+    assert(h.renderer.color.pixels.width == 800)
+    assert(sky.flight.pos.z == 0.0)
+    h.frame(&cx)
+    assert(sky.flight.pos.z > 0.0)
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.Focused(false) })
+    assert(!sky.flight.active)
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.KeyDown(run.ESCAPE, 0, false) })
+    assert(cx.exit)
+}

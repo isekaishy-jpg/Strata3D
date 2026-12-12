@@ -1,0 +1,170 @@
+// Camera space: +x right, +y up, +z forward.
+use kit.math.linalg as v
+use kit.pixelbuffer.buffer
+use std.mem
+
+up type Camera = {
+    eye: v.Vec3 = v.Vec3 {},
+    right: v.Vec3 = v.Vec3 { x: 1.0 },
+    vertical: v.Vec3 = v.Vec3 { y: 1.0 },
+    forward: v.Vec3 = v.Vec3 { z: 1.0 },
+    focal: f64 = 1.0, // focal length in units of image height
+    near: f64 = 0.2,
+}
+
+up fn look_at(eye: v.Vec3, target: v.Vec3, focal: f64) -> Camera {
+    let dir = target.sub(eye).normalize()
+    let axis = if dir.y > 0.999 || dir.y < -0.999 { v.vec3(0.0, 0.0, 1.0) } else { v.vec3(0.0, 1.0, 0.0) }
+    let side = axis.cross(dir).normalize()
+    return Camera { eye: eye, right: side, vertical: dir.cross(side), forward: dir, focal: focal }
+}
+
+up fn Camera.view(c: *Camera, point: v.Vec3) -> v.Vec3 {
+    let d = point.sub(c.eye)
+    return v.vec3(d.dot(c.right), d.dot(c.vertical), d.dot(c.forward))
+}
+
+up type Renderer = {
+    color: buffer.PixelBuffer = buffer.PixelBuffer {},
+    depth: ?*f64 = null,
+    camera: Camera = Camera {},
+}
+
+up fn Renderer.resize(r: *Renderer, w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 { return false }
+    if w == r.color.pixels.width && h == r.color.pixels.height { return true }
+    if !r.color.resize(w, h) { return false }
+    mem.heap_free(r.depth as ?*u8)
+    r.depth = mem.heap_alloc(w as u64 * h as u64 * 8) as *f64
+    return true
+}
+
+up fn Renderer.destroy(r: *Renderer) {
+    r.color.destroy()
+    mem.heap_free(r.depth as ?*u8)
+    r.depth = null
+}
+
+up fn Renderer.begin(r: *Renderer, cam: Camera, clear: u32) {
+    let z = r.depth
+    if z == null { panic("resize renderer before drawing") }
+    r.camera = cam
+    r.color.pixels.clear(clear)
+    let count = r.color.pixels.width as i64 * r.color.pixels.height as i64
+    loop i in 0..count { z[i] = 0.0 }
+}
+
+// Screen x/y plus reciprocal depth, which interpolates linearly in screen space.
+fn project(r: *Renderer, p: v.Vec3) -> v.Vec3 {
+    let h = r.color.pixels.height as f64
+    let scale = h * r.camera.focal / p.z
+    return v.vec3(r.color.pixels.width as f64 * 0.5 + p.x * scale, h * 0.5 - p.y * scale, 1.0 / p.z)
+}
+
+// Project a world point for HUD markers. The caller handles screen bounds.
+up fn Renderer.screen(r: *Renderer, world: v.Vec3) -> ?v.Vec3 {
+    let p = r.camera.view(world)
+    if p.z < r.camera.near { return null }
+    return project(r, p)
+}
+
+fn min(a: f64, b: f64) -> f64 { return if a < b { a } else { b } }
+fn max(a: f64, b: f64) -> f64 { return if a > b { a } else { b } }
+
+fn raster(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, ink: u32) {
+    let a = project(r, p)
+    let b = project(r, q)
+    let c = project(r, s)
+    let width = r.color.pixels.width as i64
+    let height = r.color.pixels.height as i64
+    let x0 = max(0.0, min(a.x, min(b.x, c.x))) as i64
+    let x1 = min(width as f64, max(a.x, max(b.x, c.x)) + 1.0) as i64
+    let y0 = max(0.0, min(a.y, min(b.y, c.y))) as i64
+    let y1 = min(height as f64, max(a.y, max(b.y, c.y)) + 1.0) as i64
+    if x0 >= x1 || y0 >= y1 { return }
+    let bx = b.x - a.x
+    let by = b.y - a.y
+    let cx = c.x - a.x
+    let cy = c.y - a.y
+    let area = bx * cy - by * cx
+    if area > -0.000001 && area < 0.000001 { return }
+    let ux = cy / area
+    let uy = -cx / area
+    let vx = -by / area
+    let vy = bx / area
+    let pixels = r.color.pixels.data_of()
+    let z = r.depth
+    if z == null { return }
+    loop y in y0..y1 {
+        let dx = x0 as f64 + 0.5 - a.x
+        let dy = y as f64 + 0.5 - a.y
+        var u = dx * ux + dy * uy
+        var w = dx * vx + dy * vy
+        var i = y * width + x0
+        loop x in x0..x1 {
+            if u >= -0.00000001 && w >= -0.00000001 && u + w <= 1.00000001 {
+                let depth = a.z + u * (b.z - a.z) + w * (c.z - a.z)
+                if depth > z[i] {
+                    pixels[i] = ink
+                    z[i] = depth
+                }
+            }
+            u += ux
+            w += vx
+            i += 1
+        }
+    }
+}
+
+fn cut(a: v.Vec3, b: v.Vec3, near: f64) -> v.Vec3 {
+    return a.lerp(b, (near - a.z) / (b.z - a.z))
+}
+
+// Rotate the triangle so a is the single vertex on one side of the plane.
+fn clip(r: *Renderer, a: v.Vec3, b: v.Vec3, c: v.Vec3, ink: u32) {
+    let near = r.camera.near
+    let ab = cut(a, b, near)
+    let ac = cut(a, c, near)
+    if a.z >= near {
+        raster(r, a, ab, ac, ink)
+    } else {
+        raster(r, ab, b, c, ink)
+        raster(r, ab, c, ac, ink)
+    }
+}
+
+up fn Renderer.triangle(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, ink: u32) {
+    let a = r.camera.view(p)
+    let b = r.camera.view(q)
+    let c = r.camera.view(s)
+    let x = a.z >= r.camera.near
+    let y = b.z >= r.camera.near
+    let z = c.z >= r.camera.near
+    if x && y && z { raster(r, a, b, c, ink) } else if x || y || z {
+        if x == y { clip(r, c, a, b, ink) } else if x == z { clip(r, b, c, a, ink) } else { clip(r, a, b, c, ink) }
+    }
+}
+
+up fn Renderer.quad(r: *Renderer, a: v.Vec3, b: v.Vec3, c: v.Vec3, d: v.Vec3, ink: u32) {
+    r.triangle(a, b, c, ink)
+    r.triangle(a, c, d, ink)
+}
+
+up type Transform = {
+    position: v.Vec3 = v.Vec3 {},
+    right: v.Vec3 = v.Vec3 { x: 1.0 },
+    vertical: v.Vec3 = v.Vec3 { y: 1.0 },
+    forward: v.Vec3 = v.Vec3 { z: 1.0 },
+}
+
+up fn Transform.point(t: *Transform, p: v.Vec3) -> v.Vec3 {
+    return t.position.add(t.right.scale(p.x)).add(t.vertical.scale(p.y)).add(t.forward.scale(p.z))
+}
+
+up type Face = { a: i64, b: i64, c: i64, color: u32 }
+
+up fn Renderer.mesh(r: *Renderer, t: *Transform, vertices: []v.Vec3, faces: []Face) {
+    loop f in faces {
+        r.triangle(t.point(vertices[f.a]), t.point(vertices[f.b]), t.point(vertices[f.c]), f.color)
+    }
+}

@@ -1,0 +1,12 @@
+use kit.window.run
+use engine.host
+use game
+
+up fn main() -> i64 {
+    var sky = game.Skytrail {}
+    return host.play(&sky, run.WindowConfig {
+        title: "Skytrail  /  Strata3D",
+        width: 1120, height: 630,
+        min_width: 480, min_height: 270,
+    })
+}

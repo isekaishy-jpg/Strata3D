@@ -1,0 +1,35 @@
+use kit.window.run
+use engine.render
+use flight
+use scene
+
+up type Skytrail = { flight: flight.Flight = flight.Flight {} }
+
+up fn Skytrail.running(self: *Skytrail) -> bool { return self.flight.active }
+
+up fn Skytrail.event(self: *Skytrail, ev: run.Event) {
+    match ev.kind {
+        run.EventKind.KeyDown(key, scan, repeat) => {
+            if !repeat && key == run.SPACE { self.flight.toggle() }
+            if !repeat && key == run.R { self.flight = flight.Flight {} }
+        }
+        run.EventKind.Focused(focus) => {
+            if !focus { self.flight.active = false }
+        }
+        _ => {}
+    }
+}
+
+up fn Skytrail.update(self: *Skytrail, app: *run.App) {
+    var x = 0.0
+    var y = 0.0
+    if app.key_down(run.A) || app.key_down(run.ARROW_LEFT) { x -= 1.0 }
+    if app.key_down(run.D) || app.key_down(run.ARROW_RIGHT) { x += 1.0 }
+    if app.key_down(run.W) || app.key_down(run.ARROW_UP) { y += 1.0 }
+    if app.key_down(run.S) || app.key_down(run.ARROW_DOWN) { y -= 1.0 }
+    self.flight.tick(x, y)
+}
+
+up fn Skytrail.draw(self: *Skytrail, renderer: *render.Renderer) {
+    scene.draw(renderer, &self.flight)
+}

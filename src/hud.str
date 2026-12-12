@@ -1,0 +1,101 @@
+use kit.pixelbuffer.buffer
+use flight
+
+// Five columns per glyph, low bit at the top.
+fn glyph(c: u8) -> u64 {
+    match c {
+        65 => { return 0x7e0909097e }
+        66 => { return 0x364949497f }
+        67 => { return 0x224141413e }
+        68 => { return 0x1c2241417f }
+        69 => { return 0x414949497f }
+        70 => { return 0x010909097f }
+        71 => { return 0x7a4941413e }
+        72 => { return 0x7f0808087f }
+        73 => { return 0x00417f4100 }
+        74 => { return 0x013f414120 }
+        75 => { return 0x412214087f }
+        76 => { return 0x404040407f }
+        77 => { return 0x7f020c027f }
+        78 => { return 0x7f1008047f }
+        79 => { return 0x3e4141413e }
+        80 => { return 0x060909097f }
+        81 => { return 0x5e2151413e }
+        82 => { return 0x462919097f }
+        83 => { return 0x3149494946 }
+        84 => { return 0x01017f0101 }
+        85 => { return 0x3f4040403f }
+        86 => { return 0x1f2040201f }
+        87 => { return 0x3f4038403f }
+        88 => { return 0x6314081463 }
+        89 => { return 0x0304780403 }
+        90 => { return 0x4345495161 }
+        48 => { return 0x3e4549513e }
+        49 => { return 0x00407f4200 }
+        50 => { return 0x4649516142 }
+        51 => { return 0x3649494122 }
+        52 => { return 0x107f121418 }
+        53 => { return 0x3945454547 }
+        54 => { return 0x3049494a3c }
+        55 => { return 0x0305097101 }
+        56 => { return 0x3649494936 }
+        57 => { return 0x1e29494906 }
+        47 => { return 0x0204081020 }
+        _ => { return 0 }
+    }
+}
+
+fn text(p: *buffer.Pixels, x: i32, y: i32, scale: i32, s: str, color: u32) {
+    loop i in 0..s.len {
+        let bits = glyph(s[i])
+        loop a in 0..5 {
+            loop b in 0..7 {
+                if ((bits >> (a * 8 + b)) & 1) != 0 {
+                    let left = x + (i as i32 * 6 + a as i32) * scale
+                    let top = y + b as i32 * scale
+                    p.fill_rect(left, top, left + scale, top + scale, color)
+                }
+            }
+        }
+    }
+}
+
+fn label(p: *buffer.Pixels, y: i32, size: i32, s: str, ink: u32) {
+    let x = (p.width - (s.len as i32 * 6 - 1) * size) / 2
+    text(p, x + 1, y + 2, size, s, 0x302239)
+    text(p, x, y, size, s, ink)
+}
+
+up fn draw(p: *buffer.Pixels, g: *flight.Flight) {
+    let mid = p.width / 2
+    let h = p.height
+    let digits = "012345678"
+    p.fill_rect(17, 16, 21, 31, 0xff7948)
+    text(p, 29, 19, 2, "SKYTRAIL", 0x322542)
+    text(p, 28, 17, 2, "SKYTRAIL", 0xffefd1)
+    let x = p.width - 143
+    loop i in 0..flight.TOTAL {
+        let left = x + i as i32 * 16
+        var color: u32 = 0x554468
+        if i < g.passed {
+            color = if g.collected[i] { 0xffdc64 as u32 } else { 0xe77775 as u32 }
+        } else if i == g.passed { color = 0xfff7de }
+        p.fill_rect(left, 20, left + 12, 26, color)
+    }
+    if g.finished() {
+        label(p, 62, 4, "FLIGHT COMPLETE", 0xfff2cc)
+        text(p, mid - 25, 103, 3, digits[g.score..(g.score+1)], 0x322542)
+        text(p, mid - 7, 103, 3, "/8", 0x322542)
+        text(p, mid - 26, 101, 3, digits[g.score..(g.score+1)], 0xffe75c)
+        text(p, mid - 8, 101, 3, "/8", 0xffe75c)
+        label(p, h - 42, 2, "SPACE TO FLY AGAIN", 0xfff7da)
+    } else if !g.active {
+        let action = if g.pos.z > 0.0 { "SPACE TO RESUME" } else { "SPACE TO FLY" }
+        p.fill_rect(mid - 115, h - 65, mid + 115, h - 32, 0x241e3b)
+        p.fill_rect(mid - 115, h - 65, mid - 111, h - 32, 0xffb142)
+        label(p, h - 56, 2, action, 0xffea9f)
+        label(p, h - 23, 1, "WASD OR ARROWS   /   FLY THROUGH THE RINGS", 0xffffff)
+    } else if g.flash > 0.0 && g.passed > 0 {
+        if g.collected[g.passed - 1] { label(p, 48, 2, "PERFECT", 0xffec72) } else { label(p, 48, 2, "MISSED", 0xffc5ae) }
+    }
+}
