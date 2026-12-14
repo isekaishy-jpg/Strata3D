@@ -689,7 +689,7 @@ test "a shared rigid world: walking into a loose box pushes it, backing away doe
     flat(&quiet)
     quiet.share(0, 1)
     quiet.rigid_mode = scene.Rigid.Shared
-    quiet.push = false
+    quiet.pushing = false
     let still = quiet.rigid.add_box(phys.BodyKind.Dynamic, v.vec3(0.0,0.4,1.2), world.quat_identity(), v.vec3(0.4,0.4,0.4),
         5.0, world.INVALID_ENTITY)
     var d = ch.Character {}
@@ -923,4 +923,97 @@ test "the options panel cycles values under real clicks and closes on Done or Es
     assert(!click_at(&m, &o, done) && !m.open)
     m.show()
     assert(!m.route(&o, run.Event { window: 1, mods: 0, kind: run.EventKind.KeyDown(run.ESCAPE, 0, false) }) && !m.open)
+}
+
+// ---- The physics kit's own coupling: pushes and support on loose rigid bodies -------------
+
+fn shared_box(sc: *scene.Scene, at: v.Vec3, half: v.Vec3, mass: f64) -> i32 {
+    return sc.rigid.add_box(phys.BodyKind.Dynamic, at, world.quat_identity(), half, mass, world.INVALID_ENTITY)
+}
+
+test "loose rigid bodies reach the controller with their mass; fixed ones without" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    sc.rigid_mode = scene.Rigid.Shared
+    _ = sc.rigid.add_box(phys.BodyKind.Static, v.vec3(5.0,0.5,0.0), world.quat_identity(), v.vec3(0.5,0.5,0.5), 0.0, world.INVALID_ENTITY)
+    _ = shared_box(&sc, v.vec3(-5.0,0.5,0.0), v.vec3(0.5,0.5,0.5), 8.0)
+    sc.begin(1.0/120.0)
+    let cols = sc.colliders()
+    assert(cols.len == 3 && cols[1].inv_mass == 0.0 && math.abs_f64(cols[2].inv_mass - 1.0/8.0) < 1e-12)
+}
+
+test "a push moves a loose box by exactly the impulse the controller records" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    sc.share(0, 1)
+    sc.rigid_mode = scene.Rigid.Shared
+    sc.rigid.gravity = v.Vec3 {}
+    let box = shared_box(&sc, v.vec3(0.0,0.45,1.4), v.vec3(0.4,0.4,0.4), 10.0)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,0.0), movement.walker())
+    let dt = 1.0/120.0
+    var pushed = 0
+    loop t in 0..90 {
+        let before = sc.rigid.bodies.ptr[box as i64].linear_vel
+        c.drive(intent.Intent { move_z: 1.0 }, 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        // What the kit recorded this tick, applied by the scene at the contact.
+        var total = v.Vec3 {}
+        loop k in 0..c.walk.push_count as i64 { total = total.add(c.walk.pushes[k].impulse) }
+        let after = sc.rigid.bodies.ptr[box as i64].linear_vel
+        assert(near(after.sub(before), total.scale(1.0/10.0), 1e-9))
+        if c.walk.push_count > 0 { pushed += 1 assert(total.z > 0.0) }
+        sc.end(dt)
+    }
+    // At walking speed the first contact is one inelastic collision: the box is knocked ahead.
+    assert(pushed >= 1 && sc.rigid.bodies.ptr[box as i64].position.z > 3.0)
+    // Capping the push force moves it less.
+    var capped = scene.Scene.new()
+    defer capped.free()
+    flat(&capped)
+    capped.share(0, 1)
+    capped.rigid_mode = scene.Rigid.Shared
+    capped.rigid.gravity = v.Vec3 {}
+    let other = shared_box(&capped, v.vec3(0.0,0.45,1.4), v.vec3(0.4,0.4,0.4), 10.0)
+    var weak = ch.Character {}
+    var tuning = movement.walker()
+    tuning.max_push_force = 30.0
+    weak.spawn(v.vec3(0.0,0.0,0.0), tuning)
+    loop t in 0..90 {
+        weak.drive(intent.Intent { move_z: 1.0 }, 0.0, 0.0)
+        capped.begin(dt)
+        weak.tick(&capped, dt)
+        loop k in 0..weak.walk.push_count as i64 { assert(weak.walk.pushes[k].impulse.length() <= 30.0*dt + 1e-9) }
+        capped.end(dt)
+    }
+    // Capped, it takes many smaller pushes instead and goes less far.
+    assert(capped.rigid.bodies.ptr[other as i64].position.z < sc.rigid.bodies.ptr[box as i64].position.z)
+    assert(capped.rigid.bodies.ptr[other as i64].position.z > 1.45)
+}
+
+test "a loose platform feels the weight of a character standing on it" {
+    let dt = 1.0/120.0
+    var sinks: [2]f64 = [0.0; 2]
+    loop run in 0..2 {
+        var sc = scene.Scene.new()
+        defer sc.free()
+        sc.rigid_mode = scene.Rigid.Shared
+        sc.rigid.gravity = v.Vec3 {}
+        sc.support = run == 0
+        let deck = shared_box(&sc, v.vec3(0.0,-0.2,0.0), v.vec3(2.0,0.2,2.0), 200.0)
+        var c = ch.Character {}
+        c.spawn(v.vec3(0.0,0.0,0.0), movement.walker())
+        loop t in 0..60 {
+            c.drive(intent.Intent {}, 0.0, 0.0)
+            sc.begin(dt)
+            c.tick(&sc, dt)
+            sc.end(dt)
+        }
+        sinks[run] = sc.rigid.bodies.ptr[deck as i64].linear_vel.y
+        if run == 0 { assert(c.walk.grounded) }
+    }
+    assert(sinks[0] < -0.5 && math.abs_f64(sinks[1]) < 1e-9)
 }

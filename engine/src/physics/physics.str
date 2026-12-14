@@ -1529,6 +1529,9 @@ fn pogo_proxy(b: *RigidBody) -> pworld.Body {
     }
     if moving { pb.velocity = b.linear_vel }
     pb.layer = b.layer
+    // A loose body keeps its mass, so a character controller records the pushes and the weight it
+    // puts on it (applied back by the caller). Static and kinematic bodies stay immovable.
+    if b.kind == BodyKind.Dynamic { pb.inv_mass = b.inv_mass }
     return pb
 }
 

@@ -10,12 +10,15 @@
 //!
 //! `rigid_mode` says how the rigid world takes part: `Off` (the game steps it itself, if at all),
 //! `Stepped` (stepped in `end`; characters pass through it) or `Shared` (stepped, and characters
-//! meet its bodies and push loose ones). `share` copies scene colliders into it as static boxes, for
-//! loose bodies to land on.
+//! meet its bodies). `share` copies scene colliders into it as static boxes, for loose bodies to land
+//! on. In a shared world the physics kit's own coupling moves loose bodies: the pushes a controller
+//! records (momentum-based, capped by its tuning's `max_push_force`) and the weight it puts on what it
+//! stands on are applied back as impulses.
 use kit.math.linalg as v
 use kit.physics.world as w
 use kit.physics.broadphase as bp
 use kit.physics.mesh as tm
+use kit.physics.pogo
 use kit.strata3d.physics.physics as phys
 use kit.strata3d.assets.world as entities
 use std.math
@@ -62,9 +65,10 @@ up type Scene = {
     mesh: ?*tm.TriMesh = null,
     rigid: phys.PhysicsWorld = phys.PhysicsWorld.new(),
     rigid_mode: Rigid = Rigid.Off,
-    /// Characters walking into a loose rigid body shove it (shared rigid world only).
-    push: bool = true,
-    push_impulse: f64 = 2.4,       // N·s per push, along the contact
+    /// Characters push loose rigid bodies they walk into (shared rigid world only).
+    pushing: bool = true,
+    /// Loose rigid bodies feel the weight of a character standing on them.
+    support: bool = true,
     mask: u32 = 0xffffffff,
     // This tick's colliders when a rigid world adds proxies; otherwise `bodies` is used directly.
     frame: vec.Vec[w.Body],
@@ -152,17 +156,31 @@ up fn Scene.rigid_index(s: *Scene, index: i64) -> ?i32 {
     return s.rigid.pogo_body_index(s.frame_ids.ptr[index])
 }
 
-/// Shoves the loose rigid body a character met (`hit`, from its last tick) when it was heading
-/// into it: `push_impulse` along the contact, flattened, unless the body is held or a trigger.
-up fn Scene.push_contact(s: *Scene, hit: w.ContactInfo, wish: v.Vec3) {
-    if !s.push || hit.kind != w.ContactKind.Body { return }
-    let idx = s.rigid_index(hit.index)
-    if idx == null || s.rigid.grab.is_held(idx) { return }
+// The loose rigid body behind a stable collider ID, if it can take an impulse.
+fn Scene.loose(s: *Scene, id: i64) -> ?i32 {
+    let idx = s.rigid.pogo_body_index(id)
+    if idx == null || s.rigid.grab.is_held(idx) { return null }
     let b = &s.rigid.bodies.ptr[idx as i64]
-    if b.is_trigger || b.kind != phys.BodyKind.Dynamic { return }
-    let dir = v.vec3(-hit.normal.x, 0.0, -hit.normal.z)
-    let len = dir.length()
-    if len > 1e-4 && wish.dot(dir) > 1e-4 { s.rigid.apply_impulse(idx, dir.scale(s.push_impulse / len)) }
+    if b.is_trigger || b.kind != phys.BodyKind.Dynamic { return null }
+    return idx
+}
+
+/// Applies what a controller's last tick did to loose rigid bodies: each recorded push at its
+/// contact point, and its weight on the body it stands on. Call after its tick, before `end`.
+up fn Scene.apply(s: *Scene, ctrl: *pogo.Controller) {
+    if !s.shared() { return }
+    if s.pushing {
+        loop k in 0..ctrl.push_count as i64 {
+            let p = ctrl.pushes[k]
+            let idx = s.loose(p.body_id)
+            if idx != null { s.rigid.apply_impulse_at(idx, p.impulse, p.point) }
+        }
+    }
+    let ground = ctrl.ground_id
+    if s.support && ctrl.grounded && ground != null {
+        let idx = s.loose(ground)
+        if idx != null { s.rigid.apply_impulse_at(idx, ctrl.support_impulse, ctrl.support_point) }
+    }
 }
 
 /// Sweeps `shape` from `from` with `velocity` for `dt`, sliding along what it meets: the building

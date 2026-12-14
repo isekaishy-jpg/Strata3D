@@ -214,7 +214,7 @@ fn Character.tick_walk(c: *Character, sc: *scene.Scene, dt: f64) {
     c.events.blocked = c.walk.blocked
     c.position = c.walk.center
     c.velocity = c.walk.velocity
-    if sc.rigid_mode == scene.Rigid.Shared && wish.length() > 1e-3 { sc.push_contact(c.walk.last_wall_contact, wish) }
+    sc.apply(&c.walk)
 }
 
 fn Character.tick_fly(c: *Character, sc: *scene.Scene, dt: f64) {
