@@ -1,0 +1,264 @@
+//! The game's side of sound: the bridge from `play` to the audio system, so a game gets sensible
+//! sound with a few lines. Each frame, `listen` from the director's shown pose; each tick, `character`
+//! for footsteps, landings and jumps by the surface underfoot, `physics` for rigid bodies knocking
+//! together, `machines` for hums that follow movers' speed, and `cinematic` for the cut-scene mix.
+//! `occluder` gives the audio system walls from the scene.
+use kit.math.linalg as v
+use kit.physics.world as w
+use kit.synth.sfx
+use std.math
+use std.mem
+use std.vec
+use kit.strata3d.play.scene
+use kit.strata3d.physics.physics as phys
+use kit.strata3d.play.character
+use kit.strata3d.play.follow
+use kit.strata3d.play.shot
+use kit.strata3d.audio.system
+use kit.strata3d.audio.procedural as proc
+use kit.strata3d.audio.falloff
+use kit.strata3d.audio.emitter
+use kit.strata3d.audio.mix
+
+/// What a surface sounds like when walked on or struck. `Silent` makes no sound (water, cloth).
+up type Material = | Default | Silent | Metal | Pipe | Wood | Stone | Glass | Gravel
+
+fn kind(m: Material) -> sfx.SurfaceKind {
+    return if m == Material.Metal { sfx.SurfaceKind.Metal } else if m == Material.Pipe { sfx.SurfaceKind.Pipe }
+        else if m == Material.Wood { sfx.SurfaceKind.Wood } else if m == Material.Glass { sfx.SurfaceKind.Glass }
+        else if m == Material.Gravel { sfx.SurfaceKind.Gravel } else { sfx.SurfaceKind.Stone }
+}
+
+/// A hum that follows a scene body's speed.
+up type Machine = { body: i64 = -1, top_speed: f64 = 1.0, emitter: emitter.Emitter = emitter.Emitter {} }
+
+up let MAX_MACHINES: i64 = 16
+
+up type Sound = {
+    feet: proc.Impacts = proc.Impacts {},
+    knocks: proc.Impacts = proc.Impacts {},
+    /// A cue to play for each footstep in place of the synthesized one (-1: synthesized).
+    footstep_cue: i64 = -1,
+    /// The material where nothing says otherwise (the mesh, unmarked colliders).
+    default: Material = Material.Stone,
+    /// The material of loose (dynamic) rigid bodies nothing marks: crates, barrels (`Default`: as `default`).
+    loose: Material = Material.Default,
+    stride: f64 = 0.75,          // metres between footsteps at a walk
+    min_knock: f64 = 0.6,        // m/s of velocity change before a rigid contact is heard
+    knock_gap: f64 = 0.08,       // seconds before the same body knocks again
+    walked: f64 = 0.0,
+    scene_materials: vec.Vec[Material] = vec.Vec.new[Material](&mem.heap),
+    rigid_materials: vec.Vec[Material] = vec.Vec.new[Material](&mem.heap),
+    last_knock: vec.Vec[f64] = vec.Vec.new[f64](&mem.heap),
+    machines: [16]Machine = [Machine {}; 16],
+    machine_count: i64 = 0,
+    cinematic_id: i64 = 0,
+    last_eye: v.Vec3 = v.Vec3 {},
+    placed: bool = false,
+}
+
+/// The sound of a game: footsteps and knocks from `kit.synth`'s impact synthesis, ready to play.
+up fn sound(s: *system.AudioSystem, seed: u64) -> Sound {
+    var o = Sound {}
+    o.feet = proc.impacts(s, 4, falloff.near(), seed)
+    o.knocks = proc.impacts(s, 12, falloff.gameplay(), seed +% 101)
+    return o
+}
+
+up fn Sound.free(o: *Sound) {
+    o.scene_materials.free()
+    o.rigid_materials.free()
+    o.last_knock.free()
+}
+
+fn put(list: *vec.Vec[Material], index: i64, m: Material) {
+    loop list.len <= index { list.push(Material.Default) }
+    list.ptr[index] = m
+}
+
+fn get(list: *vec.Vec[Material], index: i64) -> Material {
+    return if index >= 0 && index < list.len { list.ptr[index] } else { Material.Default }
+}
+
+/// What scene collider `index` (as `Scene.add` returned it) sounds like.
+up fn Sound.mark(o: *Sound, index: i64, m: Material) { put(&o.scene_materials, index, m) }
+
+/// What rigid body `index` (as the rigid world numbers it) sounds like.
+up fn Sound.mark_rigid(o: *Sound, index: i64, m: Material) { put(&o.rigid_materials, index, m) }
+
+fn Sound.material(o: *Sound, m: Material) -> Material { return if m == Material.Default { o.default } else { m } }
+
+// Rigid body `index`'s material: as marked, else `loose` for a dynamic body, else the default.
+fn Sound.rigid(o: *Sound, sc: *scene.Scene, index: i64) -> Material {
+    let m = get(&o.rigid_materials, index)
+    if m != Material.Default { return m }
+    if o.loose != Material.Default && index >= 0 && index < sc.rigid.bodies.len && sc.rigid.bodies.ptr[index].kind == phys.BodyKind.Dynamic { return o.loose }
+    return o.default
+}
+
+/// The material of what `sc`'s collider `index` (of this tick's `colliders()`) is.
+up fn Sound.collider_material(o: *Sound, sc: *scene.Scene, index: i64) -> Material {
+    if index >= 0 && index < sc.bodies.len { return o.material(get(&o.scene_materials, index)) }
+    let r = sc.rigid_index(index)
+    if r != null { return o.rigid(sc, r as i64) }
+    return o.default
+}
+
+/// What is underfoot at `feet`: the collider just below, else the default.
+up fn Sound.underfoot(o: *Sound, sc: *scene.Scene, feet: v.Vec3) -> Material {
+    let h = w.down(sc.colliders(), feet.add(v.vec3(0.0, 0.25, 0.0)), 0.6, 0.0, sc.mask)
+    if h == null { return o.default }
+    return o.collider_material(sc, h.index)
+}
+
+fn forward_of(p: follow.Pose) -> v.Vec3 { return follow.forward(p.yaw, p.pitch) }
+
+/// Places the listener at the director's shown pose, once a frame (`dt` since the last).
+up fn Sound.listen(o: *Sound, s: *system.AudioSystem, pose: follow.Pose, dt: f64) {
+    let f = forward_of(pose)
+    let right = v.vec3(math.cos(pose.yaw), 0.0, -math.sin(pose.yaw))
+    let top = right.cross(f)
+    // Velocity for doppler, unless the camera cut.
+    var vel = v.Vec3 {}
+    if o.placed && dt > 0.0 {
+        let d = pose.eye.sub(o.last_eye)
+        if d.length() < 20.0*dt + 0.5 { vel = d.scale(1.0/dt) }
+    }
+    s.listen(pose.eye, f, if top.y < 0.0 { top.scale(-1.0) } else { top }, vel)
+    o.last_eye = pose.eye
+    o.placed = true
+}
+
+fn Sound.step(o: *Sound, s: *system.AudioSystem, m: Material, impulse: f64, size: f64, at: v.Vec3) {
+    if m == Material.Silent { return }
+    if o.footstep_cue >= 0 { _ = s.play(o.footstep_cue, at) return }
+    _ = o.feet.play(s, kind(m), impulse, size, at)
+}
+
+/// Footsteps by distance walked, landings by fall speed, and jumps, on the surface underfoot.
+/// Call after the character's tick.
+up fn Sound.character(o: *Sound, s: *system.AudioSystem, sc: *scene.Scene, c: *character.Character, dt: f64) {
+    let feet = c.feet()
+    let ev = c.events
+    if ev.teleported { o.walked = 0.0 return }
+    if ev.landed {
+        let m = o.underfoot(sc, feet)
+        o.step(s, m, math.min_f64(1.0, math.max_f64(0.25, ev.fall_speed/9.0)), 0.9, feet)
+        o.walked = 0.0
+        return
+    }
+    if ev.jumped {
+        o.step(s, o.underfoot(sc, feet), 0.25, 0.5, feet)
+        o.walked = 0.0
+        return
+    }
+    if c.mode != character.WALK || !c.walk.grounded { return }
+    let speed = math.sqrt(c.velocity.x*c.velocity.x + c.velocity.z*c.velocity.z)
+    if speed < 0.3 { o.walked = o.stride*0.6 return }
+    // Longer, harder strides when running.
+    let running = speed > 5.0
+    o.walked += speed*dt
+    let stride = if running { o.stride*1.35 } else { o.stride }
+    if o.walked >= stride {
+        o.walked -= stride
+        o.step(s, o.underfoot(sc, feet), if running { 0.42 } else { 0.28 }, 0.4, feet)
+    }
+}
+
+fn Sound.knocked(o: *Sound, body: i64, now: f64) -> bool {
+    loop o.last_knock.len <= body { o.last_knock.push(-1e9) }
+    if now - o.last_knock.ptr[body] < o.knock_gap { return false }
+    o.last_knock.ptr[body] = now
+    return true
+}
+
+fn was_touching(sc: *scene.Scene, a: i32, b: i32) -> bool {
+    let prev = &sc.rigid.prev_manifolds
+    loop k in 0..prev.len {
+        let m = &prev.ptr[k]
+        if m.count > 0 && ((m.body_a == a && m.body_b == b) || (m.body_a == b && m.body_b == a)) { return true }
+    }
+    return false
+}
+
+/// Rigid bodies that have just struck something, as impacts where they touched, by the moving
+/// body's material and the speed it lost. Call after the scene's `end`.
+up fn Sound.physics(o: *Sound, s: *system.AudioSystem, sc: *scene.Scene) {
+    let ms = &sc.rigid.manifolds
+    loop k in 0..ms.len {
+        let m = &ms.ptr[k]
+        if m.count <= 0 || m.body_a < 0 || m.body_b < 0 { continue }
+        if was_touching(sc, m.body_a, m.body_b) { continue }
+        let a = &sc.rigid.bodies.ptr[m.body_a as i64]
+        let b = &sc.rigid.bodies.ptr[m.body_b as i64]
+        if a.is_trigger || b.is_trigger { continue }
+        var j = 0.0
+        loop p in 0..m.count as i64 { j += m.points[p].normal_impulse }
+        let inv = math.max_f64(a.inv_mass, b.inv_mass)
+        let dv = j*inv
+        if dv < o.min_knock { continue }
+        // The lighter (moving) body sounds, from where it touched.
+        let loud = if a.inv_mass >= b.inv_mass { m.body_a } else { m.body_b }
+        let body = &sc.rigid.bodies.ptr[loud as i64]
+        if !o.knocked(loud as i64, sc.time) { continue }
+        let mat = o.rigid(sc, loud as i64)
+        if mat == Material.Silent { continue }
+        let size = math.min_f64(2.0, math.max_f64(0.2, body.half_extents.length()*1.2))
+        _ = o.knocks.play(s, kind(mat), math.min_f64(1.0, dv/6.0), size, m.points[0].position)
+    }
+}
+
+/// Gives scene body `index` a hum (`cue`, a looping 3D cue such as `proc.hum_cue`) whose level and
+/// pitch follow its speed, full at `top_speed`. Returns its number, or -1 when full.
+up fn Sound.machine(o: *Sound, index: i64, cue: i64, top_speed: f64) -> i64 {
+    if o.machine_count >= MAX_MACHINES { return -1 }
+    o.machines[o.machine_count] = Machine { body: index, top_speed: top_speed, emitter: emitter.Emitter { cue: cue, fade: 0.4 } }
+    o.machine_count += 1
+    return o.machine_count - 1
+}
+
+/// Moves every machine's hum with its body, sounding while it moves. Call once a tick.
+up fn Sound.machines(o: *Sound, s: *system.AudioSystem, sc: *scene.Scene) {
+    loop k in 0..o.machine_count {
+        let m = &o.machines[k]
+        if m.body < 0 || m.body >= sc.bodies.len { continue }
+        let b = sc.body(m.body)
+        let at = b.lo.add(b.hi).scale(0.5)
+        let speed = b.velocity.length()
+        let x = math.min_f64(1.0, speed/math.max_f64(m.top_speed, 0.01))
+        m.emitter.on = speed > 0.02
+        m.emitter.update(s, at, b.velocity)
+        m.emitter.shape(s, 0.35 + 0.65*x, 0.8 + 0.35*x)
+    }
+}
+
+/// Holds the cinematic snapshot while `c` holds the camera.
+up fn Sound.cinematic(o: *Sound, s: *system.AudioSystem, c: *shot.Cinematic) {
+    let on = c.holding()
+    if on && o.cinematic_id == 0 { o.cinematic_id = s.snapshot(mix.cinematic(), 0.6) }
+    if !on && o.cinematic_id != 0 { s.release(o.cinematic_id, 0.8) o.cinematic_id = 0 }
+}
+
+/// Walls for the audio system, from a scene: how many of three rays from the listener to a sound
+/// (one straight, two to either side of it) something stops short of it.
+up type Walls = { scene: *scene.Scene, spread: f64 = 0.35 }
+
+up fn Walls.blocked(o: *Walls, from: v.Vec3, to: v.Vec3) -> f64 {
+    let d = from.sub(to)
+    let dist = d.length()
+    if dist < 0.6 { return 0.0 }
+    let dir = d.scale(1.0/dist)
+    var side = v.vec3(-dir.z, 0.0, dir.x)
+    if side.length() < 1e-6 { side = v.vec3(1.0, 0.0, 0.0) }
+    var hits = 0.0
+    loop k in 0..3 {
+        let off = side.scale((k - 1) as f64*o.spread)
+        let start = from.add(off)
+        let path = to.sub(start)
+        let len = path.length()
+        // From beside the listener towards the sound, stopping short of what the sound sits in.
+        let h = o.scene.raycast(start, path.scale(1.0/len), len - 0.5)
+        if h != null { hits += 1.0 }
+    }
+    return hits/3.0
+}

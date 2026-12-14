@@ -2,6 +2,8 @@
 
 A sunset flight through eight mountain gates, and the smallest complete game built on Strata3D. The plane, terrain, water, rings and lettering are all drawn in code, and it runs on either the software rasterizer or Vulkan.
 
+The sound is generated too, on the engine's audio system: wind that rises with the plane's speed, a bell at each gate (bright through it, dull past it), an arpeggio at the finish, and music composed by `kit.music` on a thread of its own while the course loads. It goes muffled behind the settings and runs silent without an audio endpoint.
+
 ## Run it
 
 Use a Strata checkout with its matching `std` and `kit` directories. Development and testing used Strata 1.7.0 with optional pointers and allocator interfaces. The compiler and kits are evolving together, so use the same checkout for both.

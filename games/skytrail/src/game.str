@@ -18,6 +18,9 @@ use flight
 use settings
 use scene
 use course_hud
+use sky_sound
+use kit.strata3d.core.camera as ecam
+use kit.strata3d.audio.system
 
 // The classic chase view as a spring arm: 2.45 m above and 8.5 m behind the plane, looking 0.14
 // down per metre ahead, with a little lag so steering shows.
@@ -58,7 +61,11 @@ up type Skytrail = {
     finale: shot.Cinematic = shot.Cinematic {},
     finale_shown: bool = false,
     cuts: u64 = 0,
+    sound: sky_sound.SkySound = sky_sound.SkySound {},
 }
+
+/// Starts sound (`system.game()` on the device; offline for checks). Silent without an endpoint.
+up fn Skytrail.start_audio(self: *Skytrail, cfg: system.Config) -> bool { return self.sound.start(cfg) }
 
 /// What cameras follow: the plane, cut whenever the course starts over.
 up fn Skytrail.anchor(self: *Skytrail) -> follow.Anchor {
@@ -98,7 +105,7 @@ fn Skytrail.start_finale(self: *Skytrail) {
     self.finale_shown = true
 }
 
-up fn Skytrail.free(self: *Skytrail) { self.panel.free() self.ui.free() }
+up fn Skytrail.free(self: *Skytrail) { self.panel.free() self.ui.free() self.sound.free() }
 
 up fn Skytrail.window(self: *Skytrail) -> *controls.Window { return &self.win }
 
@@ -228,6 +235,7 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
             if run.button_index(button) == 0 && self.dragging { self.cancel_drag() return true }
         }
         run.EventKind.Focused(focus) => {
+            self.sound.audio.focus(focus)
             if !focus {
                 self.win.release()
                 self.cancel_drag()
@@ -296,6 +304,7 @@ up fn Skytrail.update(self: *Skytrail, app: *run.App) {
     if self.flight.finished() && !self.finale_shown { self.start_finale() }
     self.finale.tick(&self.director)
     self.director.tick(null, intent.Intent {}, clock.STEP)
+    self.sound.tick(&self.flight, self.panel.open, clock.STEP)
 }
 
 // The HUD and panel on either renderer. A native Vulkan frame takes the list at client
@@ -341,6 +350,10 @@ fn Skytrail.overlay(self: *Skytrail, r: *render.Renderer) -> bool {
 up fn Skytrail.draw(self: *Skytrail, renderer: *render.Renderer) {
     self.link()
     let view = self.director.view(&renderer.view_frame)
+    var shown = ecam.Frame { alpha: renderer.view_frame.alpha }
+    let pose = self.director.pose(&shown)
+    let audio = &self.sound.audio
+    audio.listen(pose.eye, follow.forward(pose.yaw, pose.pitch), v.vec3(0.0, 1.0, 0.0), v.Vec3 {})
     scene.draw_from(renderer, &self.flight, self.panel.marker, view, self.flight.at(renderer.view_frame.alpha))
     let p = &renderer.canvas
     if self.dragging {

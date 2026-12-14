@@ -1,0 +1,123 @@
+//! Skytrail's sound, on the engine's audio system: wind that follows the plane's speed, a bell at
+//! each gate (bright through it, dull past it), a rising arpeggio at the finish, and music composed
+//! by `kit.music` on a thread of its own while the course loads. Muffled behind the settings.
+use kit.strata3d.audio.system
+use kit.strata3d.audio.procedural as proc
+use kit.strata3d.audio.music
+use kit.strata3d.audio.mix
+use kit.strata3d.audio.bus
+use kit.music.gen
+use kit.music.score
+use std.math
+use flight
+
+// A note to start (`velocity` above 0) or the bells to let go (`velocity` 0), at `at` seconds.
+type Note = { at: f64 = 0.0, note: i64 = 0, velocity: f64 = 0.0 }
+
+up let TEMPO: f64 = 104.0
+
+up type SkySound = {
+    audio: system.AudioSystem = system.AudioSystem {},
+    wind: system.Voice = system.Voice {},
+    wind_sent: f64 = -1.0,
+    bells: proc.Instrument = proc.Instrument {},
+    score: music.Music = music.Music {},
+    composing: ?*music.Generation = null,
+    queue: [24]Note = [Note {}; 24],
+    count: i64 = 0,
+    time: f64 = 0.0,
+    passed: i64 = 0,
+    finished: bool = false,
+    perfect: i64 = 0,
+    missed: i64 = 0,
+    muffle: i64 = 0,
+    playing_music: bool = false,
+}
+
+/// The course's music: sixteen bars, Lydian, bright and unhurried.
+up fn brief() -> gen.MusicBrief {
+    return gen.MusicBrief { title: "Skytrail", seed: 4242, mode: score.Mode.Lydian, root_midi: 62, bpm: TEMPO, bars: 16, density: 0.5 }
+}
+
+/// Starts sound (on the device with `system.game()`, or offline for checks). False when there is no
+/// audio endpoint: the game then runs silent.
+up fn SkySound.start(o: *SkySound, cfg: system.Config) -> bool {
+    if !o.audio.start(cfg) { return false }
+    o.wind = proc.wind(&o.audio, 0.15, 17)
+    var c = proc.instrument_cue()
+    c.bus = bus.Bus.Interface
+    o.bells = proc.instrument(&o.audio, "FmBell", 12, c)
+    o.composing = music.generate(brief(), o.audio.sample_rate())
+    return true
+}
+
+fn SkySound.after(o: *SkySound, delay: f64, note: i64, velocity: f64) {
+    if o.count >= 24 { return }
+    o.queue[o.count] = Note { at: o.time + delay, note: note, velocity: velocity }
+    o.count += 1
+}
+
+// Plays what is due and keeps the rest.
+fn SkySound.ring(o: *SkySound) {
+    var kept: i64 = 0
+    loop k in 0..o.count {
+        let n = o.queue[k]
+        if n.at <= o.time {
+            if n.velocity > 0.0 { _ = o.bells.note_on(n.note, n.velocity, 0.0) } else { _ = o.bells.all_off() }
+        } else {
+            o.queue[kept] = n
+            kept += 1
+        }
+    }
+    o.count = kept
+}
+
+/// Once a tick, after the flight's: wind, bells, music, and the settings' muffle.
+up fn SkySound.tick(o: *SkySound, g: *flight.Flight, panel_open: bool, dt: f64) {
+    if !o.audio.running() { return }
+    o.time += dt
+    // The music, once composed: in over three seconds, looping.
+    let c = o.composing
+    if c != null && c.ready() {
+        let t = o.score.clip(&o.audio, c.take(), music.Tempo { bpm: TEMPO, beats_per_bar: 4 })
+        o.composing = null
+        if t >= 0 { _ = o.score.play(&o.audio, t, 3.0, music.Sync.Now) o.playing_music = true }
+    }
+    // Wind with the plane's speed, a breeze when it waits.
+    let speed = math.sqrt(g.vx*g.vx + g.vy*g.vy + 18.0*18.0)
+    let level = if g.active { 0.35 + 0.65*math.min_f64(1.0, (speed - 18.0)/6.0) } else { 0.15 }
+    if math.abs_f64(level - o.wind_sent) > 0.02 && proc.wind_level(&o.audio, o.wind, level) { o.wind_sent = level }
+    // A gate: two bells up through it, a low pair past it.
+    if g.passed < o.passed { o.passed = 0 o.finished = false }
+    loop o.passed < g.passed {
+        if g.collected[o.passed] {
+            o.after(0.0, 84, 0.8)
+            o.after(0.09, 91, 0.7)
+            o.perfect += 1
+        } else {
+            o.after(0.0, 52, 0.55)
+            o.after(0.05, 53, 0.45)
+            o.missed += 1
+        }
+        o.after(1.2, 0, 0.0)
+        o.passed += 1
+    }
+    // The finish: up an arpeggio.
+    if g.finished() && !o.finished {
+        let notes = [72, 76, 79, 84, 88]
+        loop k in 0..5 { o.after(0.35 + k as f64*0.12, notes[k], 0.85) }
+        o.after(3.0, 0, 0.0)
+        o.finished = true
+    }
+    o.ring()
+    if panel_open && o.muffle == 0 { o.muffle = o.audio.snapshot(mix.paused(), 0.25) }
+    if !panel_open && o.muffle != 0 { o.audio.release(o.muffle, 0.35) o.muffle = 0 }
+    o.audio.tick(dt)
+}
+
+up fn SkySound.free(o: *SkySound) {
+    // A composition still running is waited for, then let go.
+    let c = o.composing
+    if c != null { var clip = c.take() clip.free() o.composing = null }
+    o.audio.free()
+}

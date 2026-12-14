@@ -1,0 +1,41 @@
+//! A looping sound attached to something that moves: a machine's hum, a river, a radio. The game
+//! updates it each tick with where its thing is; it starts when the listener comes within range,
+//! fades out when the listener leaves (or when switched off), and follows its position (with
+//! velocity, for doppler) while it plays.
+use kit.math.linalg as v
+use kit.strata3d.audio.system
+
+up type Emitter = {
+    cue: i64 = -1,               // a looping cue
+    on: bool = true,             // the game's switch: a motor running, a radio playing
+    range: f64 = 0.0,            // audible range in metres; 0 uses the cue's falloff distance
+    fade: f64 = 0.5,             // seconds to fade out
+    voice: system.Voice = system.Voice {},
+    fading: bool = false,        // asked to stop; asking again would push the stop back
+}
+
+fn Emitter.reach(e: *Emitter, s: *system.AudioSystem) -> f64 {
+    if e.range > 0.0 { return e.range }
+    let c = s.cue_settings(e.cue)
+    return if c == null { 0.0 } else { c.falloff.max_distance*1.1 }
+}
+
+/// Where the emitter's thing is now, and how fast it moves.
+up fn Emitter.update(e: *Emitter, s: *system.AudioSystem, at: v.Vec3, velocity: v.Vec3) {
+    let audible = e.on && at.sub(s.listener()).length() <= e.reach(s)
+    let playing = s.playing(e.voice)
+    if audible && (!playing || e.fading) { e.voice = s.play(e.cue, at) e.fading = false }
+    if !audible && playing {
+        if !e.fading { s.stop(e.voice, e.fade) e.fading = true }
+        return
+    }
+    s.move(e.voice, at, velocity)
+}
+
+/// Level and pitch while playing: a hum that follows a machine's speed.
+up fn Emitter.shape(e: *Emitter, s: *system.AudioSystem, volume: f64, pitch: f64) {
+    s.set_volume(e.voice, volume)
+    s.set_pitch(e.voice, pitch)
+}
+
+up fn Emitter.playing(e: *Emitter, s: *system.AudioSystem) -> bool { return s.playing(e.voice) }

@@ -1,0 +1,303 @@
+//! The engine's effect node: a low-pass, a smoothed gain with ducking, a level meter and a chain of
+//! up to four effects, in place on the audio thread. Every bus has one, and occludable voices one each.
+//!
+//! An idle node (filter open, gain 1, no effects) leaves the samples exactly as they were, so a mix
+//! with nothing applied is bit-exact. The game sets targets from its own thread (fixed-point words,
+//! stored atomically); the audio thread smooths towards them, so nothing it does can click.
+use kit.audio.engine as eng
+use kit.audio.graph
+use kit.synth.fx as sfx
+use kit.synth.core as synthcore
+use std.mem
+use std.math
+use std.atomic
+
+/// An effect in a node's chain: processes `frames` interleaved frames of `channels` in place, on the
+/// audio thread. Its methods must be public (`up fn`).
+up type Effect = interface { fn process(buf: *f32, frames: i64, channels: i64) }
+
+/// The cutoff at and above which the low-pass is out of the path.
+up let OPEN: f64 = 20000.0
+
+let UNIT: f64 = 1000000.0
+fn pack(x: f64) -> i64 { return (x*UNIT + 0.5) as i64 }
+fn unpack(x: i64) -> f64 { return x as f64/UNIT }
+
+up let MAX_EFFECTS: i64 = 4
+
+up type FxNode = {
+    base: graph.NodeBase,
+    channels: i64,
+    rate: i64,
+    // Set by the game, read by the audio thread (fixed point, see `pack`).
+    cutoff_target: i64,
+    gain_target: i64,
+    duck_depth: i64,
+    duck_threshold: i64,
+    duck_attack: i64,
+    duck_release: i64,
+    side: ?*FxNode,
+    effects: [4]?Effect,
+    count: i64,
+    bypass: [4]i64,
+    // Published by the audio thread: the level (RMS, followed).
+    level: i64,
+    // The audio thread's own.
+    cutoff: f64,
+    gain: f64,
+    user: f64,
+    duck: f64,
+    env: f64,
+    z1: [8]f64,
+    z2: [8]f64,
+    b0: f64, b1: f64, b2: f64, a1: f64, a2: f64,
+    shaped: f64,
+}
+
+fn approach(x: f64, target: f64, frames: i64, seconds: f64, rate: i64) -> f64 {
+    let k = 1.0 - math.exp(-(frames as f64)/(seconds*rate as f64))
+    let y = x + (target - x)*k
+    return if math.abs_f64(target - y) < 1.0e-6 { target } else { y }
+}
+
+fn FxNode.shape(n: *FxNode, fc: f64) {
+    let w = math.TAU*fc/n.rate as f64
+    let c = math.cos(w)
+    let alpha = math.sin(w)/(2.0*0.7071067811865476)
+    let a0 = 1.0 + alpha
+    n.b0 = (1.0 - c)*0.5/a0
+    n.b1 = (1.0 - c)/a0
+    n.b2 = n.b0
+    n.a1 = -2.0*c/a0
+    n.a2 = (1.0 - alpha)/a0
+    n.shaped = fc
+}
+
+fn fx_process(owner: *u8, fin: ?*(?*f32), cin: *i64, fout: *(?*f32), cout: *i64) {
+    let n = owner as *FxNode
+    let frames = cout.*
+    let buf = fout[0]
+    if buf == null || frames <= 0 { return }
+    let ch = n.channels
+    let total = frames*ch
+
+    // Low-pass, its cutoff gliding in octaves.
+    let want = math.min_f64(unpack(atomic.load(&n.cutoff_target, atomic.Order.Acquire)), OPEN)
+    if n.cutoff < OPEN || want < OPEN {
+        let k = 1.0 - math.exp(-(frames as f64)/(0.05*n.rate as f64))
+        var fc = math.exp(math.ln(n.cutoff) + (math.ln(want) - math.ln(n.cutoff))*k)
+        if math.abs_f64(fc - want) < 1.0 { fc = want }
+        n.cutoff = fc
+        if fc >= OPEN {
+            loop c in 0..ch { n.z1[c] = 0.0 n.z2[c] = 0.0 }
+        } else {
+            let top = 0.45*n.rate as f64
+            let f = if fc > top { top } else { fc }
+            if f != n.shaped { n.shape(f) }
+            loop i in 0..frames {
+                loop c in 0..ch {
+                    let x = buf[i*ch + c] as f64
+                    let y = n.b0*x + n.z1[c]
+                    n.z1[c] = n.b1*x - n.a1*y + n.z2[c]
+                    n.z2[c] = n.b2*x - n.a2*y
+                    buf[i*ch + c] = y as f32
+                }
+            }
+        }
+    }
+
+    // Gain: the game's, times ducking under the side bus while it is loud.
+    n.user = approach(n.user, unpack(atomic.load(&n.gain_target, atomic.Order.Acquire)), frames, 0.03, n.rate)
+    let side = atomic.load(&n.side, atomic.Order.Acquire)
+    var duck_to = 1.0
+    if side != null {
+        let loud = unpack(atomic.load(&side.level, atomic.Order.Acquire))
+        if loud > unpack(atomic.load(&n.duck_threshold, atomic.Order.Acquire)) { duck_to = 1.0 - unpack(atomic.load(&n.duck_depth, atomic.Order.Acquire)) }
+    }
+    let t = if duck_to < n.duck { unpack(atomic.load(&n.duck_attack, atomic.Order.Acquire)) } else { unpack(atomic.load(&n.duck_release, atomic.Order.Acquire)) }
+    n.duck = approach(n.duck, duck_to, frames, math.max_f64(t, 0.001), n.rate)
+    let g = n.user*n.duck
+    if g != 1.0 || n.gain != 1.0 {
+        // A straight ramp across the block from the last gain, so a change never steps.
+        let from = n.gain
+        let step = (g - from)/frames as f64
+        loop i in 0..frames {
+            let gi = (from + step*(i + 1) as f64) as f32
+            loop c in 0..ch { buf[i*ch + c] = buf[i*ch + c]*gi }
+        }
+        n.gain = g
+    }
+
+    // The chain.
+    let count = atomic.load(&n.count, atomic.Order.Acquire)
+    loop k in 0..count {
+        if atomic.load(&n.bypass[k], atomic.Order.Acquire) == 0 {
+            let e = n.effects[k]
+            if e != null { e.process(buf, frames, ch) }
+        }
+    }
+
+    // Meter what leaves: the block's RMS, followed quickly up and slowly down.
+    var sum = 0.0
+    loop i in 0..total { sum += buf[i] as f64*buf[i] as f64 }
+    let rms = math.sqrt(sum/total as f64)
+    n.env = if rms > n.env { approach(n.env, rms, frames, 0.01, n.rate) } else { approach(n.env, rms, frames, 0.3, n.rate) }
+    atomic.store(&n.level, pack(n.env), atomic.Order.Release)
+}
+
+/// A node feeding input bus `dest_bus` of `dest`, idle (open, unity, no effects). Null on failure.
+up fn fx_node_new(e: *eng.Engine, dest: *graph.NodeBase, dest_bus: i64) -> ?*FxNode {
+    // From the heap, zeroed (the graph expects a zeroed node), so `heap_free` gives it back.
+    let size = sizeof(FxNode) as i64
+    let p = mem.heap_alloc(size as u64)
+    loop i in 0..size { p[i] = 0 }
+    let n = p as *FxNode
+    n.channels = e.get_channels()
+    if n.channels > 8 { mem.heap_free(p) return null }
+    n.rate = e.get_sample_rate()
+    n.cutoff_target = pack(OPEN)
+    n.gain_target = pack(1.0)
+    n.duck_depth = pack(0.5)
+    n.duck_threshold = pack(0.05)
+    n.duck_attack = pack(0.05)
+    n.duck_release = pack(0.5)
+    n.side = null
+    n.effects = [null, null, null, null]
+    n.cutoff = OPEN
+    n.gain = 1.0
+    n.user = 1.0
+    n.duck = 1.0
+    var chs: [1]i64 = [n.channels]
+    var nc = graph.NodeConfig.init()
+    nc.vtable = graph.node_vtable_init(fx_process, 1, 1, graph.NODE_FLAG_PASSTHROUGH)
+    nc.owner = n as *u8
+    nc.input_channels = &chs[0]
+    nc.output_channels = &chs[0]
+    graph.node_init(e.get_node_graph(), &nc, &n.base) catch { mem.heap_free(p) return null }
+    n.base.attach_output_bus(0, dest, dest_bus) catch {
+        n.base.uninit() catch {}
+        mem.heap_free(p)
+        return null
+    }
+    return n
+}
+
+/// Low-passes everything through the node at `hz` (`OPEN` or above: out of the path). It glides.
+up fn FxNode.set_cutoff(n: *FxNode, hz: f64) { atomic.store(&n.cutoff_target, pack(math.max_f64(math.min_f64(hz, OPEN), 20.0)), atomic.Order.Release) }
+
+/// Scales everything through the node by `gain`, smoothly.
+up fn FxNode.set_gain(n: *FxNode, gain: f64) { atomic.store(&n.gain_target, pack(math.max_f64(gain, 0.0)), atomic.Order.Release) }
+
+/// Ducks this node by `depth` (0 to 1) while `side`'s level is above `threshold` (RMS), reaching it
+/// over `attack` seconds and recovering over `release`. A null side stops ducking.
+up fn FxNode.duck_under(n: *FxNode, side: ?*FxNode, depth: f64, threshold: f64, attack: f64, release: f64) {
+    atomic.store(&n.duck_depth, pack(math.min_f64(math.max_f64(depth, 0.0), 1.0)), atomic.Order.Release)
+    atomic.store(&n.duck_threshold, pack(threshold), atomic.Order.Release)
+    atomic.store(&n.duck_attack, pack(attack), atomic.Order.Release)
+    atomic.store(&n.duck_release, pack(release), atomic.Order.Release)
+    atomic.store(&n.side, side, atomic.Order.Release)
+}
+
+/// The followed RMS level of what goes through the node.
+up fn FxNode.level(n: *FxNode) -> f64 { return unpack(atomic.load(&n.level, atomic.Order.Acquire)) }
+
+/// Adds an effect to the end of the chain (at most four). False when full.
+up fn FxNode.add(n: *FxNode, e: Effect) -> bool {
+    let k = atomic.load(&n.count, atomic.Order.Acquire)
+    if k >= MAX_EFFECTS { return false }
+    n.effects[k] = e
+    atomic.store(&n.count, k + 1, atomic.Order.Release)
+    return true
+}
+
+/// Takes effect `k` out of the path (or puts it back).
+up fn FxNode.set_bypass(n: *FxNode, k: i64, off: bool) {
+    if k >= 0 && k < MAX_EFFECTS { atomic.store(&n.bypass[k], if off { 1 } else { 0 }, atomic.Order.Release) }
+}
+
+/// Detaches the node and frees it. Its effects are the owner's to free, after this.
+up fn FxNode.free(n: *FxNode) {
+    n.base.uninit() catch {}
+    mem.heap_free(n as *u8)
+}
+
+// ---- effects --------------------------------------------------------------------------------------
+
+/// A peak limiter: leaves the sound exactly as it is until a peak would pass `ceiling`, then turns it
+/// down at once and recovers over `release` seconds.
+up type Limiter = { ceiling: f64 = 0.98, release: f64 = 0.25, rate: i64 = 48000, gain: f64 = 1.0 }
+
+up fn Limiter.process(l: *Limiter, buf: *f32, frames: i64, channels: i64) {
+    let back = 1.0 - math.exp(-1.0/(l.release*l.rate as f64))
+    loop i in 0..frames {
+        var peak = 0.0
+        loop c in 0..channels { peak = math.max_f64(peak, math.abs_f64(buf[i*channels + c] as f64)) }
+        if peak*l.gain > l.ceiling { l.gain = l.ceiling/peak }
+        if l.gain != 1.0 {
+            loop c in 0..channels { buf[i*channels + c] = (buf[i*channels + c] as f64*l.gain) as f32 }
+            l.gain += (1.0 - l.gain)*back
+            if l.gain > 0.999999 { l.gain = 1.0 }
+        }
+    }
+}
+
+/// Night mode: a gentle compressor that brings quiet sounds up and loud ones down, for listening
+/// low. Above `threshold` (RMS) the level grows by only 1/`ratio`; `makeup` lifts the whole.
+up type Compressor = { threshold: f64 = 0.08, ratio: f64 = 3.0, makeup: f64 = 1.8, rate: i64 = 48000, env: f64 = 0.0, gain: f64 = 1.0 }
+
+up fn Compressor.process(c: *Compressor, buf: *f32, frames: i64, channels: i64) {
+    let att = 1.0 - math.exp(-1.0/(0.01*c.rate as f64))
+    let rel = 1.0 - math.exp(-1.0/(0.2*c.rate as f64))
+    loop i in 0..frames {
+        var sq = 0.0
+        loop k in 0..channels { let x = buf[i*channels + k] as f64 sq += x*x }
+        let level = math.sqrt(sq/channels as f64)
+        c.env += (level - c.env)*(if level > c.env { att } else { rel })
+        let want = if c.env > c.threshold { math.pow_f64(c.env/c.threshold, 1.0/c.ratio - 1.0) } else { 1.0 }
+        c.gain += (want - c.gain)*(if want < c.gain { att } else { rel })
+        let g = c.gain*c.makeup
+        loop k in 0..channels { buf[i*channels + k] = (buf[i*channels + k] as f64*g) as f32 }
+    }
+}
+
+/// Mono output: every channel carries the average of all of them.
+up type Mono = { on: bool = true }
+
+up fn Mono.process(m: *Mono, buf: *f32, frames: i64, channels: i64) {
+    if channels < 2 { return }
+    loop i in 0..frames {
+        var sum: f32 = 0.0
+        loop k in 0..channels { sum += buf[i*channels + k] }
+        let avg = sum/channels as f32
+        loop k in 0..channels { buf[i*channels + k] = avg }
+    }
+}
+
+/// The reverb bus's reverb: `kit.synth`'s stereo reverb, wet only. `set` changes its decay (0.1 to
+/// 0.94) and damping (0.05 to 0.85) from the game thread.
+up type RoomReverb = { reverb: sfx.StereoReverb, decay: i64 = 780000, damping: i64 = 350000 }
+
+up fn room_reverb(rate: i64) -> RoomReverb {
+    var r = RoomReverb { reverb: sfx.StereoReverb.init(&mem.heap, rate) }
+    r.reverb.wet_only = true
+    r.reverb.mix = 1.0
+    return r
+}
+
+up fn RoomReverb.set(r: *RoomReverb, decay: f64, damping: f64) {
+    atomic.store(&r.decay, pack(decay), atomic.Order.Release)
+    atomic.store(&r.damping, pack(damping), atomic.Order.Release)
+}
+
+up fn RoomReverb.process(r: *RoomReverb, buf: *f32, frames: i64, channels: i64) {
+    r.reverb.decay = unpack(atomic.load(&r.decay, atomic.Order.Acquire))
+    r.reverb.damp = unpack(atomic.load(&r.damping, atomic.Order.Acquire))
+    if channels < 2 { return }
+    loop i in 0..frames {
+        let o = r.reverb.process(synthcore.Stereo { l: buf[i*channels] as f64, r: buf[i*channels + 1] as f64 })
+        buf[i*channels] = o.l as f32
+        buf[i*channels + 1] = o.r as f32
+    }
+}
+
+up fn RoomReverb.free(r: *RoomReverb) { r.reverb.free() }

@@ -1,0 +1,413 @@
+//! Checks for the engine's audio layer, rendered offline (no device). Run by build.ps1 test.
+use kit.math.linalg as v
+use kit.audio.core as acore
+use kit.synth.source as ssrc
+use std.math
+use std.mem
+use std.fs
+use kit.strata3d.audio.system
+use kit.strata3d.audio.bus
+use kit.strata3d.audio.falloff
+use kit.strata3d.audio.emitter
+use kit.strata3d.audio.live
+use kit.strata3d.audio.procedural as proc
+use kit.synth.sfx
+use std.sync
+use std.time
+
+let SR: i64 = 48000
+
+// A sine renderer: mono, finite or endless.
+up type Sine = { hz: f64 = 440.0, amp: f64 = 0.5, total: i64 = -1, phase: f64 = 0.0 }
+
+up fn Sine.channels(s: *Sine) -> i64 { return 1 }
+up fn Sine.sample_rate(s: *Sine) -> i64 { return SR }
+up fn Sine.total_frames(s: *Sine) -> i64 { return s.total }
+up fn Sine.reset_to(s: *Sine, frame: i64) -> void ! acore.AudioErr {
+    s.phase = frame as f64*s.hz/SR as f64*math.TAU
+    return ok()
+}
+up fn Sine.render_frames(s: *Sine, out: ?*f32, frames: i64, start: i64) {
+    let step = s.hz/SR as f64*math.TAU
+    loop i in 0..frames {
+        if out != null { out[i] = (math.sin(s.phase)*s.amp) as f32 }
+        s.phase += step
+    }
+}
+
+// A counting allocator, to prove rendering allocates nothing.
+type Counting = { inner: mem.Allocator, allocs: i64 = 0 }
+fn Counting.alloc(c: *Counting, size: u64, align: u64) -> ?*u8 { c.allocs += 1 return c.inner.alloc(size, align) }
+fn Counting.resize(c: *Counting, ptr: *u8, old: u64, new: u64, align: u64) -> bool { c.allocs += 1 return c.inner.resize(ptr, old, new, align) }
+fn Counting.free(c: *Counting, ptr: *u8, size: u64, align: u64) { c.inner.free(ptr, size, align) }
+
+type Levels = { left: f64 = 0.0, right: f64 = 0.0 }
+
+// Renders `frames` and returns each channel's RMS.
+fn listen_for(s: *system.AudioSystem, frames: i64) -> Levels {
+    let buf = mem.alloc_array[f32](&mem.heap, frames*2)
+    defer mem.free_array[f32](&mem.heap, buf, frames*2)
+    var done: i64 = 0
+    loop done < frames {
+        let n = s.render(&buf[done*2], if frames - done > 480 { 480 } else { frames - done })
+        if n <= 0 { break }
+        done += n
+    }
+    var l = 0.0
+    var r = 0.0
+    loop i in 0..frames {
+        l += buf[i*2] as f64*buf[i*2] as f64
+        r += buf[i*2+1] as f64*buf[i*2+1] as f64
+    }
+    return Levels { left: math.sqrt(l/frames as f64), right: math.sqrt(r/frames as f64) }
+}
+
+fn started() -> system.AudioSystem {
+    var s = system.AudioSystem {}
+    assert(s.start(system.offline(SR)))
+    s.listen(v.Vec3 {}, v.vec3(0.0,0.0,1.0), v.vec3(0.0,1.0,0.0), v.Vec3 {})
+    return s
+}
+
+test "a flat cue plays on its bus, at the bus's volume" {
+    var s = started()
+    defer s.free()
+    let id = s.cue(system.click())
+    assert(system.host(&s, id, Sine {}) != null)
+    let vo = s.play(id, v.Vec3 {})
+    assert(vo.valid() && s.playing(vo))
+    _ = listen_for(&s, 2400)                     // past the start-up smoothing
+    let full = listen_for(&s, 4800)
+    assert(math.abs_f64(full.left - full.right) < 1e-6 && full.left > 0.2)
+    s.volume(bus.Bus.Interface, 0.5, 0.0)
+    _ = listen_for(&s, 2400)
+    let half = listen_for(&s, 4800)
+    assert(math.abs_f64(half.left/full.left - 0.5) < 0.01)
+}
+
+test "a sound on the listener's right is louder on the right, and on the left on the left" {
+    var s = started()
+    defer s.free()
+    var c = system.loop_3d()
+    c.fade_in = 0.0
+    c.falloff = falloff.flat()
+    c.instances = 1
+    let id = s.cue(c)
+    assert(system.host(&s, id, Sine {}) != null)
+    let vo = s.play(id, v.vec3(3.0,0.0,0.0))
+    _ = listen_for(&s, 2400)
+    let right = listen_for(&s, 4800)
+    assert(right.right > right.left*2.0)
+    s.move(vo, v.vec3(-3.0,0.0,0.0), v.Vec3 {})
+    _ = listen_for(&s, 2400)
+    let left = listen_for(&s, 4800)
+    assert(left.left > left.right*2.0)
+    // Turning the listener to face +X puts the same sound (still at -X) behind: centred.
+    s.listen(v.Vec3 {}, v.vec3(1.0,0.0,0.0), v.vec3(0.0,1.0,0.0), v.Vec3 {})
+    _ = listen_for(&s, 2400)
+    let behind = listen_for(&s, 4800)
+    assert(math.abs_f64(behind.left - behind.right) < 0.25*behind.left)
+}
+
+fn level_at(preset: falloff.Falloff, distance: f64) -> f64 {
+    var s = started()
+    defer s.free()
+    var c = system.loop_3d()
+    c.fade_in = 0.0
+    c.falloff = preset
+    let id = s.cue(c)
+    assert(system.host(&s, id, Sine {}) != null)
+    _ = s.play(id, v.vec3(0.0,0.0,distance))
+    _ = listen_for(&s, 2400)
+    let l = listen_for(&s, 4800)
+    return l.left + l.right
+}
+
+test "falloff presets: farther is quieter, past the range is silent, flat does not fall" {
+    let near = level_at(falloff.gameplay(), 1.0)
+    let mid = level_at(falloff.gameplay(), 15.0)
+    let far = level_at(falloff.gameplay(), 30.0)
+    let gone = level_at(falloff.gameplay(), 60.0)
+    assert(near > mid && mid > far && far > 0.0 && gone < 1e-6)
+    let a = level_at(falloff.flat(), 2.0)
+    let b = level_at(falloff.flat(), 30.0)
+    assert(math.abs_f64(a - b) < 1e-3*a)
+    assert(level_at(falloff.natural(), 2.0) > level_at(falloff.natural(), 8.0))
+}
+
+fn picks(seed: u64) -> [24]i64 {
+    var s = started()
+    defer s.free()
+    var c = system.impact()
+    c.seed = seed
+    let id = s.cue(c)
+    loop k in 0..4 { assert(system.host(&s, id, Sine { hz: 200.0 + 100.0*k as f64, total: 480 }) != null) }
+    var out: [24]i64 = [0; 24]
+    loop i in 0..24 {
+        let vo = s.play(id, v.Vec3 {})
+        assert(vo.valid())
+        out[i] = vo.slot
+        _ = listen_for(&s, 600)
+    }
+    return out
+}
+
+test "variations never repeat back to back, and a seed picks the same way every run" {
+    let a = picks(7)
+    let b = picks(7)
+    let c = picks(8)
+    var differs = false
+    loop i in 0..24 {
+        assert(a[i] == b[i])
+        if i > 0 { assert(a[i] != a[i-1]) }
+        if a[i] != c[i] { differs = true }
+    }
+    assert(differs)
+}
+
+test "instance limits steal the oldest, or refuse; cooldowns hold" {
+    var s = started()
+    defer s.free()
+    var c = system.loop_3d()
+    c.instances = 2
+    c.fade_in = 0.0
+    let id = s.cue(c)
+    loop k in 0..3 { assert(system.host(&s, id, Sine { hz: 300.0 + 50.0*k as f64 }) != null) }
+    let first = s.play(id, v.Vec3 {})
+    s.tick(0.1)
+    let second = s.play(id, v.Vec3 {})
+    s.tick(0.1)
+    let third = s.play(id, v.Vec3 {})
+    assert(third.valid() && !s.playing(first) && s.playing(second) && s.playing(third))
+    var refuse = system.loop_3d()
+    refuse.instances = 1
+    refuse.steal = system.Steal.Refuse
+    let rid = s.cue(refuse)
+    loop k in 0..2 { assert(system.host(&s, rid, Sine {}) != null) }
+    let kept = s.play(rid, v.Vec3 {})
+    assert(kept.valid() && !s.play(rid, v.Vec3 {}).valid() && s.playing(kept))
+    var slow = system.click()
+    slow.cooldown = 0.25
+    let cid = s.cue(slow)
+    assert(system.host(&s, cid, Sine { total: 480 }) != null)
+    assert(s.play(cid, v.Vec3 {}).valid() && !s.play(cid, v.Vec3 {}).valid())
+    s.tick(0.3)
+    assert(s.play(cid, v.Vec3 {}).valid())
+}
+
+test "audio files play as variations, decoded or streamed" {
+    fs.mkdir_all("build/cache") catch {}
+    let frames: i64 = 4800
+    let tone = mem.alloc_array[f32](&mem.heap, frames)
+    defer mem.free_array[f32](&mem.heap, tone, frames)
+    loop i in 0..frames { tone[i] = (math.sin(i as f64*440.0/SR as f64*math.TAU)*0.5) as f32 }
+    _ = ssrc.write_wav_f32(&mem.heap, "build/cache/audio_check_tone.wav", &tone[0], frames, 1, SR, -6.0) catch { assert(false) return }
+    loop mode in 0..2 {
+        var s = started()
+        defer s.free()
+        var c = system.click()
+        c.stream = mode == 1
+        let id = s.cue(c)
+        assert(s.add_file(id, "build/cache/audio_check_tone.wav"))
+        assert(s.play(id, v.Vec3 {}).valid())
+        _ = listen_for(&s, 480)
+        let l = listen_for(&s, 2400)
+        assert(l.left > 0.1 && math.abs_f64(l.left - l.right) < 1e-6)
+    }
+}
+
+test "an emitter plays within range and fades out beyond it" {
+    var s = started()
+    defer s.free()
+    var c = system.loop_3d()
+    c.falloff = falloff.near()
+    let id = s.cue(c)
+    assert(system.host(&s, id, Sine {}) != null)
+    var hum = emitter.Emitter { cue: id }
+    hum.update(&s, v.vec3(4.0,0.0,0.0), v.Vec3 {})
+    assert(hum.playing(&s))
+    _ = listen_for(&s, 24000)
+    hum.update(&s, v.vec3(60.0,0.0,0.0), v.Vec3 {})
+    _ = listen_for(&s, 36000)
+    assert(!hum.playing(&s))
+    hum.update(&s, v.vec3(2.0,0.0,0.0), v.Vec3 {})
+    assert(hum.playing(&s))
+    hum.on = false
+    hum.update(&s, v.vec3(2.0,0.0,0.0), v.Vec3 {})
+    _ = listen_for(&s, 36000)
+    assert(!hum.playing(&s))
+}
+
+test "rendering allocates nothing" {
+    var counting = Counting { inner: &mem.heap }
+    var cfg = system.offline(SR)
+    cfg.alloc = &counting
+    var s = system.AudioSystem {}
+    assert(s.start(cfg))
+    defer s.free()
+    s.listen(v.Vec3 {}, v.vec3(0.0,0.0,1.0), v.vec3(0.0,1.0,0.0), v.Vec3 {})
+    let id = s.cue(system.impact())
+    loop k in 0..3 { assert(system.host(&s, id, Sine { hz: 250.0*(k+1) as f64 }) != null) }
+    loop k in 0..3 { _ = s.play(id, v.vec3(k as f64 - 1.0, 0.0, 3.0)) }
+    let before = counting.allocs
+    _ = listen_for(&s, 9600)
+    assert(counting.allocs == before)
+}
+
+// ---- A2: live renderers, impacts, instruments, ambience ----------------------------------------
+
+// A live renderer that outputs a level set by command, and checks commands arrive in order.
+up type Level = { value: f64 = 0.0, last: i64 = 0, ordered: bool = true, applied: i64 = 0 }
+
+up fn Level.channels(l: *Level) -> i64 { return 1 }
+up fn Level.sample_rate(l: *Level) -> i64 { return SR }
+up fn Level.total_frames(l: *Level) -> i64 { return -1 }
+up fn Level.reset_to(l: *Level, frame: i64) -> void ! acore.AudioErr { return ok() }
+up fn Level.render_frames(l: *Level, out: ?*f32, frames: i64, start: i64) {
+    loop i in 0..frames { if out != null { out[i] = l.value as f32 } }
+}
+up fn Level.command(l: *Level, c: live.Command) {
+    if c.a != l.last + 1 { l.ordered = false }
+    l.last = c.a
+    l.value = c.x
+    l.applied += 1
+}
+
+test "live renderers take commands in order, at the next block the engine reads" {
+    var s = started()
+    defer s.free()
+    var c = system.click()
+    c.instances = 1
+    c.pitch_jitter = 0.0      // no resampling, so the switch is a clean step
+    let id = s.cue(c)
+    let mine = system.host_live(&s, id, Level {})
+    assert(mine != null)
+    let vo = s.play_variation(id, 0, v.Vec3 {})
+    _ = listen_for(&s, 4800)
+    assert(s.send(vo, live.Command { a: 1, x: 0.25 }) && s.send(vo, live.Command { a: 2, x: 0.5 }))
+    // The engine reads ahead of what it outputs, so the new level reaches the output within one of its
+    // read blocks: silence up to the switch, exactly the commanded level from it on, nothing between.
+    var buf: [1920]f32 = [0.0; 1920]
+    _ = s.render(&buf[0], 960)
+    var change: i64 = -1
+    loop i in 0..960 { if change < 0 && buf[i*2] != 0.0 { change = i } }
+    assert(change >= 0 && change <= 512)
+    loop i in 0..960 { assert(buf[i*2] == (if i < change { 0.0 as f32 } else { 0.5 as f32 })) }
+    assert(mine.applied == 2 && mine.ordered && mine.value == 0.5)
+    // A stale voice takes nothing.
+    assert(!s.send(system.Voice { cue: id, slot: 0, gen: vo.gen + 1 }, live.Command { a: 3 }))
+}
+
+type Producer = { sys: *system.AudioSystem, voice: system.Voice, sent: i64 = 0 }
+
+fn produce(arg: *u8) -> u32 {
+    let p = arg as *Producer
+    var k: i64 = 1
+    loop k <= 2000 {
+        if p.sys.send(p.voice, live.Command { a: k, x: 0.1 }) { k += 1 }
+    }
+    p.sent = 2000
+    return 0
+}
+
+test "commands sent from another thread while rendering all arrive, in order" {
+    var s = started()
+    defer s.free()
+    var c = system.click()
+    c.instances = 1
+    let id = s.cue(c)
+    let mine = system.host_live(&s, id, Level {})
+    let vo = s.play_variation(id, 0, v.Vec3 {})
+    var work = Producer { sys: &s, voice: vo }
+    let t = sync.spawn(produce, (&work) as *u8)
+    var buf: [960]f32 = [0.0; 960]
+    var rounds = 0
+    let p = mine
+    loop rounds < 200000 {
+        _ = s.render(&buf[0], 480)
+        rounds += 1
+        if p != null && p.applied >= 2000 { break }
+    }
+    t.join()
+    _ = s.render(&buf[0], 480)
+    assert(p != null && p.applied == 2000 && p.ordered && p.last == 2000 && work.sent == 2000)
+}
+
+test "impacts sound from where they happen, and are silent until struck" {
+    var s = started()
+    defer s.free()
+    var im = proc.impacts(&s, 8, falloff.gameplay(), 3)
+    assert(im.count == 8)
+    let quiet = listen_for(&s, 4800)
+    assert(quiet.left == 0.0 && quiet.right == 0.0)
+    assert(im.play(&s, sfx.SurfaceKind.Metal, 0.8, 0.6, v.vec3(4.0,0.0,2.0)))
+    let right = listen_for(&s, 4800)
+    assert(right.right > right.left*1.5 && right.right > 0.005)
+    _ = listen_for(&s, 96000)
+    assert(im.play(&s, sfx.SurfaceKind.Wood, 0.8, 0.6, v.vec3(-4.0,0.0,2.0)))
+    let left = listen_for(&s, 4800)
+    assert(left.left > left.right*1.5)
+    let later = listen_for(&s, 96000)
+    assert(later.left < left.left*0.2)
+}
+
+test "an instrument plays notes by preset and lets them go" {
+    var s = started()
+    defer s.free()
+    assert(proc.preset_index("WarmRhodes") >= 0 && proc.preset_index("No such preset") == -1)
+    var keys = proc.instrument(&s, "WarmRhodes", 8, proc.instrument_cue())
+    assert(keys.synth != null && s.playing(keys.voice))
+    let before = listen_for(&s, 2400)
+    assert(before.left < 1e-6)
+    assert(keys.note_on(60, 0.9, 0.0) && keys.note_on(64, 0.8, 0.0))
+    let held = listen_for(&s, 9600)
+    assert(held.left > 0.01 && held.right > 0.01)
+    assert(keys.all_off())
+    _ = listen_for(&s, 96000)
+    let after = listen_for(&s, 4800)
+    assert(after.left < held.left*0.05)
+    assert(!keys.set_preset("No such preset") && keys.set_preset("GlassLead"))
+}
+
+test "the harbour ambience plays as a bed and fades out" {
+    var s = started()
+    defer s.free()
+    let bed = proc.harbour(&s, 11)
+    assert(s.playing(bed))
+    _ = listen_for(&s, 96000)
+    let on = listen_for(&s, 9600)
+    assert(on.left > 0.001 && on.right > 0.001)
+    s.stop(bed, 0.5)
+    _ = listen_for(&s, 48000)
+    assert(!s.playing(bed))
+}
+
+// ---- A5: device loss -----------------------------------------------------------------------------
+
+fn cursor(s: *system.AudioSystem, vo: system.Voice) -> i64 {
+    let snd = s.sound(vo)
+    if snd == null { return -1 }
+    return snd.get_cursor_in_pcm_frames() catch { -1 }
+}
+
+test "a lost device is reported, reopened by tick, and its sounds carry on" {
+    var cfg = system.game()
+    cfg.null_device = true
+    var s = system.AudioSystem {}
+    assert(s.start(cfg))
+    defer s.free()
+    let id = s.cue(system.Cue { bus: bus.Bus.Interface, positional: false, looping: true, instances: 1 })
+    assert(system.host(&s, id, Sine { hz: 300.0 }) != null)
+    let vo = s.play_variation(id, 0, v.Vec3 {})
+    var waited = 0
+    loop cursor(&s, vo) <= 0 && waited < 300 { time.sleep_ms(10) waited += 1 }
+    assert(cursor(&s, vo) > 0 && !s.lost())
+    s.inject_loss()
+    waited = 0
+    loop !s.lost() && waited < 300 { time.sleep_ms(10) waited += 1 }
+    assert(s.lost())
+    let held = cursor(&s, vo)
+    waited = 0
+    loop (s.lost() || cursor(&s, vo) <= held) && waited < 300 { s.tick(0.01) time.sleep_ms(10) waited += 1 }
+    assert(!s.lost() && s.reopened() >= 1 && cursor(&s, vo) > held && s.playing(vo))
+}

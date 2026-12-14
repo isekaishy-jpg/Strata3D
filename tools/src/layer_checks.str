@@ -9,7 +9,8 @@
 //!   ui        core, gpu                  (kit.ui and kit.text rendering: draw lists, labels, Slug)
 //!   render    core, mesh, assets, gpu
 //!   physics   core, mesh, assets        (never gpu or render: physics stays headless)
-//!   play      core, mesh, assets, physics  (characters, cameras and the scene they move through)
+//!   play      core, mesh, assets, physics, audio  (characters, cameras and the scene they move through)
+//!   audio     core                      (the sound system: buses, cues, emitters, music)
 //!   terrain   any layer
 //!
 //! Every engine module lives in a layer folder and imports engine modules by their full path
@@ -25,7 +26,7 @@ fn in_list(name: str, a: str, b: str, c: str, d: str) -> bool {
 
 fn is_layer(name: str) -> bool {
     return in_list(name, "core", "mesh", "assets", "gpu") || in_list(name, "ui", "render", "physics", "terrain") ||
-        sutil.eq(name, "play")
+        sutil.eq(name, "play") || sutil.eq(name, "audio")
 }
 
 /// May a module in layer `from` import from layer `to`?
@@ -37,7 +38,8 @@ fn allowed(from: str, to: str) -> bool {
     if sutil.eq(from, "ui") { return in_list(to, "core", "gpu", "core", "core") }
     if sutil.eq(from, "render") { return in_list(to, "core", "mesh", "assets", "gpu") }
     if sutil.eq(from, "physics") { return in_list(to, "core", "mesh", "assets", "core") }
-    if sutil.eq(from, "play") { return in_list(to, "core", "mesh", "assets", "physics") }
+    if sutil.eq(from, "play") { return in_list(to, "core", "mesh", "assets", "physics") || sutil.eq(to, "audio") }
+    if sutil.eq(from, "audio") { return sutil.eq(to, "core") }
     return false // core imports no other layer
 }
 
@@ -90,6 +92,10 @@ test "the layer rules accept downward imports and reject upward, unknown and bar
     assert(violation("play", "use kit.strata3d.render.render").len > 0)
     assert(violation("play", "use kit.strata3d.assets.world as entities").len == 0)
     assert(violation("play", "use kit.strata3d.gpu.vulkan").len > 0)
+    assert(violation("play", "use kit.strata3d.audio.system").len == 0)
+    assert(violation("audio", "use kit.strata3d.play.scene").len > 0)
+    assert(violation("audio", "use kit.strata3d.render.render").len > 0)
+    assert(violation("render", "use kit.strata3d.audio.system").len > 0)
     assert(violation("render", "use kit.strata3d.play.director").len > 0)
     assert(violation("physics", "use kit.strata3d.play.scene").len > 0)
     assert(violation("terrain", "use kit.strata3d.play.character").len == 0)

@@ -12,6 +12,7 @@ use kit.strata3d.play.scene
 use kit.strata3d.play.character as ch
 use kit.strata3d.play.camera as vcam
 use kit.strata3d.play.director
+use kit.strata3d.play.follow
 use kit.strata3d.play.zones
 
 // ---- first person ---------------------------------------------------------------------------
@@ -81,6 +82,12 @@ up fn FirstPerson.view(f: *FirstPerson, frame: *camera.Frame) -> camera.Camera {
     return f.director.view(frame)
 }
 
+/// The pose shown this frame (for the listener, say), linked like `view`.
+up fn FirstPerson.pose(f: *FirstPerson, frame: *camera.Frame) -> follow.Pose {
+    f.link()
+    return f.director.pose(frame)
+}
+
 // ---- third person ---------------------------------------------------------------------------
 
 /// A walking third-person player: movement is relative to the camera, and the body turns to face
@@ -142,6 +149,12 @@ up fn ThirdPerson.tick(f: *ThirdPerson, sc: *scene.Scene, i: intent.Intent, dt: 
 up fn ThirdPerson.view(f: *ThirdPerson, frame: *camera.Frame) -> camera.Camera {
     f.link()
     return f.director.view(frame)
+}
+
+/// The pose shown this frame (for the listener, say), linked like `view`.
+up fn ThirdPerson.pose(f: *ThirdPerson, frame: *camera.Frame) -> follow.Pose {
+    f.link()
+    return f.director.pose(frame)
 }
 
 // ---- both -----------------------------------------------------------------------------------
@@ -236,4 +249,10 @@ up fn Player.tick(f: *Player, sc: *scene.Scene, i: intent.Intent, dt: f64) {
 up fn Player.view(f: *Player, frame: *camera.Frame) -> camera.Camera {
     f.link()
     return f.director.view(frame)
+}
+
+/// The pose shown this frame (for the listener, say), linked like `view`.
+up fn Player.pose(f: *Player, frame: *camera.Frame) -> follow.Pose {
+    f.link()
+    return f.director.pose(frame)
 }

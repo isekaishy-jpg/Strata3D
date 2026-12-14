@@ -1,0 +1,160 @@
+//! Checks for `play/sound`, the game's side of sound, rendered offline (no device). Run by
+//! build.ps1 test.
+use kit.math.linalg as v
+use kit.physics.world as w
+use std.math
+use std.mem
+use kit.strata3d.physics.physics as phys
+use kit.strata3d.assets.world
+use kit.strata3d.play.follow
+use kit.strata3d.play.intent
+use kit.strata3d.play.movement
+use kit.strata3d.play.scene
+use kit.strata3d.play.character as ch
+use kit.strata3d.play.movers
+use kit.strata3d.play.shot
+use kit.strata3d.play.sound
+use kit.strata3d.audio.system
+use kit.strata3d.audio.bus
+use kit.strata3d.audio.falloff
+use kit.strata3d.audio.procedural as proc
+
+let SR: i64 = 48000
+
+fn started() -> system.AudioSystem {
+    var s = system.AudioSystem {}
+    assert(s.start(system.offline(SR)))
+    s.listen(v.Vec3 {}, v.vec3(0.0, 0.0, 1.0), v.vec3(0.0, 1.0, 0.0), v.Vec3 {})
+    return s
+}
+
+fn hear(s: *system.AudioSystem, seconds: f64) -> f64 {
+    var buf: [960]f32 = [0.0; 960]
+    let blocks = (seconds*100.0) as i64
+    var sum = 0.0
+    loop b in 0..blocks {
+        _ = s.render(&buf[0], 480)
+        loop i in 0..960 { sum += buf[i] as f64*buf[i] as f64 }
+    }
+    return math.sqrt(sum/(blocks*960) as f64)
+}
+
+test "footsteps follow the distance walked, on the surface underfoot, and landings sound by fall" {
+    var s = started()
+    defer s.free()
+    var o = sound.sound(&s, 5)
+    defer o.free()
+    var sc = scene.Scene.new()
+    defer sc.free()
+    let wood = sc.solid(v.vec3(-20.0, -1.0, -20.0), v.vec3(20.0, 0.0, 0.0))
+    let stone = sc.solid(v.vec3(-20.0, -1.0, 0.0), v.vec3(20.0, 0.0, 20.0))
+    let shelf = sc.solid(v.vec3(-1.0, 3.0, 25.0), v.vec3(1.0, 3.5, 27.0))
+    o.mark(wood, sound.Material.Wood)
+    o.mark(stone, sound.Material.Silent)
+    assert(o.underfoot(&sc, v.vec3(0.0, 0.0, -5.0)) == sound.Material.Wood)
+    assert(o.underfoot(&sc, v.vec3(0.0, 0.0, 5.0)) == sound.Material.Silent)
+    assert(o.underfoot(&sc, v.vec3(0.0, 3.5, 26.0)) == sound.Material.Stone)   // unmarked: the default
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0, 0.0, -15.0), movement.walker())
+    let dt = 1.0/120.0
+    // Stand still, then walk 6 m on the wood.
+    var t = 0
+    loop t < 120 { c.drive(intent.Intent {}, 0.0, 0.0) sc.begin(dt) c.tick(&sc, dt) sc.end(dt) o.character(&s, &sc, &c, dt) t += 1 }
+    let still = o.feet.next
+    let from = c.feet().z
+    loop c.feet().z < from + 6.0 && t < 2000 { c.drive(intent.Intent { move_z: 1.0 }, 0.0, 0.0) sc.begin(dt) c.tick(&sc, dt) sc.end(dt) o.character(&s, &sc, &c, dt) t += 1 }
+    let steps = o.feet.next - still
+    assert(steps >= 6 && steps <= 9)
+    assert(hear(&s, 0.2) > 0.0005)
+    // On the silent floor: nothing.
+    c.teleport(v.vec3(0.0, 0.0, 5.0))
+    let before = o.feet.next
+    loop k in 0..240 { c.drive(intent.Intent { move_z: 1.0 }, 0.0, 0.0) sc.begin(dt) c.tick(&sc, dt) sc.end(dt) o.character(&s, &sc, &c, dt) }
+    assert(o.feet.next == before)
+    // A landing on the wood from 3 m.
+    c.teleport(v.vec3(0.0, 3.0, -10.0))
+    var landed = false
+    loop k in 0..240 {
+        c.drive(intent.Intent {}, 0.0, 0.0) sc.begin(dt) c.tick(&sc, dt) sc.end(dt)
+        if c.events.landed { landed = true assert(c.events.fall_speed > 5.0) }
+        o.character(&s, &sc, &c, dt)
+    }
+    assert(landed && o.feet.next == before + 1)
+    assert(shelf >= 0)
+}
+
+test "rigid bodies knock once when they strike, not while they rest" {
+    var s = started()
+    defer s.free()
+    var o = sound.sound(&s, 9)
+    defer o.free()
+    var sc = scene.Scene.new()
+    defer sc.free()
+    sc.rigid_mode = scene.Rigid.Stepped
+    _ = sc.rigid.add_box(phys.BodyKind.Static, v.vec3(0.0, -0.5, 6.0), world.quat_identity(), v.vec3(5.0, 0.5, 5.0), 0.0, world.INVALID_ENTITY)
+    let crate = sc.rigid.add_box(phys.BodyKind.Dynamic, v.vec3(0.0, 2.0, 6.0), world.quat_identity(), v.vec3(0.3, 0.3, 0.3), 8.0, world.INVALID_ENTITY)
+    o.mark_rigid(crate as i64, sound.Material.Wood)
+    let dt = 1.0/120.0
+    var first: i64 = -1
+    loop k in 0..360 {
+        sc.begin(dt) sc.end(dt)
+        let n = o.knocks.next
+        o.physics(&s, &sc)
+        if o.knocks.next > n && first < 0 { first = k }
+    }
+    // It fell about 1.7 m, knocked on landing and maybe on a bounce, then rested in silence.
+    assert(first > 40 && first < 120 && o.knocks.next >= 1 && o.knocks.next <= 3)
+    let settled = o.knocks.next
+    loop k in 0..240 { sc.begin(dt) sc.end(dt) o.physics(&s, &sc) }
+    assert(o.knocks.next == settled)
+    assert(hear(&s, 0.1) >= 0.0)
+}
+
+test "a machine hums while its body moves, louder with speed, and goes quiet when it stops" {
+    var s = started()
+    defer s.free()
+    var o = sound.sound(&s, 3)
+    defer o.free()
+    var sc = scene.Scene.new()
+    defer sc.free()
+    let door = sc.solid(v.vec3(-1.0, 0.0, 4.0), v.vec3(1.0, 2.5, 4.2))
+    let hum = proc.hum_cue(&s, 60.0, falloff.gameplay())
+    assert(hum >= 0)
+    assert(o.machine(door, hum, 1.0) == 0)
+    var open = movers.Slide { body: door, axis: movers.Axis.X, edge: movers.Edge.High, target: 3.0, max_speed: 1.0, active: true }
+    let dt = 1.0/120.0
+    loop k in 0..60 { sc.begin(dt) open.tick(&sc, dt) sc.end(dt) o.machines(&s, &sc) _ = hear(&s, 0.01) }
+    assert(o.machines[0].emitter.playing(&s))
+    let moving = hear(&s, 0.2)
+    assert(moving > 0.005)
+    loop k in 0..600 { sc.begin(dt) open.tick(&sc, dt) sc.end(dt) o.machines(&s, &sc) _ = hear(&s, 0.01) }
+    assert(open.arrived(&sc))
+    assert(!o.machines[0].emitter.playing(&s))
+    assert(hear(&s, 0.2) < moving*0.01)
+}
+
+test "walls block the path to a sound, and the listener follows the director's pose" {
+    var s = started()
+    defer s.free()
+    var o = sound.sound(&s, 1)
+    defer o.free()
+    var sc = scene.Scene.new()
+    defer sc.free()
+    _ = sc.solid(v.vec3(-4.0, -2.0, 4.0), v.vec3(4.0, 4.0, 4.3))
+    var walls = sound.Walls { scene: &sc }
+    assert(walls.blocked(v.vec3(0.0, 1.0, 0.0), v.vec3(0.0, 1.0, 8.0)) == 1.0)
+    assert(walls.blocked(v.vec3(0.0, 1.0, 0.0), v.vec3(0.0, 1.0, 3.0)) == 0.0)
+    // Past the wall's edge, only the inner ray is stopped.
+    let edge = walls.blocked(v.vec3(4.1, 1.0, 0.0), v.vec3(4.1, 1.0, 8.0))
+    assert(edge > 0.0 && edge < 1.0)
+    let pose = follow.Pose { eye: v.vec3(1.0, 1.7, 2.0), yaw: 0.0 }
+    o.listen(&s, pose, 1.0/60.0)
+    assert(s.listener().sub(pose.eye).length() == 0.0)
+    var c = shot.Cinematic {}
+    c.playing = true
+    o.cinematic(&s, &c)
+    assert(o.cinematic_id != 0)
+    c.playing = false
+    o.cinematic(&s, &c)
+    assert(o.cinematic_id == 0)
+}

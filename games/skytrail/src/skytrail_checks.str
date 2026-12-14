@@ -36,6 +36,9 @@ use kit.strata3d.render.host
 use kit.window.run
 use flight
 use game
+use sky_sound
+use kit.strata3d.audio.system
+use std.time
 
 // Compile-time GPU ABI layout invariants (CPU <-> GLSL std430 / vertex input).
 assert(sizeof(geometry.Vertex) == 48)
@@ -64,6 +67,45 @@ test "all eight gates are reachable with keyboard controls" {
     assert(!g.active)
     g.toggle()
     assert(g.active && g.passed == 0 && g.score == 0 && g.pos.z == 0.0)
+}
+
+test "the course sounds: wind with speed, bells at each gate, the finish, and composed music" {
+    var o = sky_sound.SkySound {}
+    defer o.free()
+    assert(o.start(system.offline(48000)))
+    assert(o.audio.record(40.0))
+    var g = flight.Flight {}
+    g.toggle()
+    var buf = [0.0 as f32; 800]
+    var energy = 0.0
+    var flew = 0
+    // Miss the first gate on purpose, then make the rest.
+    loop i in 0..2400 {
+        if g.finished() { break }
+        let diff = flight.gate(g.passed).sub(g.pos)
+        var x = if diff.x > 0.0 { 1.0 } else { -1.0 }
+        var y = if diff.y > 0.0 { 1.0 } else { -1.0 }
+        if g.passed == 0 { x = 1.0 y = -1.0 }
+        g.tick(x, y)
+        o.tick(&g, false, clock.STEP)
+        _ = o.audio.render(&buf[0], 400)
+        loop k in 0..800 { energy += buf[k] as f64*buf[k] as f64 }
+        flew += 1
+    }
+    assert(g.finished() && o.missed == 1 && o.perfect == 7 && o.finished && energy > 1.0)
+    // The settings muffle it, and lift when closed.
+    o.tick(&g, true, clock.STEP)
+    assert(o.muffle != 0)
+    o.tick(&g, false, clock.STEP)
+    assert(o.muffle == 0)
+    // The music arrives once composed.
+    var waited = 0
+    loop !o.playing_music && waited < 6000 { time.sleep_ms(5) o.tick(&g, false, clock.STEP) waited += 1 }
+    assert(o.playing_music && o.score.playing(&o.audio) >= 0)
+    // Some of the music for the listening render, then save it next to the preview.
+    loop k in 0..1200 { o.tick(&g, false, clock.STEP) _ = o.audio.render(&buf[0], 400) }
+    fs.mkdir_all("docs") catch {}
+    assert(o.audio.save_recording("docs/skytrail.wav"))
 }
 
 test "a miss advances the course once and a pause freezes simulation" {

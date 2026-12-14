@@ -4,6 +4,13 @@ use kit.strata3d.play.intent
 use kit.math.linalg as v
 use std.fmt
 use tide_audio
+use tide_sound
+use std.fs
+use kit.music.adaptive
+use kit.strata3d.audio.system
+use kit.strata3d.audio.live
+use std.atomic
+use std.math
 
 fn verify_clearance(s: *game.Station) {
     // The carriage and the two gate leaves must clear every static collider,
@@ -83,6 +90,102 @@ fn throw_test() {
     fmt.println("Caught thrown cell in lift socket")
 }
 
+// The sound hosted on the engine's audio system (rendered offline) is the original, sample for
+// sample: the same packed controls give the same output as calling its mixer directly.
+fn hosted_parity() {
+    var direct = tide_audio.Sound {}
+    var hosted = system.AudioSystem {}
+    assert(hosted.start(system.offline(48000)))
+    defer hosted.free()
+    var bed = system.bed()
+    bed.fade_in = 0.0
+    let id = hosted.cue(bed)
+    assert(system.host_live(&hosted,id,tide_audio.Sound {}) != null)
+    let voice = hosted.play_variation(id,0,v.Vec3 {})
+    // The sea, the stage-two bell and the motor at speed.
+    let packed: i64 = 1+game.SOCKET+16+60*32
+    atomic.store(&direct.control,packed,atomic.Order.Release)
+    assert(hosted.send(voice,live.Command { a: packed }))
+    let n: i64 = 48000
+    var want = [0.0 as f32;96000]
+    var got = [0.0 as f32;96000]
+    direct.mix(&want[0],n)
+    var done: i64 = 0
+    loop done < n { done += hosted.render(&got[done*2],480) }
+    var worst = 0.0
+    var loud = 0.0
+    loop i in 0..(n*2) {
+        worst = math.max_f64(worst,math.abs_f64((want[i]-got[i]) as f64))
+        loud = math.max_f64(loud,math.abs_f64(want[i] as f64))
+    }
+    fmt.println("Hosted relay sound matches the original exactly over one second (peak {})",loud)
+    assert(loud > 0.01 && worst == 0.0)
+}
+
+// Renders one tick of sound; returns its energy.
+fn listen_tick(a: *system.AudioSystem) -> f64 {
+    var buf = [0.0 as f32;800]
+    _ = a.render(&buf[0],400)
+    var e = 0.0
+    loop k in 0..800 { e += buf[k] as f64*buf[k] as f64 }
+    return e
+}
+
+// The music follows the stages on its own bar line, the opening plays under the cinematic mix, and
+// the lift hums while it rises.
+fn music_check() {
+    var s = game.start()
+    defer s.destroy()
+    s.play_intro()
+    var a = system.AudioSystem {}
+    assert(a.start(system.offline(48000)))
+    defer a.free()
+    var extras = tide_sound.Extras {}
+    defer extras.free()
+    assert(extras.start(&a,&s))
+    // The relay's own sound too, as the game plays it, for the listening render.
+    var bed = system.bed()
+    bed.fade_in = 0.0
+    let bed_id = a.cue(bed)
+    assert(system.host_live(&a,bed_id,tide_audio.Sound {}) != null)
+    let bed_voice = a.play_variation(bed_id,0,v.Vec3 {})
+    var controls = tide_audio.Sound {}
+    assert(a.record(10.0))
+    assert(tide_sound.state_for(game.CELL) == adaptive.MusicState.Calm && tide_sound.state_for(game.DONE) == adaptive.MusicState.Victory)
+    var music = 0.0
+    loop i in 0..240 {
+        s.tick(intent.Intent {},false)
+        _ = a.send(bed_voice,live.Command { a: controls.update(&s) })
+        extras.tick(&a,&s)
+        a.tick(1.0/120.0)
+        music += listen_tick(&a)
+    }
+    assert(extras.noise.cinematic_id != 0 && extras.score.adaptive_state() == adaptive.MusicState.Calm)
+    // Skip ahead to the valve: tension within two bars, and the lift's hum as it rises.
+    s.skip_intro()
+    s.stage = game.VALVE
+    var hummed = false
+    loop i in 0..720 {
+        s.tick(intent.Intent {},false)
+        _ = a.send(bed_voice,live.Command { a: controls.update(&s) })
+        extras.tick(&a,&s)
+        a.tick(1.0/120.0)
+        _ = listen_tick(&a)
+        if extras.noise.machines[0].emitter.playing(&a) { hummed = true }
+    }
+    assert(extras.score.adaptive_state() == adaptive.MusicState.Tension && hummed)
+    fs.mkdir_all("docs") catch {}
+    assert(a.save_recording("docs/tidebreak.wav"))
+    // The relay's own sound, for comparison: the music sits under it.
+    var relay = tide_audio.Sound {}
+    var samples = [0.0 as f32;96000]
+    atomic.store(&relay.control,1+game.VALVE,atomic.Order.Release)
+    relay.mix(&samples[0],48000)
+    var sea = 0.0
+    loop i in 0..96000 { sea += samples[i] as f64*samples[i] as f64 }
+    fmt.println("Music RMS {} over the opening, relay RMS {}",math.sqrt(music/(240.0*800.0)),math.sqrt(sea/96000.0))
+}
+
 up fn main() -> i64 {
     throw_test()
     var s = game.start()
@@ -130,7 +233,7 @@ up fn main() -> i64 {
     assert(s.stage == game.DONE && !s.ready())
     var audio = tide_audio.Sound {}
     var samples = [0.0 as f32;2048]
-    audio.update(&s)
+    _ = audio.update(&s)
     audio.mix(&samples[0],1024)
     var energy = 0.0
     loop i in 0..2048 {
@@ -139,6 +242,8 @@ up fn main() -> i64 {
         energy += x*x
     }
     assert(energy > 0.001)
+    hosted_parity()
+    music_check()
     fmt.println("Tidebreak complete at {} seconds",s.time)
     return 0
 }

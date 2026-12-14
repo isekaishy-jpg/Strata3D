@@ -24,6 +24,8 @@ use kit.strata3d.play.shot
 use kit.camera.pogo_adapter as pa
 use kit.strata3d.play.options
 use kit.strata3d.play.options_panel as opanel
+use kit.strata3d.audio.options as aopt
+use kit.strata3d.audio.system
 use kit.text.label
 use kit.window.run
 use std.mem
@@ -895,11 +897,13 @@ test "options apply to cameras and the player, and toggles turn held keys into s
     assert(!t.filter(intent.Intent {}).sprint)
 }
 
-fn click_at(m: *opanel.Panel, o: *options.Options, xy: [2]i32) -> bool {
-    let down = m.route(o, run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left, xy[0] as i64, xy[1] as i64) })
-    let up_ = m.route(o, run.Event { window: 1, mods: 0, kind: run.EventKind.MouseUp(run.MouseButton.Left, xy[0] as i64, xy[1] as i64) })
-    return down || up_
+fn click_with(m: *opanel.Panel, o: *options.Options, a: ?*aopt.AudioOptions, xy: [2]i32) -> opanel.Change {
+    let down = m.route(o, a, run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left, xy[0] as i64, xy[1] as i64) })
+    let up_ = m.route(o, a, run.Event { window: 1, mods: 0, kind: run.EventKind.MouseUp(run.MouseButton.Left, xy[0] as i64, xy[1] as i64) })
+    return if down != opanel.Change.Nothing { down } else { up_ }
 }
+
+fn click_at(m: *opanel.Panel, o: *options.Options, xy: [2]i32) -> bool { return click_with(m, o, null, xy) == opanel.Change.Player }
 
 test "the options panel cycles values under real clicks and closes on Done or Escape" {
     var lctx = label.Context.new(&mem.heap)
@@ -909,7 +913,8 @@ test "the options panel cycles values under real clicks and closes on Done or Es
     var m = opanel.Panel {}
     defer m.free()
     m.show()
-    assert(m.arrange(&lctx, &o, 960, 540, 1.0, 0, 0, 960, 540))
+    assert(m.arrange(&lctx, &o, null, 960, 540, 1.0, 0, 0, 960, 540))
+    assert(m.center("tab-audio")[0] == -1)    // no audio options, no tabs
     let fov = m.center("fov")
     let view = m.center("view")
     let done = m.center("done")
@@ -919,10 +924,48 @@ test "the options panel cycles values under real clicks and closes on Done or Es
     assert(click_at(&m, &o, view) && o.third_person)
     assert(click_at(&m, &o, m.center("shake")) && o.shake == 0)
     assert(click_at(&m, &o, m.center("sprint")) && o.toggle_sprint)
-    assert(m.arrange(&lctx, &o, 960, 540, 1.0, 0, 0, 960, 540))   // rebinds the new values
+    assert(m.arrange(&lctx, &o, null, 960, 540, 1.0, 0, 0, 960, 540))   // rebinds the new values
     assert(!click_at(&m, &o, done) && !m.open)
     m.show()
-    assert(!m.route(&o, run.Event { window: 1, mods: 0, kind: run.EventKind.KeyDown(run.ESCAPE, 0, false) }) && !m.open)
+    assert(m.route(&o, null, run.Event { window: 1, mods: 0, kind: run.EventKind.KeyDown(run.ESCAPE, 0, false) }) == opanel.Change.Nothing && !m.open)
+}
+
+test "the options panel's Audio tab steps volumes and switches sound settings, then applies them" {
+    var lctx = label.Context.new(&mem.heap)
+    defer lctx.free()
+    assert(lctx.init())
+    var o = options.Options {}
+    var a = aopt.AudioOptions {}
+    var m = opanel.Panel {}
+    defer m.free()
+    m.show()
+    assert(m.arrange(&lctx, &o, &a, 960, 540, 1.0, 0, 0, 960, 540))
+    // The player tab still works with the tab bar above it.
+    assert(click_with(&m, &o, &a, m.center("bob")) == opanel.Change.Player && o.bob)
+    assert(click_with(&m, &o, &a, m.center("tab-audio")) == opanel.Change.Nothing)
+    assert(m.arrange(&lctx, &o, &a, 960, 540, 1.0, 0, 0, 960, 540))
+    assert(m.center("fov")[0] == -1 && m.center("music+")[0] > 0)
+    assert(click_with(&m, &o, &a, m.center("music+")) == opanel.Change.Audio && a.music == 9)
+    assert(click_with(&m, &o, &a, m.center("master-")) == opanel.Change.Audio && a.master == 9)
+    assert(click_with(&m, &o, &a, m.center("mono")) == opanel.Change.Audio && a.mono)
+    assert(click_with(&m, &o, &a, m.center("range")) == opanel.Change.Audio && a.range == aopt.Range.Night)
+    assert(click_with(&m, &o, &a, m.center("focus")) == opanel.Change.Audio && a.focus == system.Focus.Mute)
+    assert(click_with(&m, &o, &a, m.center("sound")) == opanel.Change.Audio && !a.sound)
+    loop k in 0..12 { _ = click_with(&m, &o, &a, m.center("music+")) }
+    assert(a.music == 10)
+    // Back to the player tab, then Done.
+    assert(click_with(&m, &o, &a, m.center("tab-player")) == opanel.Change.Nothing)
+    assert(m.arrange(&lctx, &o, &a, 960, 540, 1.0, 0, 0, 960, 540))
+    assert(m.center("fov")[0] > 0)
+    _ = click_with(&m, &o, &a, m.center("done"))
+    assert(!m.open)
+    // Applied: volumes follow the steps (squared).
+    var s = system.AudioSystem {}
+    assert(s.start(system.offline(48000)))
+    defer s.free()
+    a.master = 5
+    a.apply(&s, 0.0)
+    assert(aopt.gain(5) == 0.25 && aopt.gain(10) == 1.0 && aopt.gain(0) == 0.0 && aopt.nudge(10, 1) == 10)
 }
 
 // ---- The physics kit's own coupling: pushes and support on loose rigid bodies -------------

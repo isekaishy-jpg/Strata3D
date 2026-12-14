@@ -1,0 +1,49 @@
+//! The player's sound options: volumes in steps, sound on or off, what losing focus does, dynamic
+//! range and mono output. A game keeps one `AudioOptions`, shows the options panel's Audio tab to
+//! edit it, and calls `apply` after a change.
+use kit.strata3d.audio.system
+use kit.strata3d.audio.bus
+
+/// The whole range, or night mode (compressed, for listening quietly).
+up type Range = | Full | Night
+
+up let STEPS: i32 = 10
+
+up type AudioOptions = {
+    master: i32 = 10,           // each 0 (silent) to STEPS (full)
+    music: i32 = 8,
+    effects: i32 = 10,          // the world bus: footsteps, impacts, machinery
+    ambience: i32 = 10,
+    voice: i32 = 10,
+    interface: i32 = 8,
+    sound: bool = true,         // the device on or off
+    focus: system.Focus = system.Focus.Duck,
+    range: Range = Range.Full,
+    mono: bool = false,
+}
+
+/// A volume step as gain: squared, so the steps sound evenly spaced.
+up fn gain(step: i32) -> f64 {
+    let x = (if step < 0 { 0 as i32 } else if step > STEPS { STEPS } else { step }) as f64/STEPS as f64
+    return x*x
+}
+
+/// One step up or down, within the range.
+up fn nudge(step: i32, by: i32) -> i32 {
+    let n = step + by
+    return if n < 0 { 0 as i32 } else if n > STEPS { STEPS } else { n }
+}
+
+/// Puts the options onto the audio system, moving volumes over `seconds`.
+up fn AudioOptions.apply(o: *AudioOptions, s: *system.AudioSystem, seconds: f64) {
+    s.volume(bus.Bus.Master, gain(o.master), seconds)
+    s.volume(bus.Bus.Music, gain(o.music), seconds)
+    s.volume(bus.Bus.World, gain(o.effects), seconds)
+    s.volume(bus.Bus.Ambience, gain(o.ambience), seconds)
+    s.volume(bus.Bus.Voice, gain(o.voice), seconds)
+    s.volume(bus.Bus.Interface, gain(o.interface), seconds)
+    s.set_enabled(o.sound)
+    s.focus_policy(o.focus)
+    s.night(o.range == Range.Night)
+    s.mono(o.mono)
+}

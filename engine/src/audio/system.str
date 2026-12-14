@@ -1,0 +1,936 @@
+//! The sound system: the `kit.audio` engine (on a device, or offline), the bus tree, the listener,
+//! and cues with their voice pools.
+//!
+//! A game calls it from its own thread only. A cue is a recipe for a sound; its variations are audio
+//! files (decoded in memory, or streamed) or procedural renderers (any value with `render_frames`,
+//! `reset_to`, `channels`, `sample_rate` and `total_frames`, as `kit.synth.source.Renderer`), mixed
+//! freely. Every voice a cue can play is made when the variation is added, so playing never
+//! allocates. `play` returns a `Voice`, a handle that stops working when its slot is reused.
+//!
+//! The system's state lives on the heap: an `AudioSystem` value may be moved, and the audio thread
+//! never sees a pointer into it.
+use kit.math.linalg as v
+use kit.audio.engine as eng
+use kit.audio.device as dev
+use kit.audio.source_base as sb
+use kit.audio.resource
+use kit.synth.source as ssrc
+use std.mem
+use std.vec
+use std.math
+use kit.strata3d.audio.bus
+use kit.strata3d.audio.falloff
+use kit.strata3d.audio.live
+use kit.strata3d.audio.fx
+use kit.strata3d.audio.mix
+use kit.strata3d.audio.room
+
+/// What sound does when the game's window loses focus: keeps playing, turns down, or goes silent.
+up type Focus = | Keep | Duck | Mute
+
+/// How blocked the straight path from a sound to the listener is, 0 (clear) to 1 (walled off).
+up type Occluder = interface { fn blocked(from: v.Vec3, to: v.Vec3) -> f64 }
+
+up type Config = {
+    sample_rate: i64 = 48000,
+    channels: i64 = 2,
+    period_ms: i64 = 10,
+    offline: bool = false,       // no device: render with `render`, for tests, previews and export
+    alloc: mem.Allocator = &mem.heap,
+    focus: Focus = Focus.Duck,
+    null_device: bool = false,   // a real device thread on the null backend: no sound card, for tests
+}
+
+/// 48 kHz stereo on the default device, 10 ms blocks.
+up fn game() -> Config { return Config {} }
+/// Shorter blocks: quicker response, more CPU.
+up fn low_latency() -> Config { return Config { period_ms: 5 } }
+/// No device: frames are rendered on demand, exactly the same each run.
+up fn offline(sample_rate: i64) -> Config { return Config { sample_rate: sample_rate, offline: true } }
+
+/// What happens when a cue is asked to play past its instance limit.
+up type Steal = | Oldest | Refuse
+
+/// A recipe for a sound: where it goes, how it varies, and how many may play at once.
+up type Cue = {
+    bus: bus.Bus = bus.Bus.World,
+    positional: bool = true,
+    falloff: falloff.Falloff = falloff.gameplay(),
+    volume: f64 = 1.0,
+    volume_jitter: f64 = 0.0,    // up to this fraction quieter, at random
+    pitch: f64 = 1.0,
+    pitch_jitter: f64 = 0.0,     // up to this many semitones either way, at random
+    pitched: bool = true,        // false skips the engine's pitch resampler: an exact path, fixed pitch
+    looping: bool = false,
+    instances: i64 = 4,          // at most this many at once
+    steal: Steal = Steal.Oldest,
+    cooldown: f64 = 0.0,         // seconds before it may play again
+    fade_in: f64 = 0.0,          // seconds
+    stream: bool = false,        // file variations stream from disk instead of decoding up front
+    occlusion: bool = false,     // positional voices get quieter and muffled behind walls (see `occluder`)
+    seed: u64 = 1,
+}
+
+/// A menu click: on the interface bus, flat, a few at once.
+up fn click() -> Cue { return Cue { bus: bus.Bus.Interface, positional: false, instances: 4, pitch_jitter: 0.3 } }
+/// A footstep: near falloff, varied in pitch and level, never more than two.
+up fn footstep() -> Cue {
+    return Cue { falloff: falloff.near(), volume_jitter: 0.25, pitch_jitter: 1.5, instances: 2, cooldown: 0.08 }
+}
+/// An impact: gameplay falloff, varied, up to eight.
+up fn impact() -> Cue { return Cue { volume_jitter: 0.2, pitch_jitter: 1.0, instances: 8, occlusion: true } }
+/// A looping sound in the world: a hum, a river, a radio.
+up fn loop_3d() -> Cue { return Cue { looping: true, instances: 1, fade_in: 0.4, occlusion: true } }
+/// A looping bed of ambience everywhere.
+up fn bed() -> Cue { return Cue { bus: bus.Bus.Ambience, positional: false, pitched: false, looping: true, instances: 1, fade_in: 1.5 } }
+/// A musical sting over everything.
+up fn stinger() -> Cue { return Cue { bus: bus.Bus.Music, positional: false, pitched: false, instances: 2 } }
+
+/// A playing sound. It stops working when its slot is reused.
+up type Voice = { cue: i64 = -1, slot: i64 = -1, gen: u64 = 0 }
+
+up fn Voice.valid(vo: *Voice) -> bool { return vo.cue >= 0 }
+
+type Slot = {
+    sound: ?*eng.Sound = null,
+    variation: i64 = 0,
+    gen: u64 = 0,
+    started: f64 = 0.0,
+    // A procedural slot owns its renderer and the source chain that reads it.
+    renderer: ?*u8 = null,
+    source: ?*ssrc.SynthSource = null,
+    base: ?*sb.SourceBase = null,
+    hosted: ?*live.Hosted = null,    // a live renderer's command queue
+    owned: ?live.Freeable = null,    // freed after the sound, for renderers that own memory
+    fx: ?*fx.FxNode = null,          // an occludable voice's own filter and gain
+    at: v.Vec3 = v.Vec3 {},          // where it was last placed
+    occluded: f64 = 0.0,
+}
+
+type CueState = {
+    cue: Cue,
+    slots: vec.Vec[Slot],
+    first: vec.Vec[i64],         // each variation's first slot
+    count: vec.Vec[i64],         // and how many slots it has
+    last_variation: i64 = -1,
+    last_play: f64 = -1e9,
+    rng: u64 = 1,
+}
+
+type State = {
+    engine: *eng.Engine,
+    buses: bus.Buses = bus.Buses {},
+    cues: vec.Vec[CueState],
+    cfg: Config = Config {},
+    time: f64 = 0.0,
+    enabled: bool = true,
+    listener: v.Vec3 = v.Vec3 {},
+    mixer: mix.Mixer = mix.Mixer {},
+    rooms: room.Rooms = room.Rooms { outside: room.dry(), current: room.dry() },
+    applied: room.Room = room.dry(),
+    occluder: ?Occluder = null,
+    paused: bool = false,
+    focus_id: i64 = 0,
+    context: ?*dev.Context = null,   // the null backend's, when asked for
+    retry: f64 = 0.0,                // seconds until the next try to reopen a lost device
+    reopened: i64 = 0,
+    // A recording of what `render` produces (offline), for listening renders.
+    rec: ?*f32 = null,
+    rec_cap: i64 = 0,
+    rec_len: i64 = 0,
+}
+
+up type AudioSystem = { st: ?*State = null }
+
+/// Opens the device (or prepares offline rendering) and builds the buses. False if it could not.
+up fn AudioSystem.start(s: *AudioSystem, cfg: Config) -> bool {
+    if s.st != null { return true }
+    var ec = eng.EngineConfig.init()
+    ec.channels = cfg.channels
+    ec.sample_rate = cfg.sample_rate
+    ec.period_size_in_milliseconds = cfg.period_ms
+    ec.no_device = cfg.offline
+    var ctx: ?*dev.Context = null
+    if cfg.null_device && !cfg.offline {
+        let c = mem.heap_alloc(sizeof(dev.Context) as u64) as *dev.Context
+        c.* = dev.Context {}
+        var backends = [dev.Backend.Null]
+        dev.context_init(&mem.heap, backends[0..1], null, c) catch { mem.heap_free(c as *u8) return false }
+        ctx = c
+        ec.context = c
+    }
+    let e = eng.engine_init(cfg.alloc, ec) catch {
+        let c = ctx
+        if c != null { c.free() mem.heap_free(c as *u8) }
+        return false
+    }
+    let made = bus.make(e)
+    if made == null {
+        e.uninit() catch {}
+        let c = ctx
+        if c != null { c.free() mem.heap_free(c as *u8) }
+        return false
+    }
+    let p = mem.heap_alloc(sizeof(State) as u64) as *State
+    p.* = State { engine: e, buses: made, cues: vec.Vec.new[CueState](&mem.heap), cfg: cfg, context: ctx }
+    s.st = p
+    return true
+}
+
+up fn AudioSystem.running(s: *AudioSystem) -> bool { return s.st != null }
+
+/// The `kit.audio` engine itself, for anything the system does not wrap.
+up fn AudioSystem.engine(s: *AudioSystem) -> ?*eng.Engine {
+    let st = s.st
+    if st == null { return null }
+    return st.engine
+}
+
+up fn AudioSystem.buses(s: *AudioSystem) -> ?*bus.Buses {
+    let st = s.st
+    if st == null { return null }
+    return &st.buses
+}
+
+up fn AudioSystem.sample_rate(s: *AudioSystem) -> i64 {
+    let st = s.st
+    return if st == null { 0 } else { st.cfg.sample_rate }
+}
+
+/// Sound on or off: starts or stops the device, keeping everything else.
+up fn AudioSystem.set_enabled(s: *AudioSystem, on: bool) {
+    let st = s.st
+    if st == null || st.enabled == on { return }
+    st.enabled = on
+    if st.cfg.offline { return }
+    if on { st.engine.start() catch {} } else { st.engine.stop() catch {} }
+}
+
+/// True while the sound device is gone (unplugged, disabled, or its driver failed). `tick` tries to
+/// reopen it (the default device) once a second; sounds carry on from where they were.
+up fn AudioSystem.lost(s: *AudioSystem) -> bool {
+    let st = s.st
+    if st == null { return false }
+    let d = st.engine.get_device()
+    return d != null && d.is_lost()
+}
+
+/// How many times a lost device has been reopened.
+up fn AudioSystem.reopened(s: *AudioSystem) -> i64 {
+    let st = s.st
+    return if st == null { 0 } else { st.reopened }
+}
+
+/// Makes the device report itself lost, as if unplugged: for testing what a game does then.
+up fn AudioSystem.inject_loss(s: *AudioSystem) {
+    let st = s.st
+    if st == null { return }
+    let d = st.engine.get_device()
+    if d != null { d.inject_fault(dev.Fault.Lost, 0) }
+}
+
+// Once a second while the device is lost (and sound is on), tries to reopen it.
+fn State.recover(st: *State, dt: f64) {
+    let d = st.engine.get_device()
+    if d == null || !st.enabled || !d.is_lost() { st.retry = 0.0 return }
+    st.retry -= dt
+    if st.retry > 0.0 { return }
+    st.retry = 1.0
+    st.engine.start() catch { return }
+    if d.is_started() { st.reopened += 1 }
+}
+
+up fn AudioSystem.enabled(s: *AudioSystem) -> bool {
+    let st = s.st
+    return st != null && st.enabled
+}
+
+fn State.frames(st: *State, seconds: f64) -> i64 { return (seconds*st.cfg.sample_rate as f64) as i64 }
+
+// Gives bus `i` what the mixer works out for it, over `frames`.
+fn State.apply_bus(st: *State, i: i64, frames: i64) {
+    st.buses.set_volume(bus.bus_of(i), st.mixer.volume(i), frames)
+    let n = st.buses.nodes[i]
+    if n != null { n.set_cutoff(st.mixer.cutoff(i)) }
+}
+
+fn State.apply_mix(st: *State, frames: i64) { loop i in 0..bus.BUS_COUNT { st.apply_bus(i, frames) } }
+
+// Sets the reverb from the current room and the snapshots, over `frames`.
+fn State.apply_room(st: *State, frames: i64) {
+    let r = st.rooms.current
+    let wet = r.wet*st.mixer.reverb()
+    let a = st.applied
+    if math.abs_f64(wet - a.wet) < 1e-4 && math.abs_f64(r.decay - a.decay) < 1e-4 && math.abs_f64(r.damping - a.damping) < 1e-4 { return }
+    st.buses.set_reverb_send(bus.Bus.World, wet, frames)
+    st.buses.set_reverb_send(bus.Bus.Voice, wet, frames)
+    let rv = st.buses.room
+    if rv != null { rv.set(r.decay, r.damping) }
+    st.applied = room.Room { decay: r.decay, damping: r.damping, wet: wet }
+}
+
+/// Moves a bus's own volume to `value` over `seconds` (snapshots then scale it).
+up fn AudioSystem.volume(s: *AudioSystem, which: bus.Bus, value: f64, seconds: f64) {
+    let st = s.st
+    if st == null { return }
+    let i = bus.index(which)
+    st.mixer.base[i] = value
+    st.apply_bus(i, st.frames(seconds))
+}
+
+/// Fades snapshot `snap` in over `seconds`; returns its id for `release`.
+up fn AudioSystem.snapshot(s: *AudioSystem, snap: mix.Snapshot, seconds: f64) -> i64 {
+    let st = s.st
+    if st == null { return 0 }
+    let id = st.mixer.push(snap, seconds)
+    if seconds <= 0.0 { _ = st.mixer.tick(0.0) st.apply_mix(0) st.apply_room(0) }
+    return id
+}
+
+/// Fades snapshot `id` out over `seconds`.
+up fn AudioSystem.release(s: *AudioSystem, id: i64, seconds: f64) {
+    let st = s.st
+    if st == null { return }
+    st.mixer.release(id, seconds)
+    if seconds <= 0.0 { _ = st.mixer.tick(0.0) st.apply_mix(0) st.apply_room(0) }
+}
+
+/// Pauses (or resumes) the game's sound: the world, ambience and voice buses, and the music too if
+/// `music`. Sounds hold their place. The interface bus never pauses.
+up fn AudioSystem.pause(s: *AudioSystem, on: bool, music: bool) {
+    let st = s.st
+    if st == null || st.paused == on { return }
+    st.paused = on
+    let which = [bus.Bus.World, bus.Bus.Ambience, bus.Bus.Voice, bus.Bus.Music]
+    loop k in 0..4 {
+        if k == 3 && !music && on { continue }
+        let g = st.buses.group(which[k])
+        if g != null { if on { g.stop() catch {} } else { g.start() catch {} } }
+    }
+}
+
+up fn AudioSystem.paused(s: *AudioSystem) -> bool {
+    let st = s.st
+    return st != null && st.paused
+}
+
+/// Tells the system whether the game's window has focus; it follows the configured `Focus`.
+up fn AudioSystem.focus(s: *AudioSystem, has: bool) {
+    let st = s.st
+    if st == null || st.cfg.focus == Focus.Keep { return }
+    if !has && st.focus_id == 0 {
+        let level = if st.cfg.focus == Focus.Mute { 0.0 } else { 0.25 }
+        st.focus_id = st.mixer.push(mix.focus_lost(level), 0.3)
+    }
+    if has && st.focus_id != 0 {
+        st.mixer.release(st.focus_id, 0.5)
+        st.focus_id = 0
+    }
+}
+
+/// Changes what losing focus does (see `focus`), applying it at once if focus is lost now.
+up fn AudioSystem.focus_policy(s: *AudioSystem, f: Focus) {
+    let st = s.st
+    if st == null || st.cfg.focus == f { return }
+    let lost = st.focus_id != 0
+    if lost { s.focus(true) }
+    st.cfg.focus = f
+    if lost { s.focus(false) }
+}
+
+/// Night mode: compresses the whole mix, for listening quietly.
+up fn AudioSystem.night(s: *AudioSystem, on: bool) {
+    let st = s.st
+    if st == null { return }
+    let n = st.buses.fx(bus.Bus.Master)
+    if n != null { n.set_bypass(bus.NIGHT_EFFECT, !on) }
+}
+
+/// Mono output: every speaker plays the whole mix.
+up fn AudioSystem.mono(s: *AudioSystem, on: bool) {
+    let st = s.st
+    if st == null { return }
+    let n = st.buses.fx(bus.Bus.Master)
+    if n != null { n.set_bypass(bus.MONO_EFFECT, !on) }
+}
+
+/// Ducks bus `which` by `depth` (0 to 1) while bus `under` is louder than `threshold` (RMS),
+/// over `attack` seconds, recovering over `release`. Music and ambience duck under voice already.
+up fn AudioSystem.duck(s: *AudioSystem, which: bus.Bus, under: bus.Bus, depth: f64, threshold: f64, attack: f64, release: f64) {
+    let st = s.st
+    if st == null { return }
+    let n = st.buses.fx(which)
+    if n != null { n.duck_under(st.buses.fx(under), depth, threshold, attack, release) }
+}
+
+/// Stops bus `which` ducking.
+up fn AudioSystem.no_duck(s: *AudioSystem, which: bus.Bus) {
+    let st = s.st
+    if st == null { return }
+    let n = st.buses.fx(which)
+    if n != null { n.duck_under(null, 0.0, 1.0, 0.05, 0.5) }
+}
+
+/// How loud bus `which` is now (followed RMS).
+up fn AudioSystem.level(s: *AudioSystem, which: bus.Bus) -> f64 {
+    let st = s.st
+    if st == null { return 0.0 }
+    let n = st.buses.fx(which)
+    return if n == null { 0.0 } else { n.level() }
+}
+
+/// Adds a reverb zone; the listener's zone sets the reverb as it moves (see `tick`).
+up fn AudioSystem.room(s: *AudioSystem, z: room.Zone) -> i64 {
+    let st = s.st
+    if st == null { return -1 }
+    return st.rooms.add(z)
+}
+
+/// The room outside every zone (dry until set).
+up fn AudioSystem.outside(s: *AudioSystem, r: room.Room) {
+    let st = s.st
+    if st != null { st.rooms.outside = r }
+}
+
+up fn AudioSystem.clear_rooms(s: *AudioSystem) {
+    let st = s.st
+    if st != null { st.rooms.clear() }
+}
+
+/// What the system asks how blocked each occludable voice is (see `Cue.occlusion`), every tick.
+up fn AudioSystem.occluder(s: *AudioSystem, o: Occluder) {
+    let st = s.st
+    if st != null { st.occluder = o }
+}
+
+up fn AudioSystem.no_occluder(s: *AudioSystem) {
+    let st = s.st
+    if st != null { st.occluder = null }
+}
+
+// The engine's spatializer is right handed; the engine's world is left handed (+X right, +Y up,
+// +Z ahead). Mirroring X carries every position and direction across.
+fn mirror(p: v.Vec3) -> v.Vec3 { return v.vec3(-p.x, p.y, p.z) }
+
+/// Where the listener is and which way it faces, once a frame (from the camera).
+up fn AudioSystem.listen(s: *AudioSystem, position: v.Vec3, forward: v.Vec3, upward: v.Vec3, velocity: v.Vec3) {
+    let st = s.st
+    if st == null { return }
+    st.listener = position
+    let e = st.engine
+    let p = mirror(position)
+    let f = mirror(forward)
+    let u = mirror(upward)
+    let vel = mirror(velocity)
+    e.listener_set_position(0, p.x as f32, p.y as f32, p.z as f32)
+    e.listener_set_direction(0, f.x as f32, f.y as f32, f.z as f32)
+    e.listener_set_world_up(0, u.x as f32, u.y as f32, u.z as f32)
+    e.listener_set_velocity(0, vel.x as f32, vel.y as f32, vel.z as f32)
+}
+
+/// Where the listener was last placed (world coordinates).
+up fn AudioSystem.listener(s: *AudioSystem) -> v.Vec3 {
+    let st = s.st
+    return if st == null { v.Vec3 {} } else { st.listener }
+}
+
+// Occlusion `a` (0 to 1) as a voice's gain and cutoff: down to 0.35 and 700 Hz walled off.
+fn muffle(n: *fx.FxNode, a: f64) {
+    let x = math.min_f64(math.max_f64(a, 0.0), 1.0)
+    n.set_gain(1.0 - 0.65*x)
+    n.set_cutoff(if x <= 0.0 { fx.OPEN } else { math.exp(math.ln(fx.OPEN) + (math.ln(700.0) - math.ln(fx.OPEN))*x) })
+}
+
+fn State.occlude_all(st: *State) {
+    let o = st.occluder
+    if o == null { return }
+    loop i in 0..st.cues.len {
+        let cs = &st.cues.ptr[i]
+        if !cs.cue.occlusion { continue }
+        loop k in 0..cs.slots.len {
+            let sl = &cs.slots.ptr[k]
+            let n = sl.fx
+            let snd = sl.sound
+            if n == null || snd == null || !snd.is_playing() { continue }
+            let a = o.blocked(sl.at, st.listener)
+            if math.abs_f64(a - sl.occluded) > 1e-3 { sl.occluded = a muffle(n, a) }
+        }
+    }
+}
+
+/// Advances the system once a frame or tick: cooldowns and voice ages, snapshot fades, the
+/// listener's room, and occlusion.
+up fn AudioSystem.tick(s: *AudioSystem, dt: f64) {
+    let st = s.st
+    if st == null { return }
+    st.time += dt
+    let frames = st.frames(dt)
+    st.recover(dt)
+    if st.mixer.tick(dt) { st.apply_mix(frames) }
+    _ = st.rooms.step(st.listener, dt)
+    st.apply_room(frames)
+    st.occlude_all()
+}
+
+/// Renders `frames` frames into `out` (interleaved f32). Offline systems only.
+up fn AudioSystem.render(s: *AudioSystem, out: *f32, frames: i64) -> i64 {
+    let st = s.st
+    if st == null || !st.cfg.offline { return 0 }
+    let n = st.engine.read_pcm_frames(out, frames)
+    let rec = st.rec
+    if rec != null && n > 0 {
+        let ch = st.cfg.channels
+        let take = if st.rec_len + n > st.rec_cap { st.rec_cap - st.rec_len } else { n }
+        loop i in 0..(take*ch) { rec[st.rec_len*ch + i] = out[i] }
+        st.rec_len += take
+    }
+    return n
+}
+
+/// Starts keeping what `render` produces, up to `seconds` (offline systems only), for
+/// `save_recording`: a listening render of a check or preview run.
+up fn AudioSystem.record(s: *AudioSystem, seconds: f64) -> bool {
+    let st = s.st
+    if st == null || !st.cfg.offline || st.rec != null { return false }
+    st.rec_cap = (seconds*st.cfg.sample_rate as f64) as i64
+    st.rec = mem.heap_alloc((st.rec_cap*st.cfg.channels*4) as u64) as *f32
+    st.rec_len = 0
+    return true
+}
+
+/// How many seconds have been recorded.
+up fn AudioSystem.recorded(s: *AudioSystem) -> f64 {
+    let st = s.st
+    return if st == null { 0.0 } else { st.rec_len as f64/st.cfg.sample_rate as f64 }
+}
+
+/// Writes the recording as a 16-bit WAV at `path` (turned down only if it would clip) and ends it.
+up fn AudioSystem.save_recording(s: *AudioSystem, path: str) -> bool {
+    let st = s.st
+    if st == null { return false }
+    let rec = st.rec
+    if rec == null || st.rec_len == 0 { return false }
+    var done = true
+    _ = ssrc.write_wav_f32(&mem.heap, path, rec, st.rec_len, st.cfg.channels, st.cfg.sample_rate, -0.5) catch { done = false ssrc.AudioStats {} }
+    mem.heap_free(rec as *u8)
+    st.rec = null
+    st.rec_len = 0
+    return done
+}
+
+/// Registers a cue and returns its id. Add variations with `add_file` or `host`.
+up fn AudioSystem.cue(s: *AudioSystem, c: Cue) -> i64 {
+    let st = s.st
+    if st == null { return -1 }
+    st.cues.push(CueState { cue: c, slots: vec.Vec.new[Slot](&mem.heap), first: vec.Vec.new[i64](&mem.heap),
+        count: vec.Vec.new[i64](&mem.heap), rng: c.seed *% 0x9e3779b97f4a7c15 +% 1 })
+    return st.cues.len - 1
+}
+
+up fn AudioSystem.cue_settings(s: *AudioSystem, id: i64) -> ?*Cue {
+    let st = s.st
+    if st == null || id < 0 || id >= st.cues.len { return null }
+    return &st.cues.ptr[id].cue
+}
+
+fn State.rate(st: *State) -> i64 { return st.engine.get_sample_rate() }
+
+fn State.flags(st: *State, c: *Cue) -> resource.SourceFlags {
+    var f: resource.SourceFlags = if c.stream { eng.SOUND_FLAG_STREAM } else { eng.SOUND_FLAG_DECODE }
+    if !c.positional { f = f | eng.SOUND_FLAG_NO_SPATIALIZATION }
+    if !c.pitched { f = f | eng.SOUND_FLAG_NO_PITCH }
+    return f
+}
+
+// An occludable voice's own effect node, between its sound and its bus.
+fn State.voice_fx(st: *State, c: *Cue, snd: *eng.Sound) -> ?*fx.FxNode {
+    if !c.occlusion || !c.positional { return null }
+    let g = st.buses.group(c.bus)
+    if g == null { return null }
+    let n = fx.fx_node_new(st.engine, &g.node.base, 0)
+    if n == null { return null }
+    snd.node.base.attach_output_bus(0, &n.base, 0) catch { n.free() return null }
+    return n
+}
+
+/// Adds an audio file (WAV, FLAC or MP3) as a variation of cue `id`, with one voice per instance.
+up fn AudioSystem.add_file(s: *AudioSystem, id: i64, path: str) -> bool {
+    let st = s.st
+    if st == null || id < 0 || id >= st.cues.len { return false }
+    let cs = &st.cues.ptr[id]
+    let flags = st.flags(&cs.cue)
+    let group = st.buses.group(cs.cue.bus)
+    let first = eng.sound_init_from_file(st.engine, path, flags, group, null) catch { return false }
+    let variation = cs.first.len
+    cs.first.push(cs.slots.len)
+    cs.slots.push(Slot { sound: first, variation: variation, fx: st.voice_fx(&cs.cue, first) })
+    var made: i64 = 1
+    loop made < cs.cue.instances {
+        // Decoded variations share one copy of the samples; streams each need their own reader.
+        let more = if cs.cue.stream { eng.sound_init_from_file(st.engine, path, flags, group, null) } else { eng.sound_init_copy(st.engine, first, flags, group) }
+        let snd = more catch { break }
+        cs.slots.push(Slot { sound: snd, variation: variation, fx: st.voice_fx(&cs.cue, snd) })
+        made += 1
+    }
+    cs.count.push(made)
+    return true
+}
+
+// Puts renderer `rd` (already on the heap, at `raw`) behind a sound as a new single-voice variation.
+// Returns its slot, or -1 (having freed nothing: the caller still owns `raw`).
+fn State.attach(st: *State, id: i64, rd: ssrc.Renderer, raw: *u8) -> i64 {
+    let cs = &st.cues.ptr[id]
+    let made = ssrc.SynthSource.init(rd) catch { return -1 }
+    let src = mem.heap_alloc(sizeof(ssrc.SynthSource) as u64) as *ssrc.SynthSource
+    src.* = made
+    let chain = sb.new(st.cfg.alloc, src) catch { mem.heap_free(src as *u8) return -1 }
+    let base = mem.heap_alloc(sizeof(sb.SourceBase) as u64) as *sb.SourceBase
+    base.* = chain
+    let snd = eng.sound_init_from_data_source(st.engine, base, st.flags(&cs.cue), st.buses.group(cs.cue.bus)) catch {
+        base.free()
+        mem.heap_free(base as *u8) mem.heap_free(src as *u8)
+        return -1
+    }
+    let variation = cs.first.len
+    cs.first.push(cs.slots.len)
+    cs.count.push(1)
+    cs.slots.push(Slot { sound: snd, variation: variation, renderer: raw, source: src, base: base, fx: st.voice_fx(&cs.cue, snd) })
+    return cs.slots.len - 1
+}
+
+fn State.valid_cue(st: *State, id: i64) -> bool { return id >= 0 && id < st.cues.len }
+
+/// Adds a procedural renderer as a variation of cue `id` with a single voice. The system keeps its
+/// own copy and returns it (null on failure); add several to play a procedural cue more than once at a
+/// time. The renderer's methods must be public (`up fn`), since the system calls them from its own
+/// module. Only the audio thread may touch the copy while it plays; to steer it, use `host_live`.
+up fn host[T](s: *AudioSystem, id: i64, r: T) -> ?*T {
+    let st = s.st
+    if st == null || !st.valid_cue(id) { return null }
+    let p = mem.heap_alloc(sizeof(T) as u64) as *T
+    p.* = r
+    let rd: ssrc.Renderer = p
+    if st.attach(id, rd, p as *u8) < 0 { mem.heap_free(p as *u8) return null }
+    return p
+}
+
+/// Like `host`, for a renderer that owns memory: its `free` is called when the system shuts down.
+up fn host_owned[T](s: *AudioSystem, id: i64, r: T) -> ?*T {
+    let p = host[T](s, id, r)
+    let st = s.st
+    if p == null || st == null { return p }
+    let f: live.Freeable = p
+    let cs = &st.cues.ptr[id]
+    cs.slots.ptr[cs.slots.len - 1].owned = f
+    return p
+}
+
+/// Adds a live renderer (one with `command`) as a variation of cue `id`: commands sent to its voice
+/// with `send` are applied on the audio thread before each block. Returns the system's copy (null on
+/// failure), which only the audio thread may touch while it plays.
+up fn host_live[T](s: *AudioSystem, id: i64, r: T) -> ?*T {
+    let st = s.st
+    if st == null || !st.valid_cue(id) { return null }
+    let p = mem.heap_alloc(sizeof(T) as u64) as *T
+    p.* = r
+    let l: live.Live = p
+    let h = mem.heap_alloc(sizeof(live.Hosted) as u64) as *live.Hosted
+    h.* = live.hosted(l)
+    let rd: ssrc.Renderer = h
+    let slot = st.attach(id, rd, h as *u8)
+    if slot < 0 {
+        h.free()
+        mem.heap_free(h as *u8) mem.heap_free(p as *u8)
+        return null
+    }
+    let cs = &st.cues.ptr[id]
+    let sl = &cs.slots.ptr[slot]
+    sl.hosted = h
+    // The live renderer's own copy is freed with the slot; the queue's wrapper is freed as `hosted`.
+    sl.renderer = p as *u8
+    return p
+}
+
+/// Like `host_live`, for a live renderer that owns memory: its `free` is called when the system shuts down.
+up fn host_live_owned[T](s: *AudioSystem, id: i64, r: T) -> ?*T {
+    let p = host_live[T](s, id, r)
+    let st = s.st
+    if p == null || st == null { return p }
+    let f: live.Freeable = p
+    let cs = &st.cues.ptr[id]
+    cs.slots.ptr[cs.slots.len - 1].owned = f
+    return p
+}
+
+fn CueState.random(cs: *CueState) -> f64 {
+    var x = cs.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    cs.rng = x
+    return (x >> 11) as f64 / 9007199254740992.0
+}
+
+fn CueState.playing(cs: *CueState) -> i64 {
+    var n: i64 = 0
+    loop i in 0..cs.slots.len {
+        let snd = cs.slots.ptr[i].sound
+        if snd != null && snd.is_playing() { n += 1 }
+    }
+    return n
+}
+
+// The longest-playing slot among `first` .. `first + count`, or -1 when none plays.
+fn CueState.oldest(cs: *CueState, first: i64, count: i64) -> i64 {
+    var best: i64 = -1
+    loop i in first..(first + count) {
+        let snd = cs.slots.ptr[i].sound
+        if snd == null || !snd.is_playing() { continue }
+        if best < 0 || cs.slots.ptr[i].started < cs.slots.ptr[best].started { best = i }
+    }
+    return best
+}
+
+fn stop_now(snd: ?*eng.Sound) { if snd != null { snd.stop() catch {} } }
+
+// Starts a slot now (`when` 0) or at engine frame `when`, fading in over `fade` seconds (negative: the
+// cue's own fade-in). The start time is set before the sound starts, so nothing of it plays early.
+fn State.start_slot(st: *State, cs: *CueState, slot: i64, at: v.Vec3, positional: bool, when: i64, fade: f64) {
+    let sl = &cs.slots.ptr[slot]
+    let snd = sl.sound
+    if snd == null { return }
+    let c = &cs.cue
+    stop_now(snd)
+    // A fade-out leaves a stop time behind; clear it, or the sound would stop again at once.
+    snd.reset_start_time()
+    snd.reset_stop_time_and_fade()
+    snd.seek_to_pcm_frame(0) catch {}
+    let quieter = c.volume_jitter*cs.random()
+    snd.set_volume((c.volume*(1.0 - quieter)) as f32)
+    let semis = (cs.random()*2.0 - 1.0)*c.pitch_jitter
+    snd.set_pitch((c.pitch*math.pow_f64(2.0, semis/12.0)) as f32)
+    snd.set_looping(c.looping)
+    snd.set_spatialization_enabled(positional && c.positional)
+    var f = c.falloff
+    f.apply(snd)
+    let p = mirror(at)
+    snd.set_position(p.x as f32, p.y as f32, p.z as f32)
+    snd.set_velocity(0.0, 0.0, 0.0)
+    sl.at = at
+    let seconds = if fade < 0.0 { c.fade_in } else { fade }
+    let length = (seconds*st.rate() as f64) as i64
+    if when > 0 { snd.set_start_time_in_pcm_frames(when) }
+    // An immediate fade begins on the sound's first frame, scheduled or not. (A fade scheduled for
+    // the start time would be counted from the start of the engine's block, and land late.)
+    if length > 0 { snd.set_fade_in_pcm_frames(0.0, 1.0, length) } else { snd.set_fade_in_pcm_frames(1.0, 1.0, 0) }
+    snd.start() catch {}
+    sl.gen += 1
+    sl.started = st.time
+}
+
+fn State.play_variation(st: *State, id: i64, variation: i64, at: v.Vec3, when: i64, fade: f64) -> Voice {
+    if !st.valid_cue(id) { return Voice {} }
+    let cs = &st.cues.ptr[id]
+    if variation < 0 || variation >= cs.first.len { return Voice {} }
+    let first = cs.first.ptr[variation]
+    let count = cs.count.ptr[variation]
+    var slot: i64 = -1
+    loop i in first..(first + count) {
+        let snd = cs.slots.ptr[i].sound
+        if snd != null && !snd.is_playing() { slot = i break }
+    }
+    if slot < 0 { slot = cs.oldest(first, count) }
+    if slot < 0 { return Voice {} }
+    st.start_slot(cs, slot, at, true, when, fade)
+    return Voice { cue: id, slot: slot, gen: cs.slots.ptr[slot].gen }
+}
+
+/// Plays variation `variation` of cue `id` (in the order they were added) at `at`, ignoring the
+/// cue's cooldown and random choice. Live renderers that idle silently are started this way once.
+up fn AudioSystem.play_variation(s: *AudioSystem, id: i64, variation: i64, at: v.Vec3) -> Voice {
+    let st = s.st
+    if st == null { return Voice {} }
+    return st.play_variation(id, variation, at, 0, -1.0)
+}
+
+/// Like `play_variation`, starting at engine frame `when` (see `now`) and fading in over `fade` seconds.
+up fn AudioSystem.play_variation_at(s: *AudioSystem, id: i64, variation: i64, at: v.Vec3, when: i64, fade: f64) -> Voice {
+    let st = s.st
+    if st == null { return Voice {} }
+    return st.play_variation(id, variation, at, when, fade)
+}
+
+/// The engine's clock: frames rendered since it started. Scheduled starts and stops use it.
+up fn AudioSystem.now(s: *AudioSystem) -> i64 {
+    let st = s.st
+    if st == null { return 0 }
+    return st.engine.get_time_in_pcm_frames()
+}
+
+fn State.play(st: *State, id: i64, at: v.Vec3, when: i64, fade: f64) -> Voice {
+    if id < 0 || id >= st.cues.len { return Voice {} }
+    let cs = &st.cues.ptr[id]
+    let c = &cs.cue
+    let variations = cs.first.len
+    if variations == 0 || st.time - cs.last_play < c.cooldown { return Voice {} }
+    if cs.playing() >= c.instances {
+        if c.steal == Steal.Refuse { return Voice {} }
+        let old = cs.oldest(0, cs.slots.len)
+        if old >= 0 { stop_now(cs.slots.ptr[old].sound) }
+    }
+    // A different variation from the last one, when there is a choice.
+    var pick = (cs.random()*variations as f64) as i64
+    if pick >= variations { pick = variations - 1 }
+    if variations > 1 && pick == cs.last_variation { pick = (pick + 1 + (cs.random()*(variations - 1) as f64) as i64) % variations }
+    let first = cs.first.ptr[pick]
+    let count = cs.count.ptr[pick]
+    var slot: i64 = -1
+    loop i in first..(first + count) {
+        let snd = cs.slots.ptr[i].sound
+        if snd != null && !snd.is_playing() { slot = i break }
+    }
+    if slot < 0 {
+        if c.steal == Steal.Refuse { return Voice {} }
+        slot = cs.oldest(first, count)
+        if slot < 0 { return Voice {} }
+    }
+    st.start_slot(cs, slot, at, true, when, fade)
+    cs.last_play = st.time
+    cs.last_variation = pick
+    return Voice { cue: id, slot: slot, gen: cs.slots.ptr[slot].gen }
+}
+
+/// Plays cue `id` at `at` (ignored for a flat cue). Returns an invalid voice when the cue is
+/// cooling down, has no variations, or is full and refuses to steal.
+up fn AudioSystem.play(s: *AudioSystem, id: i64, at: v.Vec3) -> Voice {
+    let st = s.st
+    if st == null { return Voice {} }
+    return st.play(id, at, 0, -1.0)
+}
+
+/// Like `play`, starting at engine frame `when` (see `now`) and fading in over `fade` seconds
+/// (negative: the cue's own fade-in).
+up fn AudioSystem.play_at(s: *AudioSystem, id: i64, at: v.Vec3, when: i64, fade: f64) -> Voice {
+    let st = s.st
+    if st == null { return Voice {} }
+    return st.play(id, at, when, fade)
+}
+
+/// The `kit.audio` sound behind a voice, while the voice is current.
+up fn AudioSystem.sound(s: *AudioSystem, vo: Voice) -> ?*eng.Sound {
+    let st = s.st
+    if st == null || vo.cue < 0 || vo.cue >= st.cues.len { return null }
+    let cs = &st.cues.ptr[vo.cue]
+    if vo.slot < 0 || vo.slot >= cs.slots.len { return null }
+    let sl = &cs.slots.ptr[vo.slot]
+    if sl.gen != vo.gen { return null }
+    return sl.sound
+}
+
+/// Plays cue `id` without a position, whatever the cue says.
+up fn AudioSystem.play_flat(s: *AudioSystem, id: i64) -> Voice {
+    let vo = s.play(id, v.Vec3 {})
+    let snd = s.sound(vo)
+    if snd != null { snd.set_spatialization_enabled(false) }
+    return vo
+}
+
+/// Sends a command to a live renderer's voice (see `host_live`). False if the voice is stale, is not
+/// live, or its queue is full.
+up fn AudioSystem.send(s: *AudioSystem, vo: Voice, c: live.Command) -> bool {
+    let st = s.st
+    if st == null || !st.valid_cue(vo.cue) { return false }
+    let cs = &st.cues.ptr[vo.cue]
+    if vo.slot < 0 || vo.slot >= cs.slots.len || cs.slots.ptr[vo.slot].gen != vo.gen { return false }
+    let h = cs.slots.ptr[vo.slot].hosted
+    if h == null { return false }
+    return h.send(c)
+}
+
+up fn AudioSystem.playing(s: *AudioSystem, vo: Voice) -> bool {
+    let snd = s.sound(vo)
+    return snd != null && snd.is_playing()
+}
+
+/// Stops a voice, fading over `seconds` (0 at once).
+up fn AudioSystem.stop(s: *AudioSystem, vo: Voice, seconds: f64) {
+    let snd = s.sound(vo)
+    if snd == null { return }
+    if seconds > 0.0 { snd.stop_with_fade_in_milliseconds((seconds*1000.0) as i64) catch {} } else { stop_now(snd) }
+}
+
+/// Occludes a voice by hand, 0 (clear) to 1 (walled off), for a cue with `occlusion`. An occluder,
+/// if set, overrides it on the next tick.
+up fn AudioSystem.occlude(s: *AudioSystem, vo: Voice, amount: f64) {
+    let st = s.st
+    if st == null || s.sound(vo) == null { return }
+    let sl = &st.cues.ptr[vo.cue].slots.ptr[vo.slot]
+    let n = sl.fx
+    if n != null { sl.occluded = amount muffle(n, amount) }
+}
+
+/// Stops a voice at engine frame `when`, fading out over the `seconds` before it.
+up fn AudioSystem.stop_at(s: *AudioSystem, vo: Voice, when: i64, seconds: f64) {
+    let st = s.st
+    let snd = s.sound(vo)
+    if snd == null || st == null { return }
+    snd.set_stop_time_with_fade_in_pcm_frames(when, (seconds*st.rate() as f64) as i64)
+}
+
+/// Moves a voice (and gives it a velocity, for doppler).
+up fn AudioSystem.move(s: *AudioSystem, vo: Voice, at: v.Vec3, velocity: v.Vec3) {
+    let snd = s.sound(vo)
+    if snd == null { return }
+    let st = s.st
+    if st != null { st.cues.ptr[vo.cue].slots.ptr[vo.slot].at = at }
+    let p = mirror(at)
+    let vel = mirror(velocity)
+    snd.set_position(p.x as f32, p.y as f32, p.z as f32)
+    snd.set_velocity(vel.x as f32, vel.y as f32, vel.z as f32)
+}
+
+up fn AudioSystem.set_volume(s: *AudioSystem, vo: Voice, volume: f64) {
+    let snd = s.sound(vo)
+    if snd != null { snd.set_volume(volume as f32) }
+}
+
+up fn AudioSystem.set_pitch(s: *AudioSystem, vo: Voice, pitch: f64) {
+    let snd = s.sound(vo)
+    if snd != null { snd.set_pitch(pitch as f32) }
+}
+
+/// Stops everything and releases the device, the buses, every voice and every renderer.
+up fn AudioSystem.free(s: *AudioSystem) {
+    let st = s.st
+    if st == null { return }
+    loop i in 0..st.cues.len {
+        let cs = &st.cues.ptr[i]
+        loop k in 0..cs.slots.len {
+            let sl = &cs.slots.ptr[k]
+            let snd = sl.sound
+            if snd != null { snd.stop() catch {} snd.uninit() catch {} }
+            let n = sl.fx
+            if n != null { n.free() }
+            let base = sl.base
+            if base != null { base.free() mem.heap_free(base as *u8) }
+            mem.heap_free(sl.source as ?*u8)
+            // The audio thread no longer reads this slot: free what its renderer owns, then it.
+            let h = sl.hosted
+            if h != null { h.free() mem.heap_free(h as *u8) }
+            let owned = sl.owned
+            if owned != null { owned.free() }
+            mem.heap_free(sl.renderer)
+        }
+        cs.slots.free()
+        cs.first.free()
+        cs.count.free()
+    }
+    st.cues.free()
+    st.buses.free()
+    st.engine.uninit() catch {}
+    let c = st.context
+    if c != null { c.free() mem.heap_free(c as *u8) }
+    mem.heap_free(st.rec as ?*u8)
+    mem.heap_free(st as *u8)
+    s.st = null
+}

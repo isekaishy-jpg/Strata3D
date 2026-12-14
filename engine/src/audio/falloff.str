@@ -1,0 +1,38 @@
+//! How sound fades with distance: presets over `kit.audio`'s spatializer settings. A `Falloff` is
+//! plain values; `apply` writes them onto a sound.
+use kit.audio.engine as eng
+use kit.audio.spatial as sp
+
+up type Falloff = {
+    model: sp.AttenuationModel = sp.AttenuationModel.Linear,
+    rolloff: f64 = 1.0,
+    min_distance: f64 = 2.0,     // full volume inside this
+    max_distance: f64 = 40.0,    // the curve stops here
+    min_gain: f64 = 0.0,
+    max_gain: f64 = 1.0,
+    doppler: f64 = 1.0,          // 0 turns pitch shift off
+}
+
+/// Physically shaped: volume falls as 1/distance beyond a metre.
+up fn natural() -> Falloff { return Falloff { model: sp.AttenuationModel.Inverse, min_distance: 1.0, max_distance: 1000.0 } }
+/// Clear for play: full volume near, fading evenly to silence at 40 m.
+up fn gameplay() -> Falloff { return Falloff {} }
+/// Big outdoor spaces: carries far, falls gently.
+up fn large() -> Falloff { return Falloff { model: sp.AttenuationModel.Inverse, rolloff: 0.5, min_distance: 4.0, max_distance: 400.0 } }
+/// Small things: gone by 12 m.
+up fn near() -> Falloff { return Falloff { min_distance: 0.5, max_distance: 12.0 } }
+/// No falloff at all, still panned by direction. (The kit's `None` model would also switch
+/// panning off; for a sound with no position at all, use a cue that is not `positional`.)
+up fn flat() -> Falloff {
+    return Falloff { model: sp.AttenuationModel.Inverse, rolloff: 0.0, min_distance: 1.0, max_distance: 1e6, doppler: 0.0 }
+}
+
+up fn Falloff.apply(f: *Falloff, s: *eng.Sound) {
+    s.set_attenuation_model(f.model)
+    s.set_rolloff(f.rolloff as f32)
+    s.set_min_distance(f.min_distance as f32)
+    s.set_max_distance(f.max_distance as f32)
+    s.set_min_gain(f.min_gain as f32)
+    s.set_max_gain(f.max_gain as f32)
+    s.set_doppler_factor(f.doppler as f32)
+}

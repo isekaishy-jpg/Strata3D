@@ -1,0 +1,531 @@
+//! The music director: tracks that crossfade on the beat, from audio files, generated loops, live
+//! scores or `kit.music`'s adaptive player, plus stingers. Music plays on the music bus.
+//!
+//! Every track is a cue on the audio system; `Music` keeps which one is playing and where its beat
+//! grid started, so cuts and stingers can land on the next beat or bar of the engine's clock.
+use kit.math.linalg as v
+use kit.audio.core as acore
+use kit.synth.engines as seng
+use kit.synth.core as sc
+use kit.music.adaptive
+use kit.music.score
+use kit.music.gen
+use kit.music.player
+use std.mem
+use std.math
+use std.atomic
+use std.sync
+use kit.strata3d.audio.system
+use kit.strata3d.audio.live
+use kit.strata3d.audio.bus
+
+/// When a cut or stinger lands: at once, on the next beat, or on the next bar of the playing track.
+up type Sync = | Now | Beat | Bar
+
+/// A track's beat grid. `bpm` 0 means it has none, and cuts from it happen at once.
+up type Tempo = { bpm: f64 = 0.0, beats_per_bar: i64 = 4 }
+
+/// The cue every music track uses: the music bus, flat, at its own pitch, looping.
+up fn track_cue() -> system.Cue {
+    return system.Cue { bus: bus.Bus.Music, positional: false, pitched: false, looping: true, instances: 2, stream: true }
+}
+
+// ---- clips: rendered music, looped -----------------------------------------------------------
+
+/// Stereo music rendered into memory, played as an endless seamless loop.
+up type Clip = { data: ?*f32 = null, frames: i64 = 0, rate: i64 = 48000, pos: i64 = 0 }
+
+up fn Clip.channels(c: *Clip) -> i64 { return 2 }
+up fn Clip.sample_rate(c: *Clip) -> i64 { return c.rate }
+up fn Clip.total_frames(c: *Clip) -> i64 { return -1 }
+up fn Clip.reset_to(c: *Clip, frame: i64) -> void ! acore.AudioErr {
+    c.pos = if c.frames > 0 { frame % c.frames } else { 0 }
+    return ok()
+}
+up fn Clip.render_frames(c: *Clip, out: ?*f32, frames: i64, start_frame: i64) {
+    let d = c.data
+    if d == null || c.frames <= 0 {
+        if out != null { loop i in 0..(frames*2) { out[i] = 0.0 } }
+        return
+    }
+    loop i in 0..frames {
+        if out != null {
+            out[i*2] = d[c.pos*2]
+            out[i*2 + 1] = d[c.pos*2 + 1]
+        }
+        c.pos += 1
+        if c.pos >= c.frames { c.pos = 0 }
+    }
+}
+up fn Clip.free(c: *Clip) {
+    mem.heap_free(c.data as ?*u8)
+    c.data = null
+    c.frames = 0
+}
+
+/// Renders `brief` with `kit.music`'s composer and synth into a clip that loops seamlessly: the
+/// reverb and release tail past the last bar is folded onto the start. Slow (seconds for a long
+/// piece) and safe on any thread; see `generate` to do it in the background.
+up fn render_brief(brief: gen.MusicBrief, rate: i64) -> Clip {
+    var piece = gen.generate(&mem.heap, brief)
+    defer piece.free()
+    let length = piece.tick_to_frame(brief.bars*score.bar_ticks(brief.meter_num, brief.meter_den), rate)
+    if length <= 0 { return Clip { rate: rate } }
+    var n: i64 = 0
+    let buf = player.render_score_f32(&mem.heap, &piece, rate, 4.0, -1, 0.18, 0.12, true, &n)
+    defer mem.free_array[f32](&mem.heap, buf, n*2)
+    let d = mem.heap_alloc((length*2*4) as u64) as *f32
+    loop i in 0..(length*2) { d[i] = 0.0 }
+    loop i in 0..n {
+        let k = i % length
+        d[k*2] += buf[i*2]
+        d[k*2 + 1] += buf[i*2 + 1]
+    }
+    return Clip { data: d, frames: length, rate: rate }
+}
+
+/// Music being generated on its own thread.
+up type Generation = { brief: gen.MusicBrief = gen.MusicBrief {}, rate: i64 = 48000, clip: Clip = Clip {}, done: i64 = 0, thread: sync.Thread = sync.Thread { handle: null } }
+
+fn work(arg: *u8) -> u32 {
+    let g = arg as *Generation
+    g.clip = render_brief(g.brief, g.rate)
+    atomic.store(&g.done, 1, atomic.Order.Release)
+    return 0
+}
+
+/// Starts rendering `brief` on its own thread. Check `ready`, then `take` the clip.
+up fn generate(brief: gen.MusicBrief, rate: i64) -> *Generation {
+    let g = mem.heap_alloc(sizeof(Generation) as u64) as *Generation
+    g.* = Generation { brief: brief, rate: rate }
+    g.thread = sync.spawn_with_stack(work, g as *u8, 16*1024*1024)
+    if g.thread.handle == null { _ = work(g as *u8) }   // no thread: render here
+    return g
+}
+
+up fn Generation.ready(g: *Generation) -> bool { return atomic.load(&g.done, atomic.Order.Acquire) == 1 }
+
+/// Waits for the clip if it is not ready, and frees the generation.
+up fn Generation.take(g: *Generation) -> Clip {
+    g.thread.join()
+    let c = g.clip
+    mem.heap_free(g as *u8)
+    return c
+}
+
+// ---- live scores --------------------------------------------------------------------------------
+
+/// A note starting or ending, at a frame of the score.
+up type ScoreEvent = {
+    frame: i64 = 0, on: bool = true, id: i64 = 0, track: i64 = 0, patch: i64 = 0,
+    pitch: i64 = 60, velocity: f64 = 0.8, pan: f64 = 0.0, cutoff: f64 = -1.0, slide: bool = false,
+}
+
+let PLAY: i32 = 1
+let HALT: i32 = 2
+
+/// A `kit.music` score played live, sample-accurately, on its own polysynth. It loops at the end of
+/// its last bar, or plays once and lets its notes ring out.
+up type Sequence = {
+    events: ?*ScoreEvent = null, count: i64 = 0, next: i64 = 0,
+    cursor: i64 = 0, length: i64 = 0, looping: bool = true, playing: bool = true,
+    rate: i64 = 48000,
+    synth: seng.PolySynth,
+}
+
+fn sort_events(e: *ScoreEvent, n: i64) {
+    var gap = n/2
+    loop gap > 0 {
+        loop i in gap..n {
+            let t = e[i]
+            var j = i
+            loop j >= gap {
+                let p = e[j - gap]
+                // Note-offs go before note-ons on the same frame.
+                let less = t.frame < p.frame || (t.frame == p.frame && !t.on && p.on)
+                if !less { break }
+                e[j] = p
+                j -= gap
+            }
+            e[j] = t
+        }
+        gap /= 2
+    }
+}
+
+/// Prepares `piece` to play live at `rate`, on the game thread. The score can be freed afterwards.
+up fn sequence(piece: *score.Score, rate: i64, looping: bool) -> Sequence {
+    var q = Sequence { rate: rate, looping: looping, synth: seng.PolySynth.init(&mem.heap, rate, 64) }
+    q.synth.fx_enabled = false
+    let n = piece.notes.len*2
+    if n == 0 { return q }
+    let e = mem.heap_alloc((n*sizeof(ScoreEvent)) as u64) as *ScoreEvent
+    var k: i64 = 0
+    loop i in 0..piece.notes.len {
+        let note = piece.notes.ptr[i]
+        if note.track < 0 || note.track >= piece.tracks.len { continue }
+        let tr = piece.tracks.ptr[note.track]
+        if tr.muted { continue }
+        e[k] = ScoreEvent { frame: piece.tick_to_frame(note.start_tick, rate), id: i + 1, track: note.track, patch: tr.patch_idx,
+            pitch: note.pitch, velocity: note.velocity*tr.gain, pan: sc.clamp(note.pan + tr.pan, -1.0, 1.0),
+            cutoff: note.cutoff_override, slide: note.slide }
+        e[k + 1] = ScoreEvent { frame: piece.tick_to_frame(note.start_tick + note.dur_tick, rate), on: false, id: i + 1, track: note.track }
+        k += 2
+    }
+    sort_events(e, k)
+    q.events = e
+    q.count = k
+    // Loop at the end of the last bar; played once, leave the notes 2.5 s to ring out.
+    let bar = score.bar_ticks(piece.meters.ptr[0].numerator, piece.meters.ptr[0].denominator)
+    let ticks = piece.total_ticks()
+    let bars = (ticks + bar - 1)/bar
+    q.length = if looping { piece.tick_to_frame(bars*bar, rate) } else { piece.tick_to_frame(ticks, rate) + rate*5/2 }
+    if q.length <= 0 { q.length = rate }
+    return q
+}
+
+up fn Sequence.channels(q: *Sequence) -> i64 { return 2 }
+up fn Sequence.sample_rate(q: *Sequence) -> i64 { return q.rate }
+up fn Sequence.total_frames(q: *Sequence) -> i64 { return -1 }
+
+fn Sequence.restart(q: *Sequence) {
+    q.synth.all_notes_off()
+    q.cursor = 0
+    q.next = 0
+    q.playing = true
+}
+
+up fn Sequence.reset_to(q: *Sequence, frame: i64) -> void ! acore.AudioErr {
+    q.restart()
+    return ok()
+}
+
+/// Commands: kind 1 plays from the start, kind 2 halts (held notes are released).
+up fn Sequence.command(q: *Sequence, c: live.Command) {
+    if c.kind == PLAY { q.restart() }
+    if c.kind == HALT { q.synth.all_notes_off() q.playing = false }
+}
+
+fn Sequence.dispatch(q: *Sequence) {
+    let e = q.events
+    if e == null { return }
+    loop q.next < q.count && e[q.next].frame <= q.cursor {
+        let ev = e[q.next]
+        if ev.on {
+            var p = seng.preset_by_index(ev.patch)
+            if ev.cutoff > 0.0 { p.cutoff_hz = ev.cutoff }
+            if ev.slide { p.play_mode = seng.PlayMode.Legato p.glide_s = 0.055 }
+            _ = q.synth.note_on_id(p, ev.track, ev.id, ev.pitch, ev.velocity, ev.pan)
+        } else { q.synth.note_off_id(ev.id) }
+        q.next += 1
+    }
+}
+
+// At the loop point: release what is still held, and go round.
+fn Sequence.wrap(q: *Sequence) {
+    let e = q.events
+    if e != null {
+        loop q.next < q.count {
+            if !e[q.next].on { q.synth.note_off_id(e[q.next].id) }
+            q.next += 1
+        }
+    }
+    q.cursor = 0
+    q.next = 0
+}
+
+up fn Sequence.render_frames(q: *Sequence, out: ?*f32, frames: i64, start_frame: i64) {
+    var done: i64 = 0
+    loop done < frames {
+        var step = frames - done
+        if q.playing {
+            q.dispatch()
+            let e = q.events
+            if e != null && q.next < q.count {
+                let until = e[q.next].frame - q.cursor
+                if until > 0 && until < step { step = until }
+            }
+            if q.cursor + step > q.length { step = q.length - q.cursor }
+        }
+        if out != null { q.synth.render_frames(&out[done*2], step, q.cursor) } else { q.synth.render_frames(null, step, q.cursor) }
+        done += step
+        if q.playing {
+            q.cursor += step
+            if q.cursor >= q.length {
+                if q.looping { q.wrap() } else { q.playing = false }
+            }
+        }
+    }
+}
+
+up fn Sequence.free(q: *Sequence) {
+    q.synth.free()
+    mem.heap_free(q.events as ?*u8)
+    q.events = null
+}
+
+// ---- adaptive music -----------------------------------------------------------------------------
+
+let STATE: i32 = 1
+let STING: i32 = 2
+let LAYERS: i32 = 3
+
+up fn state_index(st: adaptive.MusicState) -> i64 {
+    return if st == adaptive.MusicState.Calm { 0 } else if st == adaptive.MusicState.Explore { 1 } else if st == adaptive.MusicState.Tension { 2 }
+        else if st == adaptive.MusicState.Action { 3 } else { 4 }
+}
+
+up fn state_of(i: i64) -> adaptive.MusicState {
+    return if i == 0 { adaptive.MusicState.Calm } else if i == 1 { adaptive.MusicState.Explore } else if i == 2 { adaptive.MusicState.Tension }
+        else if i == 3 { adaptive.MusicState.Action } else { adaptive.MusicState.Victory }
+}
+
+fn quantize_index(q: adaptive.Quantize) -> i64 {
+    return if q == adaptive.Quantize.Immediate { 0 } else if q == adaptive.Quantize.NextBeat { 1 } else if q == adaptive.Quantize.NextBar { 2 } else { 3 }
+}
+
+fn quantize_of(i: i64) -> adaptive.Quantize {
+    return if i == 0 { adaptive.Quantize.Immediate } else if i == 1 { adaptive.Quantize.NextBeat } else if i == 2 { adaptive.Quantize.NextBar } else { adaptive.Quantize.NextPhrase }
+}
+
+fn sync_index(y: Sync) -> i64 { return if y == Sync.Now { 0 } else if y == Sync.Beat { 1 } else { 2 } }
+
+/// `kit.music`'s adaptive player as a live renderer: states change on its own beat grid, and
+/// stingers can wait for the next beat or bar. What it is doing is published for the game.
+up type Adaptive = {
+    player: adaptive.AdaptivePlayer,
+    scratch: [1024]f32 = [0.0; 1024],
+    sting: i64 = -1, grid: i64 = 1,
+    shown: i64 = 1, transitions: i64 = 0, stingers: i64 = 0, steps: i64 = 0,
+}
+
+up fn Adaptive.channels(a: *Adaptive) -> i64 { return 2 }
+up fn Adaptive.sample_rate(a: *Adaptive) -> i64 { return a.player.sr }
+up fn Adaptive.total_frames(a: *Adaptive) -> i64 { return -1 }
+
+/// Back to the top of its loop, so a restarted track starts on its first beat.
+up fn Adaptive.reset_to(a: *Adaptive, frame: i64) -> void ! acore.AudioErr {
+    loop k in 0..adaptive.MAX_LAYERS { a.player.synths[k].all_notes_off() }
+    a.player.sample_cursor = 0
+    a.player.step_idx = 0
+    a.player.next_step_frame = 0
+    a.sting = -1
+    return ok()
+}
+
+/// Commands: kind 1 changes state (`a` state, `b` quantize); kind 2 plays stinger `a` (0 discovery,
+/// 1 danger, 2 resolve) now, on the next beat or on the next bar (`b`); kind 3 masks layers (`a`).
+up fn Adaptive.command(a: *Adaptive, c: live.Command) {
+    if c.kind == STATE { a.player.request_state(state_of(c.a), quantize_of(c.b)) }
+    if c.kind == STING {
+        if c.b == 0 { a.player.trigger_stinger(c.a) } else {
+            a.sting = c.a
+            a.grid = if c.b == 1 { 4 } else { 16 }
+        }
+    }
+    if c.kind == LAYERS { a.player.layer_mask = c.a }
+}
+
+// Renders, stopping at each step while a stinger waits so it lands on the step that starts a beat or bar.
+fn Adaptive.run(a: *Adaptive, out: *f32, frames: i64) {
+    var done: i64 = 0
+    loop done < frames {
+        let p = &a.player
+        let to_step = p.next_step_frame - p.sample_cursor
+        if a.sting >= 0 && to_step == 0 && p.step_idx % a.grid == 0 {
+            p.trigger_stinger(a.sting)
+            a.sting = -1
+        }
+        var n = frames - done
+        if a.sting >= 0 {
+            if to_step > 0 && to_step < n { n = to_step }
+            if to_step <= 0 { n = 1 }
+        }
+        p.render_frames(&out[done*2], n)
+        done += n
+    }
+}
+
+up fn Adaptive.render_frames(a: *Adaptive, out: ?*f32, frames: i64, start_frame: i64) {
+    if out != null { a.run(out, frames) } else {
+        var left = frames
+        loop left > 0 {
+            let n = if left > 512 { 512 as i64 } else { left }
+            a.run(&a.scratch[0], n)
+            left -= n
+        }
+    }
+    atomic.store(&a.shown, state_index(a.player.cur_state), atomic.Order.Release)
+    atomic.store(&a.transitions, a.player.transitions_completed, atomic.Order.Release)
+    atomic.store(&a.stingers, a.player.stingers_fired, atomic.Order.Release)
+    atomic.store(&a.steps, a.player.step_idx, atomic.Order.Release)
+}
+
+up fn Adaptive.free(a: *Adaptive) { a.player.free() }
+
+// ---- the director -------------------------------------------------------------------------------
+
+up type MusicTrack = { cue: i64 = -1, tempo: Tempo = Tempo {} }
+
+up let MAX_TRACKS: i64 = 16
+
+/// Which track is playing, where its beat grid started, and the adaptive track if there is one.
+up type Music = {
+    tracks: [16]MusicTrack = [MusicTrack {}; 16],
+    count: i64 = 0,
+    current: i64 = -1,
+    voice: system.Voice = system.Voice {},
+    started: i64 = 0,
+    adaptive: ?*Adaptive = null,
+    adaptive_track: i64 = -1,
+    requested: i64 = -1,
+    stingers: i64 = -1,
+}
+
+fn Music.add(m: *Music, cue: i64, tempo: Tempo) -> i64 {
+    if m.count >= MAX_TRACKS { return -1 }
+    m.tracks[m.count] = MusicTrack { cue: cue, tempo: tempo }
+    m.count += 1
+    return m.count - 1
+}
+
+/// Adds an audio file (streamed) as a track. Returns its index, or -1.
+up fn Music.file(m: *Music, s: *system.AudioSystem, path: str, tempo: Tempo) -> i64 {
+    if m.count >= MAX_TRACKS { return -1 }
+    let id = s.cue(track_cue())
+    if !s.add_file(id, path) { return -1 }
+    return m.add(id, tempo)
+}
+
+/// Adds a rendered clip (see `render_brief` and `generate`) as a track; the system frees it.
+up fn Music.clip(m: *Music, s: *system.AudioSystem, c: Clip, tempo: Tempo) -> i64 {
+    if m.count >= MAX_TRACKS { return -1 }
+    var cue = track_cue()
+    cue.instances = 1
+    let id = s.cue(cue)
+    if system.host_owned(s, id, c) == null { return -1 }
+    return m.add(id, tempo)
+}
+
+/// Adds a score, played live, as a track. The tempo is the score's opening tempo and meter.
+up fn Music.score(m: *Music, s: *system.AudioSystem, piece: *score.Score, looping: bool) -> i64 {
+    if m.count >= MAX_TRACKS { return -1 }
+    var cue = track_cue()
+    cue.instances = 1
+    let id = s.cue(cue)
+    if system.host_live_owned(s, id, sequence(piece, s.sample_rate(), looping)) == null { return -1 }
+    return m.add(id, Tempo { bpm: piece.tempos.ptr[0].bpm, beats_per_bar: piece.meters.ptr[0].numerator })
+}
+
+/// Adds `kit.music`'s adaptive player at `bpm` as a track, steered with `state`, `intensity` and
+/// `adaptive_stinger`. One per director.
+up fn Music.adaptive_track(m: *Music, s: *system.AudioSystem, bpm: f64) -> i64 {
+    if m.count >= MAX_TRACKS || m.adaptive != null { return -1 }
+    var cue = track_cue()
+    cue.instances = 1
+    let id = s.cue(cue)
+    let p = system.host_live_owned(s, id, Adaptive { player: adaptive.AdaptivePlayer.init(&mem.heap, s.sample_rate(), bpm) })
+    if p == null { return -1 }
+    m.adaptive = p
+    let t = m.add(id, Tempo { bpm: bpm, beats_per_bar: 4 })
+    m.adaptive_track = t
+    return t
+}
+
+// The current track is playing, or waiting for its scheduled start.
+fn Music.active(m: *Music, s: *system.AudioSystem) -> bool {
+    return m.current >= 0 && s.sound(m.voice) != null && (s.playing(m.voice) || s.now() < m.started)
+}
+
+/// The engine frame of the next `sync` point of the current track (now, when there is no grid).
+/// A track that has yet to start has its first point at its start.
+up fn Music.next(m: *Music, s: *system.AudioSystem, sync: Sync) -> i64 {
+    let now = s.now()
+    if sync == Sync.Now || !m.active(s) { return now }
+    let t = m.tracks[m.current].tempo
+    if t.bpm <= 0.0 { return now }
+    let beat = 60.0/t.bpm*s.sample_rate() as f64
+    let unit = if sync == Sync.Bar { beat*t.beats_per_bar as f64 } else { beat }
+    var k = math.ceil((now - m.started) as f64/unit)
+    if k < 0.0 { k = 0.0 }
+    return m.started + (k*unit + 0.5) as i64
+}
+
+/// Plays `track`, crossfading from the one playing over `fade` seconds, starting at the next `sync`
+/// point. Returns the engine frame it starts at, or -1 (no such track, or it is already playing).
+up fn Music.play(m: *Music, s: *system.AudioSystem, track: i64, fade: f64, sync: Sync) -> i64 {
+    if track < 0 || track >= m.count { return -1 }
+    if track == m.current && m.active(s) { return -1 }
+    let at = m.next(s, sync)
+    if m.active(s) { s.stop_at(m.voice, at + (fade*s.sample_rate() as f64) as i64, fade) }
+    m.voice = s.play_variation_at(m.tracks[track].cue, 0, v.Vec3 {}, at, fade)
+    m.current = track
+    m.started = at
+    m.requested = -1
+    return at
+}
+
+/// Fades the music out over `fade` seconds from the next `sync` point.
+up fn Music.stop(m: *Music, s: *system.AudioSystem, fade: f64, sync: Sync) {
+    if !m.active(s) { return }
+    let at = m.next(s, sync)
+    s.stop_at(m.voice, at + (fade*s.sample_rate() as f64) as i64, fade)
+    m.current = -1
+}
+
+/// The current track (playing, or scheduled to start), or -1.
+up fn Music.playing(m: *Music, s: *system.AudioSystem) -> i64 { return if m.active(s) { m.current } else { -1 } }
+
+/// Plays a stinger cue (see `system.stinger`) at the next `sync` point of the playing track.
+up fn Music.stinger(m: *Music, s: *system.AudioSystem, cue: i64, sync: Sync) -> system.Voice {
+    return s.play_at(cue, v.Vec3 {}, m.next(s, sync), 0.0)
+}
+
+fn Music.adaptive_voice(m: *Music, s: *system.AudioSystem) -> bool {
+    return m.adaptive != null && m.current == m.adaptive_track && m.active(s)
+}
+
+/// Asks the adaptive track for state `st`, changing on its next beat, bar or phrase (`q`). Only
+/// sends when the state differs from the last one asked for. False when the adaptive track is not
+/// playing.
+up fn Music.state(m: *Music, s: *system.AudioSystem, st: adaptive.MusicState, q: adaptive.Quantize) -> bool {
+    if !m.adaptive_voice(s) { return false }
+    let i = state_index(st)
+    if i == m.requested { return true }
+    if !s.send(m.voice, live.Command { kind: STATE, a: i, b: quantize_index(q) }) { return false }
+    m.requested = i
+    return true
+}
+
+/// Chooses the adaptive state from how intense the game is, 0 to 1: calm, explore, tension, action.
+up fn Music.intensity(m: *Music, s: *system.AudioSystem, x: f64, q: adaptive.Quantize) -> bool {
+    let st = if x < 0.2 { adaptive.MusicState.Calm } else if x < 0.5 { adaptive.MusicState.Explore }
+        else if x < 0.8 { adaptive.MusicState.Tension } else { adaptive.MusicState.Action }
+    return m.state(s, st, q)
+}
+
+/// The adaptive player's own stinger `kind` (0 discovery, 1 danger, 2 resolve), on its beat grid.
+up fn Music.adaptive_stinger(m: *Music, s: *system.AudioSystem, kind: i64, sync: Sync) -> bool {
+    if !m.adaptive_voice(s) { return false }
+    return s.send(m.voice, live.Command { kind: STING, a: kind, b: sync_index(sync) })
+}
+
+/// Plays only the adaptive layers in `mask` (bit 0 pad, 1 harmony, 2 bass, 3 pulse, 4 lead,
+/// 5 drums), or all of them with -1.
+up fn Music.layers(m: *Music, s: *system.AudioSystem, mask: i64) -> bool {
+    if !m.adaptive_voice(s) { return false }
+    return s.send(m.voice, live.Command { kind: LAYERS, a: mask })
+}
+
+/// The state the adaptive player is in now (as last rendered), and how many changes it has made.
+up fn Music.adaptive_state(m: *Music) -> adaptive.MusicState {
+    let p = m.adaptive
+    if p == null { return adaptive.MusicState.Explore }
+    return state_of(atomic.load(&p.shown, atomic.Order.Acquire))
+}
+
+up fn Music.adaptive_transitions(m: *Music) -> i64 {
+    let p = m.adaptive
+    if p == null { return 0 }
+    return atomic.load(&p.transitions, atomic.Order.Acquire)
+}

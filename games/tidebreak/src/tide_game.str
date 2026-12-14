@@ -3,6 +3,12 @@ use tide_world as level
 use tide_art as art
 use tide_scene
 use tide_audio
+use kit.strata3d.audio.system
+use kit.strata3d.audio.live
+use kit.strata3d.audio.bus
+use kit.strata3d.audio.mix
+use kit.strata3d.core.camera as ecam
+use tide_sound
 use kit.strata3d.play.intent
 use kit.math.linalg as v
 use kit.window.run
@@ -19,12 +25,56 @@ up type Game = {
     s: level.Station, assets: art.Art,
     overlay: tide_hud.Hud = tide_hud.Hud {},
     sound: tide_audio.Sound = tide_audio.Sound {}, muted: bool = false,
+    // The engine's audio system plays a live copy of `sound`; the game sends it the packed controls.
+    audio: system.AudioSystem = system.AudioSystem {}, bed: system.Voice = system.Voice {}, sent: i64 = -1,
+    // Music, machinery and the cell's knocks; the menu's muffle; whether the mute was applied.
+    extras: tide_sound.Extras = tide_sound.Extras {}, muffle: i64 = 0, silenced: bool = false,
     block_jump: bool = false, block_use: bool = false,
     active: bool = true, jump: bool = false, interact: bool = false, clean: bool = false,
 }
 
 up fn Game.window(g: *Game) -> *controls.Window { return &g.win }
 up fn Game.running(g: *Game) -> bool { return g.active && !g.overlay.menu.open }
+
+/// Opens the sound device (`system.game()`, or offline for checks) and starts the relay's sound,
+/// the music and the machinery. False when there is no audio endpoint.
+up fn Game.start_audio(g: *Game,cfg: system.Config) -> bool {
+    if !g.audio.start(cfg) { return false }
+    // The sound fades itself in; the bed adds nothing on top.
+    var bed = system.bed()
+    bed.fade_in = 0.0
+    let id = g.audio.cue(bed)
+    if system.host_live(&g.audio,id,tide_audio.Sound {}) == null { return false }
+    g.bed = g.audio.play_variation(id,0,v.Vec3 {})
+    _ = g.extras.start(&g.audio,&g.s)
+    return g.audio.playing(g.bed)
+}
+
+// Mute (M or the menu) silences everything, music and machinery too.
+fn Game.apply_mute(g: *Game) {
+    if g.muted == g.silenced { return }
+    g.audio.volume(bus.Bus.Master,if g.muted { 0.0 } else { 1.0 },0.15)
+    g.silenced = g.muted
+}
+
+// Muffles the station behind the menu; the game does not tick then, so the fade is ticked here.
+fn Game.menu_sound(g: *Game) {
+    let open = g.overlay.menu.open
+    if open && g.muffle == 0 { g.muffle = g.audio.snapshot(mix.paused(),0.25) }
+    if !open && g.muffle != 0 { g.audio.release(g.muffle,0.35) g.muffle = 0 }
+    if open { g.apply_mute() g.audio.tick(clock.STEP) }
+}
+
+// Sends the packed controls when they change; 0 silences.
+fn Game.voice(g: *Game,packed: i64) {
+    if packed == g.sent { return }
+    if g.audio.send(g.bed,live.Command { a: packed }) { g.sent = packed }
+}
+
+fn Game.hush(g: *Game) {
+    g.sound.silence()
+    g.voice(0)
+}
 
 fn Game.restart(g: *Game) {
     g.s.destroy()
@@ -106,7 +156,7 @@ up fn Game.event(g: *Game,ev: run.Event,r: *render.Renderer) -> bool {
                     g.win.release()
                     g.jump = false
                     g.interact = false
-                    g.sound.silence()
+                    g.hush()
                 }
                 return true
             }
@@ -129,7 +179,8 @@ up fn Game.event(g: *Game,ev: run.Event,r: *render.Renderer) -> bool {
         }
         run.EventKind.Focused(on) => {
             g.active = on
-            if !on { g.sound.silence() g.win.release() g.jump = false g.interact = false }
+            g.audio.focus(on)
+            if !on { g.hush() g.win.release() g.jump = false g.interact = false }
             return true
         }
         _ => {}
@@ -142,12 +193,20 @@ up fn Game.update(g: *Game,app: *run.App) {
     var i = intent.from_keys(app)
     i.jump = g.jump || (!g.block_jump && i.jump)
     s.tick(i,g.interact || (!g.block_use && app.key_down(if g.overlay.menu.alt_key { run.F } else { run.E })))
-    if g.muted { g.sound.silence() } else { g.sound.update(s) }
+    if g.muted { g.hush() } else { g.voice(g.sound.update(s)) }
+    g.apply_mute()
+    g.extras.tick(&g.audio,s)
+    g.audio.tick(clock.STEP)
     g.jump = false
     g.interact = false
 }
 
 up fn Game.draw(g: *Game,r: *render.Renderer) {
+    g.menu_sound()
+    var frame = ecam.Frame { alpha: r.view_frame.alpha }
+    let still = g.s.still
+    let pose = if still != null { still } else { g.s.player.pose(&frame) }
+    g.extras.noise.listen(&g.audio,pose,0.0)
     if !tide_scene.stage(&g.assets,&g.s,r) {
         hud.text(&r.canvas,24,24,2,"TIDEBREAK REQUIRES VULKAN",0xffc34b)
         return

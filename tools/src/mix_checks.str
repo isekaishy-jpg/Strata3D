@@ -1,0 +1,275 @@
+//! Checks for the engine's mix: snapshots, pause and focus, ducking, the limiter, reverb rooms and
+//! occlusion, rendered offline (no device). Run by build.ps1 test.
+use kit.math.linalg as v
+use kit.audio.core as acore
+use std.math
+use std.mem
+use kit.strata3d.audio.system
+use kit.strata3d.audio.bus
+use kit.strata3d.audio.mix
+use kit.strata3d.audio.room
+use kit.strata3d.audio.fx
+
+let SR: i64 = 48000
+
+// A sine renderer: mono, endless.
+up type Tone = { hz: f64 = 440.0, amp: f64 = 0.3, frame: i64 = 0 }
+
+up fn Tone.channels(t: *Tone) -> i64 { return 1 }
+up fn Tone.sample_rate(t: *Tone) -> i64 { return SR }
+up fn Tone.total_frames(t: *Tone) -> i64 { return -1 }
+up fn Tone.reset_to(t: *Tone, frame: i64) -> void ! acore.AudioErr { t.frame = frame return ok() }
+up fn Tone.render_frames(t: *Tone, out: ?*f32, frames: i64, start: i64) {
+    loop i in 0..frames {
+        if out != null { out[i] = (math.sin((t.frame + i) as f64*t.hz/SR as f64*math.TAU)*t.amp) as f32 }
+    }
+    t.frame += frames
+}
+
+// Says a path is blocked while `on`.
+up type Wall = { on: bool = false, asked: i64 = 0 }
+up fn Wall.blocked(w: *Wall, from: v.Vec3, to: v.Vec3) -> f64 { w.asked += 1 return if w.on { 1.0 } else { 0.0 } }
+
+fn started() -> system.AudioSystem {
+    var s = system.AudioSystem {}
+    assert(s.start(system.offline(SR)))
+    s.listen(v.Vec3 {}, v.vec3(0.0, 0.0, 1.0), v.vec3(0.0, 1.0, 0.0), v.Vec3 {})
+    return s
+}
+
+// A flat, exact tone on bus `which`, playing.
+fn tone_on(s: *system.AudioSystem, which: bus.Bus, hz: f64, amp: f64) -> system.Voice {
+    let id = s.cue(system.Cue { bus: which, positional: false, pitched: false, looping: true, instances: 1 })
+    assert(system.host(s, id, Tone { hz: hz, amp: amp }) != null)
+    return s.play_variation(id, 0, v.Vec3 {})
+}
+
+// Runs `seconds` of game time, ticking every 10 ms, and returns the left channel's RMS over it.
+fn run(s: *system.AudioSystem, seconds: f64) -> f64 {
+    var buf: [960]f32 = [0.0; 960]
+    let blocks = (seconds*100.0 + 0.5) as i64
+    var sum = 0.0
+    loop b in 0..blocks {
+        s.tick(0.01)
+        _ = s.render(&buf[0], 480)
+        loop i in 0..480 { sum += buf[i*2] as f64*buf[i*2] as f64 }
+    }
+    return math.sqrt(sum/(blocks*480) as f64)
+}
+
+// Renders `n` frames into `out` (stereo), ticking every block.
+fn take(s: *system.AudioSystem, out: *f32, n: i64) {
+    var done: i64 = 0
+    loop done < n {
+        s.tick(0.01)
+        done += s.render(&out[done*2], if n - done > 480 { 480 } else { n - done })
+    }
+}
+
+test "an idle mix is exact, and the limiter only touches what would pass its ceiling" {
+    var s = started()
+    defer s.free()
+    _ = tone_on(&s, bus.Bus.Interface, 300.0, 0.3)
+    let n: i64 = 4800
+    var out: [9600]f32 = [0.0; 9600]
+    take(&s, &out[0], n)
+    var worst = 0.0
+    loop i in 0..n {
+        let want = (math.sin(i as f64*300.0/SR as f64*math.TAU)*0.3) as f32
+        worst = math.max_f64(worst, math.abs_f64((out[i*2] - want) as f64))
+    }
+    assert(worst == 0.0)
+    var loud = started()
+    defer loud.free()
+    _ = tone_on(&loud, bus.Bus.Interface, 300.0, 1.6)
+    take(&loud, &out[0], n)
+    var peak = 0.0
+    loop i in 0..(n*2) { peak = math.max_f64(peak, math.abs_f64(out[i] as f64)) }
+    assert(peak <= 0.98 + 1e-6 && peak > 0.9)
+}
+
+test "snapshots stack, fade, and leave exactly what was there when released" {
+    var m = mix.Mixer {}
+    let w = bus.index(bus.Bus.World)
+    let a = m.push(mix.paused(), 0.5)
+    let b = m.push(mix.underwater(), 0.0)
+    _ = m.tick(0.25)
+    assert(m.volume(w) < 1.0 && m.cutoff(w) < 20000.0)
+    _ = m.tick(1.0)
+    assert(math.abs_f64(m.volume(w) - 0.5*0.8) < 1e-12 && m.cutoff(w) == 450.0 && m.reverb() == 1.6)
+    m.release(b, 0.2)
+    m.release(a, 0.4)
+    _ = m.tick(0.3)
+    assert(m.active(a) && !m.active(b))
+    _ = m.tick(0.3)
+    assert(!m.active(a) && m.volume(w) == 1.0 && m.cutoff(w) == 20000.0 && m.reverb() == 1.0)
+}
+
+test "the paused snapshot muffles the world, spares the interface, and lifts cleanly" {
+    var s = started()
+    defer s.free()
+    let vo = tone_on(&s, bus.Bus.World, 4000.0, 0.3)
+    let before = run(&s, 0.3)
+    let id = s.snapshot(mix.paused(), 0.3)
+    _ = run(&s, 0.6)
+    let muffled = run(&s, 0.3)
+    // Half the level and a 700 Hz low-pass on a 4 kHz tone.
+    assert(muffled < before*0.05 && muffled > 0.0)
+    s.release(id, 0.3)
+    _ = run(&s, 1.0)
+    let after = run(&s, 0.3)
+    assert(math.abs_f64(after - before) < before*1e-3)
+    assert(s.playing(vo))
+}
+
+test "music and ambience duck under the voice bus, and recover" {
+    var s = started()
+    defer s.free()
+    _ = tone_on(&s, bus.Bus.Music, 220.0, 0.3)
+    _ = run(&s, 0.5)
+    let alone = s.level(bus.Bus.Music)
+    assert(math.abs_f64(alone - 0.3/math.sqrt(2.0)) < 0.01)
+    let talk = tone_on(&s, bus.Bus.Voice, 330.0, 0.2)
+    // The meter falls over 0.3 s; give it time to settle.
+    _ = run(&s, 1.5)
+    let ducked = s.level(bus.Bus.Music)
+    assert(math.abs_f64(ducked - alone*0.5) < 0.01)
+    s.stop(talk, 0.0)
+    _ = run(&s, 2.5)
+    assert(math.abs_f64(s.level(bus.Bus.Music) - alone) < 0.01)
+    // Ducking can be turned off.
+    s.no_duck(bus.Bus.Music)
+    _ = tone_on(&s, bus.Bus.Voice, 330.0, 0.2)
+    _ = run(&s, 0.5)
+    assert(math.abs_f64(s.level(bus.Bus.Music) - alone) < 0.01)
+}
+
+test "pause holds the game's sounds in place and never the interface" {
+    var s = started()
+    defer s.free()
+    let world = tone_on(&s, bus.Bus.World, 300.0, 0.3)
+    _ = tone_on(&s, bus.Bus.Interface, 500.0, 0.0)
+    _ = run(&s, 0.2)
+    let snd = s.sound(world)
+    if snd == null { assert(false) return }
+    s.pause(true, false)
+    assert(s.paused())
+    let held = snd.get_cursor_in_pcm_frames() catch { -1 }
+    let quiet = run(&s, 0.5)
+    assert(quiet == 0.0)
+    assert((snd.get_cursor_in_pcm_frames() catch { -2 }) == held)
+    s.pause(false, false)
+    let back = run(&s, 0.2)
+    assert(back > 0.2 && (snd.get_cursor_in_pcm_frames() catch { -1 }) > held)
+}
+
+test "losing focus ducks or mutes as configured, and focus brings it back" {
+    var duck = system.AudioSystem {}
+    assert(duck.start(system.offline(SR)))
+    defer duck.free()
+    _ = tone_on(&duck, bus.Bus.Interface, 300.0, 0.3)
+    let full = run(&duck, 0.2)
+    duck.focus(false)
+    _ = run(&duck, 0.5)
+    assert(math.abs_f64(run(&duck, 0.2) - full*0.25) < full*0.01)
+    duck.focus(true)
+    _ = run(&duck, 0.7)
+    assert(math.abs_f64(run(&duck, 0.2) - full) < full*1e-3)
+    var cfg = system.offline(SR)
+    cfg.focus = system.Focus.Mute
+    var mute = system.AudioSystem {}
+    assert(mute.start(cfg))
+    defer mute.free()
+    _ = tone_on(&mute, bus.Bus.Interface, 300.0, 0.3)
+    mute.focus(false)
+    _ = run(&mute, 0.5)
+    assert(run(&mute, 0.2) == 0.0)
+}
+
+test "reverb zones blend across their margin and follow the listener" {
+    var z = room.box(v.vec3(0.0, 0.0, 0.0), v.vec3(5.0, 3.0, 5.0), 2.0, room.hall())
+    assert(z.weight(v.vec3(4.0, 0.0, 0.0)) == 1.0 && math.abs_f64(z.weight(v.vec3(6.0, 0.0, 0.0)) - 0.5) < 1e-12 && z.weight(v.vec3(8.0, 0.0, 0.0)) == 0.0)
+    var ball = room.sphere(v.vec3(20.0, 0.0, 0.0), 3.0, 1.0, room.cave())
+    assert(ball.weight(v.vec3(22.0, 0.0, 0.0)) == 1.0 && ball.weight(v.vec3(24.5, 0.0, 0.0)) == 0.0)
+    var s = started()
+    defer s.free()
+    _ = s.room(z)
+    let id = s.cue(system.Cue { bus: bus.Bus.World, positional: false, pitched: false, looping: true, instances: 1 })
+    assert(system.host(&s, id, Tone { hz: 330.0, amp: 0.3 }) != null)
+    _ = s.play_variation(id, 0, v.Vec3 {})
+    // Outside every zone: dry.
+    s.listen(v.vec3(30.0, 0.0, 0.0), v.vec3(0.0, 0.0, 1.0), v.vec3(0.0, 1.0, 0.0), v.Vec3 {})
+    _ = run(&s, 0.5)
+    assert(s.level(bus.Bus.Reverb) == 0.0)
+    // Inside the hall: the world reaches the reverb.
+    s.listen(v.vec3(1.0, 0.0, 0.0), v.vec3(0.0, 0.0, 1.0), v.vec3(0.0, 1.0, 0.0), v.Vec3 {})
+    _ = run(&s, 1.5)
+    let wet = s.level(bus.Bus.Reverb)
+    assert(wet > 0.01)
+    // Out again: the sends close and the tail dies away.
+    s.listen(v.vec3(30.0, 0.0, 0.0), v.vec3(0.0, 0.0, 1.0), v.vec3(0.0, 1.0, 0.0), v.Vec3 {})
+    _ = run(&s, 4.0)
+    assert(s.level(bus.Bus.Reverb) < wet*0.01)
+}
+
+test "occluded voices get quieter and muffled, by an occluder or by hand" {
+    var s = started()
+    defer s.free()
+    var c = system.loop_3d()
+    c.fade_in = 0.0
+    c.falloff = system.Cue {}.falloff
+    let id = s.cue(c)
+    assert(system.host(&s, id, Tone { hz: 3000.0, amp: 0.3 }) != null)
+    let vo = s.play_variation(id, 0, v.vec3(0.0, 0.0, 4.0))
+    let clear = run(&s, 0.5)
+    var wall = Wall {}
+    let o: system.Occluder = &wall
+    s.occluder(o)
+    wall.on = true
+    _ = run(&s, 0.5)
+    let behind = run(&s, 0.3)
+    assert(wall.asked > 0 && behind < clear*0.1)
+    wall.on = false
+    _ = run(&s, 0.5)
+    assert(math.abs_f64(run(&s, 0.3) - clear) < clear*1e-3)
+    s.no_occluder()
+    s.occlude(vo, 1.0)
+    _ = run(&s, 0.5)
+    assert(run(&s, 0.3) < clear*0.1)
+}
+
+test "night mode lifts quiet sounds more than loud ones, and mono puts the whole mix in both ears" {
+    var s = started()
+    defer s.free()
+    let quiet = tone_on(&s, bus.Bus.Interface, 300.0, 0.02)
+    let q0 = run(&s, 0.3)
+    s.night(true)
+    _ = run(&s, 0.5)
+    let q1 = run(&s, 0.3)
+    s.stop(quiet, 0.0)
+    s.night(false)
+    let loud = tone_on(&s, bus.Bus.Interface, 300.0, 0.4)
+    let l0 = run(&s, 0.3)
+    s.night(true)
+    _ = run(&s, 0.5)
+    let l1 = run(&s, 0.3)
+    assert(q1 > q0*1.7 && l1 < l0*1.3 && l1/l0 < q1/q0)
+    s.stop(loud, 0.0)
+    s.night(false)
+    // A sound to the right: louder on the right until mono.
+    var c = system.loop_3d()
+    c.fade_in = 0.0
+    c.occlusion = false
+    let id = s.cue(c)
+    assert(system.host(&s, id, Tone { hz: 440.0, amp: 0.3 }) != null)
+    _ = s.play_variation(id, 0, v.vec3(4.0, 0.0, 1.0))
+    var buf: [960]f32 = [0.0; 960]
+    _ = run(&s, 0.2)
+    _ = s.render(&buf[0], 480)
+    var diff = 0.0
+    loop i in 0..480 { diff = math.max_f64(diff, math.abs_f64((buf[i*2] - buf[i*2 + 1]) as f64)) }
+    assert(diff > 0.01)
+    s.mono(true)
+    _ = s.render(&buf[0], 480)
+    loop i in 0..480 { assert(buf[i*2] == buf[i*2 + 1]) }
+}

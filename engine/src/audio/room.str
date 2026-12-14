@@ -1,0 +1,85 @@
+//! Reverb zones: boxes and spheres in the world, each with a room sound. The listener's zone sets the
+//! reverb bus's decay and damping and how much of the world and voices is sent to it, blended across
+//! each zone's fade margin and smoothed over time. Pure data: the audio system applies it.
+use kit.math.linalg as v
+use std.math
+
+/// A room's reverb: `decay` (0.1 to 0.94) and `damping` (0.05 to 0.85) of the reverb itself, and
+/// `wet`, how much of the world and voice buses goes into it.
+up type Room = { decay: f64 = 0.3, damping: f64 = 0.5, wet: f64 = 0.03 }
+
+up fn outdoors() -> Room { return Room {} }
+up fn dry() -> Room { return Room { wet: 0.0 } }
+up fn small_room() -> Room { return Room { decay: 0.55, damping: 0.45, wet: 0.18 } }
+up fn hall() -> Room { return Room { decay: 0.85, damping: 0.3, wet: 0.32 } }
+up fn cave() -> Room { return Room { decay: 0.9, damping: 0.2, wet: 0.42 } }
+up fn corridor() -> Room { return Room { decay: 0.7, damping: 0.55, wet: 0.24 } }
+
+up fn mix(a: Room, b: Room, w: f64) -> Room {
+    return Room { decay: a.decay + (b.decay - a.decay)*w, damping: a.damping + (b.damping - a.damping)*w, wet: a.wet + (b.wet - a.wet)*w }
+}
+
+/// A box (`radius` 0, `half` its half size) or a sphere (`radius` above 0), blending into the room
+/// around it across `fade` metres outside it.
+up type Zone = { center: v.Vec3 = v.Vec3 {}, half: v.Vec3 = v.Vec3 {}, radius: f64 = 0.0, fade: f64 = 2.0, room: Room = Room {} }
+
+up fn box(center: v.Vec3, half: v.Vec3, fade: f64, room: Room) -> Zone { return Zone { center: center, half: half, fade: fade, room: room } }
+up fn sphere(center: v.Vec3, radius: f64, fade: f64, room: Room) -> Zone { return Zone { center: center, radius: radius, fade: fade, room: room } }
+
+/// How far `p` is outside the zone (0 inside).
+up fn Zone.outside(z: *Zone, p: v.Vec3) -> f64 {
+    let d = p.sub(z.center)
+    if z.radius > 0.0 { return math.max_f64(0.0, d.length() - z.radius) }
+    let x = math.max_f64(0.0, math.abs_f64(d.x) - z.half.x)
+    let y = math.max_f64(0.0, math.abs_f64(d.y) - z.half.y)
+    let w = math.max_f64(0.0, math.abs_f64(d.z) - z.half.z)
+    return math.sqrt(x*x + y*y + w*w)
+}
+
+/// 1 inside, falling to 0 across the fade margin.
+up fn Zone.weight(z: *Zone, p: v.Vec3) -> f64 {
+    let d = z.outside(p)
+    if d <= 0.0 { return 1.0 }
+    if z.fade <= 0.0 { return 0.0 }
+    return math.max_f64(0.0, 1.0 - d/z.fade)
+}
+
+up let MAX_ZONES: i64 = 32
+
+up type Rooms = {
+    zones: [32]Zone = [Zone {}; 32],
+    count: i64 = 0,
+    outside: Room = Room {},
+    current: Room = Room {},
+    smoothing: f64 = 0.4,       // seconds
+}
+
+/// Adds a zone; later zones win where zones overlap equally (put inner rooms after outer ones).
+up fn Rooms.add(r: *Rooms, z: Zone) -> i64 {
+    if r.count >= MAX_ZONES { return -1 }
+    r.zones[r.count] = z
+    r.count += 1
+    return r.count - 1
+}
+
+up fn Rooms.clear(r: *Rooms) { r.count = 0 }
+
+/// The room at `p`: the strongest zone, blended with the outside by its weight.
+up fn Rooms.at(r: *Rooms, p: v.Vec3) -> Room {
+    var best = -1
+    var bw = 0.0
+    loop k in 0..r.count {
+        let w = r.zones[k].weight(p)
+        if w > 0.0 && w >= bw { best = k bw = w }
+    }
+    if best < 0 { return r.outside }
+    return mix(r.outside, r.zones[best].room, bw)
+}
+
+/// Moves the current room towards the room at `p` over `dt` and returns it.
+up fn Rooms.step(r: *Rooms, p: v.Vec3, dt: f64) -> Room {
+    let want = r.at(p)
+    let k = if r.smoothing <= 0.0 { 1.0 } else { 1.0 - math.exp(-dt/r.smoothing) }
+    r.current = mix(r.current, want, k)
+    return r.current
+}

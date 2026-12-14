@@ -1,0 +1,163 @@
+//! The mix: a tree of `kit.audio` mixer tracks (tweened volume and pan, sends), each followed by the
+//! engine's effect node (low-pass, ducking, metering, an effect chain).
+//!
+//!     master ── music, world, ambience, voice, interface, reverb
+//!
+//! `world` and `voice` send to `reverb`, whose chain holds the room reverb; the master's holds a peak
+//! limiter; `music` and `ambience` duck under `voice`. Each bus is the kit's own `Track`, reachable as
+//! `buses.music` and so on, and its node as `buses.fx(Bus.Music)`.
+use kit.audio.engine as eng
+use kit.audio.mixer
+use kit.audio.tween
+use kit.audio.graph
+use std.mem
+use kit.strata3d.audio.fx
+
+up type Bus = | Master | Music | World | Ambience | Voice | Interface | Reverb
+
+up let BUS_COUNT: i64 = 7
+
+up fn index(which: Bus) -> i64 {
+    return if which == Bus.Master { 0 } else if which == Bus.Music { 1 } else if which == Bus.World { 2 } else if which == Bus.Ambience { 3 }
+        else if which == Bus.Voice { 4 } else if which == Bus.Interface { 5 } else { 6 }
+}
+
+up fn bus_of(i: i64) -> Bus {
+    return if i == 0 { Bus.Master } else if i == 1 { Bus.Music } else if i == 2 { Bus.World } else if i == 3 { Bus.Ambience }
+        else if i == 4 { Bus.Voice } else if i == 5 { Bus.Interface } else { Bus.Reverb }
+}
+
+up type Buses = {
+    master: ?*mixer.Track = null,
+    music: ?*mixer.Track = null,
+    world: ?*mixer.Track = null,
+    ambience: ?*mixer.Track = null,
+    voice: ?*mixer.Track = null,
+    interface: ?*mixer.Track = null,
+    reverb: ?*mixer.Track = null,
+    nodes: [7]?*fx.FxNode = [null, null, null, null, null, null, null],
+    room: ?*fx.RoomReverb = null,
+    limiter: ?*fx.Limiter = null,
+    night: ?*fx.Compressor = null,
+    mono: ?*fx.Mono = null,
+}
+
+/// Where night mode and mono sit in the master's chain (both bypassed until asked for).
+up let NIGHT_EFFECT: i64 = 0
+up let MONO_EFFECT: i64 = 1
+
+up fn Buses.track(b: *Buses, which: Bus) -> ?*mixer.Track {
+    return if which == Bus.Master { b.master } else if which == Bus.Music { b.music } else if which == Bus.World { b.world }
+        else if which == Bus.Ambience { b.ambience } else if which == Bus.Voice { b.voice } else if which == Bus.Interface { b.interface }
+        else { b.reverb }
+}
+
+/// The bus's effect node.
+up fn Buses.fx(b: *Buses, which: Bus) -> ?*fx.FxNode { return b.nodes[index(which)] }
+
+// Puts an effect node after the track's volume (and before its send's split, so the send hears it).
+fn insert(e: *eng.Engine, t: *mixer.Track) -> ?*fx.FxNode {
+    var dest = t.dest
+    var bus = t.dest_bus
+    let sp = t.send
+    if sp != null {
+        let split = sp.split
+        if split != null { dest = &split.base bus = 0 }
+    }
+    let n = fx.fx_node_new(e, dest, bus)
+    if n == null { return null }
+    t.node().base.attach_output_bus(0, &n.base, 0) catch { n.free() return null }
+    return n
+}
+
+up fn make(e: *eng.Engine) -> ?Buses {
+    var b = Buses {}
+    let m = mixer.track_new(e, null) catch { return null }
+    b.master = m
+    b.music = mixer.track_new(e, m) catch { return null }
+    b.world = mixer.track_new(e, m) catch { return null }
+    b.ambience = mixer.track_new(e, m) catch { return null }
+    b.voice = mixer.track_new(e, m) catch { return null }
+    b.interface = mixer.track_new(e, m) catch { return null }
+    let rv = mixer.track_new(e, m) catch { return null }
+    b.reverb = rv
+    // Sends into the reverb, silent until a room asks for them.
+    let w = b.world
+    let vo = b.voice
+    if w != null { w.add_send(rv) catch { return null } w.set_send_level(0.0, 0, tween.Easing.Linear) catch {} }
+    if vo != null { vo.add_send(rv) catch { return null } vo.set_send_level(0.0, 0, tween.Easing.Linear) catch {} }
+    loop i in 0..BUS_COUNT {
+        let t = b.track(bus_of(i))
+        if t == null { return null }
+        b.nodes[i] = insert(e, t)
+        if b.nodes[i] == null { return null }
+    }
+    let room = mem.heap_alloc(sizeof(fx.RoomReverb) as u64) as *fx.RoomReverb
+    room.* = fx.room_reverb(e.get_sample_rate())
+    b.room = room
+    let lim = mem.heap_alloc(sizeof(fx.Limiter) as u64) as *fx.Limiter
+    lim.* = fx.Limiter { rate: e.get_sample_rate() }
+    b.limiter = lim
+    let night = mem.heap_alloc(sizeof(fx.Compressor) as u64) as *fx.Compressor
+    night.* = fx.Compressor { rate: e.get_sample_rate() }
+    b.night = night
+    let mono = mem.heap_alloc(sizeof(fx.Mono) as u64) as *fx.Mono
+    mono.* = fx.Mono {}
+    b.mono = mono
+    let rn = b.fx(Bus.Reverb)
+    let mn = b.fx(Bus.Master)
+    if rn != null { let r: fx.Effect = room _ = rn.add(r) }
+    if mn != null {
+        // Night mode and mono first, out of the path until asked for; the limiter last of all.
+        mn.set_bypass(NIGHT_EFFECT, true)
+        mn.set_bypass(MONO_EFFECT, true)
+        let c: fx.Effect = night
+        let o: fx.Effect = mono
+        let l: fx.Effect = lim
+        _ = mn.add(c)
+        _ = mn.add(o)
+        _ = mn.add(l)
+    }
+    let voice = b.fx(Bus.Voice)
+    let music = b.fx(Bus.Music)
+    let amb = b.fx(Bus.Ambience)
+    if music != null { music.duck_under(voice, 0.5, 0.02, 0.05, 0.6) }
+    if amb != null { amb.duck_under(voice, 0.4, 0.02, 0.05, 0.6) }
+    return b
+}
+
+up fn Buses.group(b: *Buses, which: Bus) -> ?*eng.SoundGroup {
+    let t = b.track(which)
+    if t == null { return null }
+    return t.group()
+}
+
+/// Moves a bus's volume to `value` over `frames` (0 at once).
+up fn Buses.set_volume(b: *Buses, which: Bus, value: f64, frames: i64) {
+    let t = b.track(which)
+    if t != null { t.set_volume(value as f32, frames, tween.Easing.Linear) catch {} }
+}
+
+/// Moves the send from `world` and `voice` into the reverb to `level` over `frames`.
+up fn Buses.set_reverb_send(b: *Buses, which: Bus, level: f64, frames: i64) {
+    let t = b.track(which)
+    if t != null && t.send != null { t.set_send_level(level as f32, frames, tween.Easing.Linear) catch {} }
+}
+
+up fn Buses.free(b: *Buses) {
+    // Children before the master they feed; each node after its track.
+    let order = [1, 2, 3, 4, 5, 6, 0]
+    loop k in 0..BUS_COUNT {
+        let i = order[k]
+        let t = b.track(bus_of(i))
+        if t != null { t.uninit() catch {} }
+        let n = b.nodes[i]
+        if n != null { n.free() }
+    }
+    let room = b.room
+    if room != null { room.free() mem.heap_free(room as *u8) }
+    mem.heap_free(b.limiter as ?*u8)
+    mem.heap_free(b.night as ?*u8)
+    mem.heap_free(b.mono as ?*u8)
+    b.* = Buses {}
+}

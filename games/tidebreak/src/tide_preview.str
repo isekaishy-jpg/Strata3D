@@ -8,7 +8,7 @@ use kit.math.linalg as v
 use kit.media.png
 use std.fmt
 use tide as player
-use kit.audio.device as dev
+use kit.strata3d.audio.system
 use tide_game as tide
 use tide_menu
 use tide_check as route
@@ -184,9 +184,9 @@ fn present() {
     h.ready(&cx)
     assert(!h.failed && h.renderer.select(render.Backend.Vulkan))
     // Exercise playback and teardown without sending audible samples during tests.
-    var ctx = dev.Context {}
-    let sound = player.open(&g.sound,&ctx)
-    defer { if sound != null { sound.free() ctx.free() } }
+    let sounding = g.start_audio(system.game())
+    defer g.audio.free()
+    defer g.extras.free()
     g.muted = true
     loop i in 0..16 {
         if i == 4 { g.win.request_size(1280) }
@@ -207,9 +207,9 @@ fn present() {
     assert(gpu != null)
     assert(gpu.presented == 16 && g.clean)
     menu_test(&h,&cx,&g)
-    if sound != null {
-        assert(sound.is_started())
-        fmt.println("WASAPI started")
+    if sounding {
+        assert(g.audio.running() && g.audio.enabled())
+        fmt.println("Audio system started")
     } else { fmt.println("No audio endpoint, running silent") }
     fmt.println("Tidebreak Win32 presentation passed")
 }

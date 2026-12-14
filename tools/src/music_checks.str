@@ -1,0 +1,258 @@
+//! Checks for the engine's music director, rendered offline (no device). Run by build.ps1 test.
+use kit.math.linalg as v
+use kit.audio.core as acore
+use std.math
+use std.mem
+use kit.music.adaptive
+use kit.music.score
+use kit.music.gen
+use kit.music.player
+use kit.strata3d.audio.system
+use kit.strata3d.audio.live
+use kit.strata3d.audio.music
+
+let SR: i64 = 48000
+
+// A one-shot click: mono, `total` frames of full level.
+up type Pulse = { total: i64 = 64 }
+
+up fn Pulse.channels(p: *Pulse) -> i64 { return 1 }
+up fn Pulse.sample_rate(p: *Pulse) -> i64 { return SR }
+up fn Pulse.total_frames(p: *Pulse) -> i64 { return p.total }
+up fn Pulse.reset_to(p: *Pulse, frame: i64) -> void ! acore.AudioErr { return ok() }
+up fn Pulse.render_frames(p: *Pulse, out: ?*f32, frames: i64, start: i64) {
+    loop i in 0..frames { if out != null { out[i] = 0.5 } }
+}
+
+// A clip of `seconds` of a stereo sine (whole cycles, so it loops cleanly), or of silence.
+fn tone(hz: f64, amp: f64, seconds: i64) -> music.Clip {
+    let n = SR*seconds
+    let d = mem.heap_alloc((n*2*4) as u64) as *f32
+    loop i in 0..n {
+        let x = (math.sin(i as f64*hz/SR as f64*math.TAU)*amp) as f32
+        d[i*2] = x
+        d[i*2 + 1] = x
+    }
+    return music.Clip { data: d, frames: n, rate: SR }
+}
+
+fn started() -> system.AudioSystem {
+    var s = system.AudioSystem {}
+    assert(s.start(system.offline(SR)))
+    return s
+}
+
+// Renders `frames` into `out` (stereo) in engine-sized blocks.
+fn render_into(s: *system.AudioSystem, out: *f32, frames: i64) {
+    var done: i64 = 0
+    loop done < frames {
+        let n = s.render(&out[done*2], if frames - done > 480 { 480 } else { frames - done })
+        if n <= 0 { break }
+        done += n
+    }
+}
+
+fn skip(s: *system.AudioSystem, frames: i64) {
+    let buf = mem.alloc_array[f32](&mem.heap, frames*2)
+    defer mem.free_array[f32](&mem.heap, buf, frames*2)
+    render_into(s, buf, frames)
+}
+
+test "a crossfade starts on the next bar, exactly, and is click-free" {
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let a = tone(300.0, 0.3, 1)
+    let b = tone(500.0, 0.3, 1)
+    let ta = m.clip(&s, a, music.Tempo { bpm: 120.0, beats_per_bar: 4 })
+    let tb = m.clip(&s, b, music.Tempo { bpm: 120.0, beats_per_bar: 4 })
+    assert(m.play(&s, ta, 0.0, music.Sync.Now) == 0)
+    assert(m.play(&s, ta, 0.0, music.Sync.Now) == -1)   // already playing
+    skip(&s, 30000)
+    // 120 bpm in 4/4: a bar is 2 s, 96000 frames.
+    let bar: i64 = 96000
+    assert(m.next(&s, music.Sync.Beat) == 48000 && m.next(&s, music.Sync.Bar) == bar)
+    let fade = 0.1
+    assert(m.play(&s, tb, fade, music.Sync.Bar) == bar)
+    assert(m.playing(&s) == tb)
+    let n: i64 = 120000
+    let out = mem.alloc_array[f32](&mem.heap, n*2)
+    defer mem.free_array[f32](&mem.heap, out, n*2)
+    render_into(&s, out, n)
+    let ad = a.data
+    let bd = b.data
+    if ad == null || bd == null { assert(false) return }
+    let fade_frames: i64 = 4800
+    var worst_a = 0.0
+    var worst_b = 0.0
+    var jump = 0.0
+    loop i in 0..n {
+        let f = 30000 + i              // engine frame
+        let x = out[i*2] as f64
+        if f < bar { worst_a = math.max_f64(worst_a, math.abs_f64(x - ad[(f % SR)*2] as f64)) }
+        if f >= bar + fade_frames { worst_b = math.max_f64(worst_b, math.abs_f64(x - bd[((f - bar) % SR)*2] as f64)) }
+        if i > 0 { jump = math.max_f64(jump, math.abs_f64(x - out[(i - 1)*2] as f64)) }
+    }
+    // Before the bar only the first track; after the fade only the second, from its start.
+    assert(worst_a == 0.0 && worst_b == 0.0)
+    // A 500 Hz sine at 0.3 moves at most 0.0196 a sample; a click would jump far more.
+    assert(jump < 0.025)
+    assert(!s.playing(system.Voice { cue: 0, slot: 0, gen: 1 }))
+}
+
+test "stingers land on the next beat of the playing track" {
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let quiet = m.clip(&s, tone(100.0, 0.0, 1), music.Tempo { bpm: 120.0, beats_per_bar: 4 })
+    _ = m.play(&s, quiet, 0.0, music.Sync.Now)
+    let sting = s.cue(system.stinger())
+    assert(system.host(&s, sting, Pulse { total: 4800 }) != null)
+    skip(&s, 10000)
+    let vo = m.stinger(&s, sting, music.Sync.Beat)
+    assert(vo.valid())
+    let n: i64 = 30000
+    let out = mem.alloc_array[f32](&mem.heap, n*2)
+    defer mem.free_array[f32](&mem.heap, out, n*2)
+    render_into(&s, out, n)
+    var onset: i64 = -1
+    loop i in 0..n { if onset < 0 && out[i*2] != 0.0 { onset = 10000 + i } }
+    assert(onset == 24000)
+}
+
+test "adaptive state changes and stingers land exactly on the bar and beat" {
+    var a = music.Adaptive { player: adaptive.AdaptivePlayer.init(&mem.heap, SR, 120.0) }
+    defer a.free()
+    var buf: [2]f32 = [0.0; 2]
+    loop i in 0..1000 { a.render_frames(&buf[0], 1, i) }
+    a.command(live.Command { kind: 1, a: music.state_index(adaptive.MusicState.Tension), b: 2 })
+    var landed: i64 = -1
+    loop landed < 0 && a.player.sample_cursor < 200000 {
+        let before = a.player.transitions_completed
+        let frame = a.player.sample_cursor
+        a.render_frames(&buf[0], 1, frame)
+        if a.player.transitions_completed != before { landed = frame }
+    }
+    assert(landed == 96000 && a.player.cur_state == adaptive.MusicState.Tension)
+    // A danger stinger asked for on the beat waits for the next one: 96000 + 24000.
+    a.command(live.Command { kind: 2, a: 1, b: 1 })
+    var stung: i64 = -1
+    loop stung < 0 && a.player.sample_cursor < 200000 {
+        let before = a.player.stingers_fired
+        let frame = a.player.sample_cursor
+        a.render_frames(&buf[0], 1, frame)
+        if a.player.stingers_fired != before { stung = frame }
+    }
+    assert(stung == 120000)
+}
+
+test "the director steers the adaptive track from the game thread" {
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let t = m.adaptive_track(&s, 120.0)
+    assert(t >= 0 && m.adaptive_track(&s, 90.0) == -1)
+    assert(!m.state(&s, adaptive.MusicState.Action, adaptive.Quantize.NextBar))   // not playing yet
+    assert(m.play(&s, t, 0.0, music.Sync.Now) >= 0)
+    skip(&s, 4800)
+    assert(m.intensity(&s, 0.9, adaptive.Quantize.NextBar))
+    assert(m.intensity(&s, 0.95, adaptive.Quantize.NextBar))   // same state: nothing more is sent
+    skip(&s, 48000)
+    assert(m.adaptive_state() == adaptive.MusicState.Explore && m.adaptive_transitions() == 0)
+    skip(&s, 48000)
+    assert(m.adaptive_state() == adaptive.MusicState.Action && m.adaptive_transitions() == 1)
+    assert(m.adaptive_stinger(&s, 2, music.Sync.Beat) && m.layers(&s, 1 | 4))
+    let out = mem.alloc_array[f32](&mem.heap, 9600*2)
+    defer mem.free_array[f32](&mem.heap, out, 9600*2)
+    render_into(&s, out, 9600)
+    var energy = 0.0
+    loop i in 0..(9600*2) { energy += out[i] as f64*out[i] as f64 }
+    assert(energy > 0.01)
+}
+
+fn little_score() -> score.Score {
+    var piece = score.Score.init(&mem.heap, "Check", 120.0, 4, 4)
+    let keys = piece.add_track("Keys", 0, 0, 0.9, -0.2)
+    let bass = piece.add_track("Bass", 3, 1, 0.8, 0.1)
+    loop k in 0..6 {
+        piece.add_note(score.NoteEvent { track: keys, start_tick: k*480, dur_tick: 400, pitch: 60 + k*2, velocity: 0.8 })
+    }
+    piece.add_note(score.NoteEvent { track: bass, start_tick: 0, dur_tick: 1920, pitch: 36, velocity: 0.9 })
+    piece.add_note(score.NoteEvent { track: bass, start_tick: 1920, dur_tick: 960, pitch: 43, velocity: 0.9 })
+    piece.sort_notes()
+    return piece
+}
+
+test "a live score plays exactly as kit.music renders it offline" {
+    var piece = little_score()
+    defer piece.free()
+    var n: i64 = 0
+    let want = player.render_score_f32(&mem.heap, &piece, SR, 2.5, -1, 0.0, 0.0, false, &n)
+    defer mem.free_array[f32](&mem.heap, want, n*2)
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let t = m.score(&s, &piece, false)
+    assert(t >= 0 && m.tracks[t].tempo.bpm == 120.0 && m.tracks[t].tempo.beats_per_bar == 4)
+    assert(m.play(&s, t, 0.0, music.Sync.Now) == 0)
+    let frames: i64 = 96000
+    assert(n >= frames)
+    let got = mem.alloc_array[f32](&mem.heap, frames*2)
+    defer mem.free_array[f32](&mem.heap, got, frames*2)
+    render_into(&s, got, frames)
+    var worst = 0.0
+    var loud = 0.0
+    loop i in 0..(frames*2) {
+        worst = math.max_f64(worst, math.abs_f64((got[i] - want[i]) as f64))
+        loud = math.max_f64(loud, math.abs_f64(want[i] as f64))
+    }
+    assert(loud > 0.05 && worst < 1e-6)
+}
+
+test "a looping score goes round at the end of its last bar" {
+    var piece = little_score()
+    defer piece.free()
+    var q = music.sequence(&piece, SR, true)
+    defer q.free()
+    // Three beats of notes round up to one bar of 4/4 at 120 bpm: 2 s.
+    assert(q.length == 96000 && q.count == 16)
+    var buf: [960]f32 = [0.0; 960]
+    var first = 0.0
+    var again = 0.0
+    loop b in 0..800 {
+        q.render_frames(&buf[0], 480, b*480)
+        var e = 0.0
+        loop i in 0..960 { e += buf[i] as f64*buf[i] as f64 }
+        if b < 50 { first += e }
+        if b >= 200 && b < 250 { again += e }
+    }
+    // The second time round starts like the first.
+    assert(first > 0.1 && again > first*0.5)
+}
+
+test "generated music loops seamlessly and is the same for the same brief, on a thread too" {
+    let brief = gen.MusicBrief { seed: 7, bars: 2, bpm: 120.0 }
+    var c = music.render_brief(brief, SR)
+    defer c.free()
+    assert(c.frames == 192000)
+    let d = c.data
+    if d == null { assert(false) return }
+    var step = 0.0
+    var energy = 0.0
+    loop i in 1..c.frames {
+        step = math.max_f64(step, math.abs_f64((d[i*2] - d[(i - 1)*2]) as f64))
+        energy += d[i*2] as f64*d[i*2] as f64
+    }
+    // Going round is no bigger a step than the music already takes.
+    let wrap = math.abs_f64((d[0] - d[(c.frames - 1)*2]) as f64)
+    assert(energy > 1.0 && wrap <= step)
+    let g = music.generate(brief, SR)
+    var other = g.take()
+    defer other.free()
+    let o = other.data
+    if o == null { assert(false) return }
+    assert(other.frames == c.frames)
+    var same = true
+    loop i in 0..(c.frames*2) { if o[i] != d[i] { same = false } }
+    assert(same)
+}

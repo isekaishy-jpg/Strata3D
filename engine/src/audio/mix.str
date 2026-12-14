@@ -1,0 +1,137 @@
+//! Snapshots: mixer states (bus volumes, low-pass cutoffs, the reverb's level) that fade in and out
+//! over time and stack. Pure data: the audio system applies what `Mixer` works out.
+//!
+//! Stacking multiplies volumes and the reverb level and takes the lowest cutoff, so the order
+//! snapshots arrive in never matters, and releasing one leaves exactly what the others make.
+use std.math
+use kit.strata3d.audio.bus
+use kit.strata3d.audio.fx
+
+up type Snapshot = {
+    volume: [7]f64 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    cutoff: [7]f64 = [20000.0, 20000.0, 20000.0, 20000.0, 20000.0, 20000.0, 20000.0],
+    reverb: f64 = 1.0,
+}
+
+/// This snapshot, with bus `which` at `volume` and low-passed at `cutoff` (`fx.OPEN`: not at all).
+up fn Snapshot.set(s: Snapshot, which: bus.Bus, volume: f64, cutoff: f64) -> Snapshot {
+    var o = s
+    o.volume[bus.index(which)] = volume
+    o.cutoff[bus.index(which)] = cutoff
+    return o
+}
+
+/// A menu over a paused game: the world and ambience muffled and lower, music down a little.
+up fn paused() -> Snapshot {
+    let s = Snapshot {}.set(bus.Bus.World, 0.5, 700.0).set(bus.Bus.Ambience, 0.5, 700.0).set(bus.Bus.Voice, 0.6, 1200.0)
+    return s.set(bus.Bus.Music, 0.7, fx.OPEN)
+}
+
+/// A cut-scene: the interface gone, music up, the world a little back.
+up fn cinematic() -> Snapshot {
+    return Snapshot {}.set(bus.Bus.Interface, 0.0, fx.OPEN).set(bus.Bus.Music, 1.25, fx.OPEN).set(bus.Bus.World, 0.8, fx.OPEN)
+}
+
+/// Underwater: everything muffled hard, the music less so, more reverb.
+up fn underwater() -> Snapshot {
+    var s = Snapshot {}.set(bus.Bus.World, 0.8, 450.0).set(bus.Bus.Ambience, 0.7, 350.0).set(bus.Bus.Voice, 0.9, 600.0)
+    s = s.set(bus.Bus.Music, 0.8, 1500.0)
+    s.reverb = 1.6
+    return s
+}
+
+/// The window lost focus: everything down to `level` (0 mutes).
+up fn focus_lost(level: f64) -> Snapshot { return Snapshot {}.set(bus.Bus.Master, level, fx.OPEN) }
+
+up let MAX_LAYERS: i64 = 8
+
+/// A snapshot in the stack, fading towards its target weight.
+up type Layer = { snap: Snapshot = Snapshot {}, weight: f64 = 0.0, target: f64 = 0.0, rate: f64 = 0.0, id: i64 = 0, used: bool = false }
+
+/// The game's own bus volumes and the snapshots over them.
+up type Mixer = {
+    base: [7]f64 = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    layers: [8]Layer = [Layer {}; 8],
+    next: i64 = 1,
+}
+
+fn rate_for(seconds: f64) -> f64 { return if seconds <= 0.0 { 1e9 } else { 1.0/seconds } }
+
+/// Fades `snap` in over `seconds` and returns its id (0 when the stack is full).
+up fn Mixer.push(m: *Mixer, snap: Snapshot, seconds: f64) -> i64 {
+    loop k in 0..MAX_LAYERS {
+        if !m.layers[k].used {
+            m.layers[k] = Layer { snap: snap, target: 1.0, rate: rate_for(seconds), id: m.next, used: true }
+            m.next += 1
+            return m.layers[k].id
+        }
+    }
+    return 0
+}
+
+/// Fades snapshot `id` out over `seconds`; it leaves the stack once silent.
+up fn Mixer.release(m: *Mixer, id: i64, seconds: f64) {
+    loop k in 0..MAX_LAYERS {
+        if m.layers[k].used && m.layers[k].id == id {
+            m.layers[k].target = 0.0
+            m.layers[k].rate = rate_for(seconds)
+        }
+    }
+}
+
+/// Whether snapshot `id` is still in the stack (fading in, held or fading out).
+up fn Mixer.active(m: *Mixer, id: i64) -> bool {
+    loop k in 0..MAX_LAYERS { if m.layers[k].used && m.layers[k].id == id { return true } }
+    return false
+}
+
+/// Moves every weight towards its target. True if anything changed.
+up fn Mixer.tick(m: *Mixer, dt: f64) -> bool {
+    var moved = false
+    loop k in 0..MAX_LAYERS {
+        if !m.layers[k].used { continue }
+        let l = &m.layers[k]
+        if l.weight != l.target {
+            let step = l.rate*dt
+            l.weight = if l.target > l.weight { math.min_f64(l.target, l.weight + step) } else { math.max_f64(l.target, l.weight - step) }
+            moved = true
+        }
+        if l.weight == 0.0 && l.target == 0.0 { l.used = false moved = true }
+    }
+    return moved
+}
+
+/// Bus `i`'s volume: the game's, times every snapshot's at its weight.
+up fn Mixer.volume(m: *Mixer, i: i64) -> f64 {
+    var x = m.base[i]
+    loop k in 0..MAX_LAYERS {
+        if m.layers[k].used {
+            let w = m.layers[k].weight
+            x = x*(1.0 + (m.layers[k].snap.volume[i] - 1.0)*w)
+        }
+    }
+    return x
+}
+
+/// Bus `i`'s cutoff: the lowest any snapshot asks for, each gliding in octaves with its weight.
+up fn Mixer.cutoff(m: *Mixer, i: i64) -> f64 {
+    var c = fx.OPEN
+    loop k in 0..MAX_LAYERS {
+        if m.layers[k].used {
+            let want = math.min_f64(m.layers[k].snap.cutoff[i], fx.OPEN)
+            let w = m.layers[k].weight
+            let at = if w >= 1.0 { want } else if w <= 0.0 { fx.OPEN } else { math.exp(math.ln(fx.OPEN) + (math.ln(want) - math.ln(fx.OPEN))*w) }
+            c = math.min_f64(c, at)
+        }
+    }
+    return c
+}
+
+/// How much louder (or quieter) the reverb is than the room asks for.
+up fn Mixer.reverb(m: *Mixer) -> f64 {
+    var x = 1.0
+    loop k in 0..MAX_LAYERS {
+        if m.layers[k].used { x = x*(1.0 + (m.layers[k].snap.reverb - 1.0)*m.layers[k].weight) }
+    }
+    return x
+}

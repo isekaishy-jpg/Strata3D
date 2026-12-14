@@ -1,0 +1,49 @@
+//! Live procedural sound: a renderer the game steers while it plays. Commands go from the game thread
+//! through a wait-free single-producer queue and are applied on the audio thread at the start of each
+//! block the engine reads from the renderer, so its state is only ever touched by the audio thread.
+//! The engine reads ahead of what it plays, so a command is heard within one of its read blocks.
+use kit.audio.core as acore
+use std.spsc
+use std.mem
+
+/// A message to a live renderer. What the fields mean is up to the renderer.
+up type Command = { kind: i32 = 0, a: i64 = 0, b: i64 = 0, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+
+/// A renderer that takes commands (`kit.synth.source.Renderer` plus `command`).
+up type Live = interface {
+    fn render_frames(out: ?*f32, frames: i64, start_frame: i64)
+    fn reset_to(frame: i64) -> void ! acore.AudioErr
+    fn channels() -> i64
+    fn sample_rate() -> i64
+    fn total_frames() -> i64
+    fn command(c: Command)
+}
+
+/// Anything with a `free` method, for renderers that own memory.
+up type Freeable = interface { fn free() }
+
+let QUEUE: i64 = 256
+
+/// A live renderer behind its command queue: a renderer in its own right.
+up type Hosted = { live: Live, queue: spsc.Spsc[Command] }
+
+up fn hosted(l: Live) -> Hosted { return Hosted { live: l, queue: spsc.Spsc.new[Command](&mem.heap, QUEUE) } }
+
+/// Game thread: queue a command. False when the queue is full.
+up fn Hosted.send(h: *Hosted, c: Command) -> bool { return h.queue.push(c) }
+
+// Audio thread: apply everything queued, in order, then render.
+up fn Hosted.render_frames(h: *Hosted, out: ?*f32, frames: i64, start_frame: i64) {
+    loop {
+        let c = h.queue.pop()
+        if c == null { break }
+        h.live.command(c)
+    }
+    h.live.render_frames(out, frames, start_frame)
+}
+
+up fn Hosted.reset_to(h: *Hosted, frame: i64) -> void ! acore.AudioErr { return h.live.reset_to(frame) }
+up fn Hosted.channels(h: *Hosted) -> i64 { return h.live.channels() }
+up fn Hosted.sample_rate(h: *Hosted) -> i64 { return h.live.sample_rate() }
+up fn Hosted.total_frames(h: *Hosted) -> i64 { return h.live.total_frames() }
+up fn Hosted.free(h: *Hosted) { h.queue.free() }

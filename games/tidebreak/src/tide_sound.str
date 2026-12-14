@@ -1,0 +1,61 @@
+//! Tidebreak's sound beyond the relay's own (the sea, footsteps, the motor and the stage bells,
+//! played as they always were): adaptive music through the run, hums on the moving machinery, the
+//! cell knocking as metal, and the cinematic mix while the opening plays.
+use tide_world as game
+use kit.strata3d.play.sound
+use kit.strata3d.audio.system
+use kit.strata3d.audio.music
+use kit.strata3d.audio.procedural as proc
+use kit.strata3d.audio.falloff
+use kit.strata3d.audio.bus
+use kit.music.adaptive
+
+up let TEMPO: f64 = 92.0
+
+/// The music for each stage: calm on the pier, exploring with the cell, tension at the valve,
+/// action from the bridge to the gate, victory at the beacon.
+up fn state_for(stage: i64) -> adaptive.MusicState {
+    if stage == game.CELL { return adaptive.MusicState.Calm }
+    if stage == game.SOCKET || stage == game.BOARD { return adaptive.MusicState.Explore }
+    if stage == game.VALVE { return adaptive.MusicState.Tension }
+    if stage == game.GATE || stage == game.SIGNAL { return adaptive.MusicState.Action }
+    return adaptive.MusicState.Victory
+}
+
+up type Extras = {
+    noise: sound.Sound = sound.Sound {},
+    score: music.Music = music.Music {},
+    track: i64 = -1,
+}
+
+/// Starts the music and machinery on `s` for station `st`. False when `s` is not running.
+up fn Extras.start(e: *Extras, s: *system.AudioSystem, st: *game.Station) -> bool {
+    if !s.running() { return false }
+    e.noise = sound.sound(s, 31)
+    e.noise.default = sound.Material.Metal
+    e.noise.mark_rigid(st.cell as i64, sound.Material.Metal)
+    var f = falloff.gameplay()
+    f.max_distance = 30.0
+    _ = e.noise.machine(st.lift, proc.hum_cue(s, 44.0, f), 2.15)
+    _ = e.noise.machine(st.lift + 1, proc.hum_cue(s, 38.0, f), 2.6)
+    _ = e.noise.machine(st.lift + 2, proc.hum_cue(s, 58.0, f), 1.15)
+    _ = e.noise.machine(st.lift + 3, proc.hum_cue(s, 61.0, f), 1.15)
+    // Under the relay's sea and bells, not over them.
+    s.volume(bus.Bus.Music, 0.3, 0.0)
+    e.track = e.score.adaptive_track(s, TEMPO)
+    if e.track < 0 { return false }
+    _ = e.score.play(s, e.track, 3.0, music.Sync.Now)
+    _ = e.score.state(s, adaptive.MusicState.Calm, adaptive.Quantize.Immediate)
+    return true
+}
+
+/// Once a tick, after the station's.
+up fn Extras.tick(e: *Extras, s: *system.AudioSystem, st: *game.Station) {
+    if !s.running() || e.track < 0 { return }
+    e.noise.cinematic(s, &st.intro)
+    e.noise.machines(s, &st.sc)
+    e.noise.physics(s, &st.sc)
+    _ = e.score.state(s, state_for(st.stage), adaptive.Quantize.NextBar)
+}
+
+up fn Extras.free(e: *Extras) { e.noise.free() }

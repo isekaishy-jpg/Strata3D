@@ -1,7 +1,10 @@
-//! Procedural stereo. The callback owns its oscillators and filters. Only the
-//! packed controls cross threads, so restarting the world cannot invalidate audio.
+//! Procedural stereo, played as a live renderer on the engine's audio system. The game keeps one
+//! `Sound` to work out the packed controls each tick (`update`); the audio system plays its own copy,
+//! which takes those controls as commands. Restarting the world cannot invalidate audio.
 use std.atomic
 use std.math
+use kit.audio.core as acore
+use kit.strata3d.audio.live
 use tide_world as game
 
 up type Sound = {
@@ -10,11 +13,13 @@ up type Sound = {
     noise: i64 = 27711, left: f64 = 0.0, right: f64 = 0.0,
     swell: f64 = 0.0, phase: f64 = 0.0, motor: f64 = 0.0, gain: f64 = 0.0,
     last: i64 = 0, ping: f64 = 0.0, foot: f64 = 0.0, bell: f64 = 0.0,
+    scratch: [1024]f32 = [0.0; 1024],
 }
 
 up fn Sound.silence(a: *Sound) { atomic.store(&a.control,0,atomic.Order.Release) }
 
-up fn Sound.update(a: *Sound,s: *game.Station) {
+/// Works out this tick's packed controls (stage, footstep, motor) and returns them.
+up fn Sound.update(a: *Sound,s: *game.Station) -> i64 {
     let v = s.player.character.walk.velocity
     if s.player.character.walk.grounded { a.distance += math.sqrt(v.x*v.x+v.z*v.z)/120.0 }
     if a.distance >= 1.85 || s.player.character.walk.landed {
@@ -27,6 +32,7 @@ up fn Sound.update(a: *Sound,s: *game.Station) {
     if s.stage >= game.SIGNAL && s.sc.bodies.ptr[s.lift+2].velocity.x < 0.0 { motor = 120 }
     let packed = 1+s.stage+a.step*16+motor*32
     atomic.store(&a.control,packed,atomic.Order.Release)
+    return packed
 }
 
 up fn Sound.mix(a: *Sound,out: *f32,n: i64) {
@@ -67,5 +73,26 @@ up fn Sound.mix(a: *Sound,out: *f32,n: i64) {
         }
         out[i*2] = ((value+wash*(a.left+0.43*a.right))*a.gain) as f32
         out[i*2+1] = ((value+wash*(a.right+0.43*a.left))*a.gain) as f32
+    }
+}
+
+// ---- as a live renderer on the audio system ----
+
+up fn Sound.channels(a: *Sound) -> i64 { return 2 }
+up fn Sound.sample_rate(a: *Sound) -> i64 { return 48000 }
+up fn Sound.total_frames(a: *Sound) -> i64 { return -1 }
+up fn Sound.reset_to(a: *Sound,frame: i64) -> void ! acore.AudioErr { return ok() }
+
+/// The packed controls, as `update` returned them; 0 silences.
+up fn Sound.command(a: *Sound,c: live.Command) { atomic.store(&a.control,c.a,atomic.Order.Release) }
+
+up fn Sound.render_frames(a: *Sound,out: ?*f32,frames: i64,start_frame: i64) {
+    if out != null { a.mix(out,frames) return }
+    // Skipping still advances the sea and the bells.
+    var left = frames
+    loop left > 0 {
+        let n = if left > 512 { 512 as i64 } else { left }
+        a.mix(&a.scratch[0],n)
+        left -= n
     }
 }
