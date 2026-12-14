@@ -1,0 +1,42 @@
+//! Playable Windows entry point. The simulation and preview also run without an endpoint.
+use tide_game
+use tide_world as level
+use tide_art as art
+use tide_audio
+use kit.strata3d.host
+use kit.window.run
+use kit.audio.device as dev
+use kit.audio.core
+use std.mem
+
+fn render_audio(d: *dev.Device,out: ?*u8,input: ?*u8,count: i64) {
+    let a = d.user_data as ?*tide_audio.Sound
+    if a == null || out == null { return }
+    a.mix(out as *f32,count)
+}
+
+up fn open(a: *tide_audio.Sound,ctx: *dev.Context) -> ?*dev.Device {
+    var cfg = dev.DeviceConfig.init(dev.DeviceType.Playback)
+    cfg.data_callback = render_audio
+    cfg.user_data = a as *u8
+    cfg.playback.native_format = false
+    cfg.playback.format = core.Format.F32
+    cfg.playback.channels = 2
+    cfg.sample_rate = 48000
+    var backends = [dev.Backend.Wasapi]
+    dev.context_init(&mem.heap,backends[0..1],null,ctx) catch { return null }
+    let d = dev.init(ctx,&cfg) catch { ctx.free() return null }
+    d.start() catch { d.free() ctx.free() return null }
+    return d
+}
+
+up fn main() -> i64 {
+    var g = tide_game.Game { s:level.start(),assets:art.create() }
+    defer g.s.destroy()
+    defer g.assets.destroy()
+    defer g.overlay.free()
+    var ctx = dev.Context {}
+    let sound = open(&g.sound,&ctx)
+    defer { if sound != null { sound.free() ctx.free() } }
+    return host.play(&g,run.WindowConfig { title:"Tidebreak / Relay 07",width:1440,height:810,min_width:800,min_height:450 })
+}

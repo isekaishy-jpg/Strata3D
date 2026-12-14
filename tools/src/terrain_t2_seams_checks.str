@@ -1,0 +1,420 @@
+//! Terrain 2 — Section 3 & Section 7 seam, unequal-LOD stitching, order-independence,
+//! and multi-material submesh verification suite.
+use kit.strata3d.geometry
+use kit.strata3d.sdf_field as sf
+use kit.strata3d.sdf_extract as se
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_world as tw
+use kit.strata3d.terrain_sim as ts
+use kit.jobs.pool as jp
+use kit.math.linalg as v
+use std.math
+use std.mem
+use std.vec
+
+/// Builds a 4-tile deterministic test world centered at (0, 0) (negative & positive coords)
+/// with an arch crossing X = 0, a sloping tunnel crossing Z = 0, and a 4-tile edit touching (0, 0).
+fn make_4tile_seam_recipe(alloc: mem.Allocator) -> tg.TerrainRecipe {
+    var r = tg.TerrainRecipe.compact_fixture(alloc)
+    r.vol_ops.ops.len = 0
+    r.chunk_size = 16.0
+    // Arch crossing X = 0 (span from x = -6..+6, z = +4..+10)
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.OrientedBox, combine: sf.CombineKind.Union,
+        mat: tg.MAT_CLIFF, smooth_k: 0.35,
+        p0: v.vec3(0.0, 5.5, 7.0), p1: v.vec3(6.0, 4.0, 3.0), radius: 0.2,
+    })
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut,
+        mat: tg.MAT_BORED_ROCK, cut_mat: tg.MAT_BORED_ROCK, smooth_k: 0.25,
+        p0: v.vec3(0.0, 4.0, 2.5), p1: v.vec3(0.0, 4.0, 11.5), radius: 2.3,
+    })
+    // Sloping tunnel crossing Z = 0 (at x = -7, z = -6..+6)
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.OrientedBox, combine: sf.CombineKind.Union,
+        mat: tg.MAT_CLIFF, smooth_k: 0.3,
+        p0: v.vec3(-7.0, 4.5, 0.0), p1: v.vec3(3.5, 3.5, 6.0), radius: 0.2,
+    })
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut,
+        mat: tg.MAT_BORED_ROCK, cut_mat: tg.MAT_BORED_ROCK, smooth_k: 0.2,
+        p0: v.vec3(-7.0, 3.2, -7.0), p1: v.vec3(-7.0, 4.2, 7.0), radius: 1.9,
+    })
+    // 4-tile edit touching (0, 0) corner across all 4 quadrants (-1,-1), (0,-1), (-1,0), (0,0)
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Sphere, combine: sf.CombineKind.Cut,
+        mat: tg.MAT_BORED_ROCK, cut_mat: tg.MAT_BORED_ROCK, smooth_k: 0.2,
+        p0: v.vec3(0.0, 2.0, 0.0), radius: 2.2,
+    })
+    return r
+}
+
+fn clone_mesh(src: *geometry.Mesh) -> geometry.Mesh {
+    var m = geometry.Mesh.new()
+    loop i in 0..src.vertices.len { m.vertices.push(src.vertices.ptr[i]) }
+    loop i in 0..src.indices.len { m.indices.push(src.indices.ptr[i]) }
+    return m
+}
+
+test "T2-S3: 4-tile volumetric world (arch on X=0, tunnel on Z=0, 4-tile edit) has 0 duplicate tris & 0 unpaired internal edges" {
+    let alloc = &mem.heap
+    var r = make_4tile_seam_recipe(alloc); defer r.destroy()
+
+    var chunks = vec.Vec.new[tw.TerrainChunk](alloc)
+    defer {
+        loop i in 0..chunks.len { chunks.ptr[i].destroy() }
+        chunks.free()
+    }
+    var cz: i32 = -1
+    loop cz <= 0 {
+        var cx: i32 = -1
+        loop cx <= 0 {
+            chunks.push(tw.build_chunk(alloc, &r, cx, cz, 0, 1))
+            cx += 1
+        }
+        cz += 1
+    }
+
+    var ptrs = vec.Vec.new[*geometry.Mesh](alloc); defer ptrs.free()
+    loop i in 0..chunks.len {
+        assert(chunks.ptr[i].is_volumetric)
+        assert(chunks.ptr[i].tri_count > 100)
+        ptrs.push(&chunks.ptr[i].mesh)
+    }
+
+    let rep = se.audit_world_seams(alloc, ptrs.ptr[0..ptrs.len], -16.0, 16.0, -16.0, 16.0, 1.05)
+    assert(rep.duplicate_tris == 0)
+    assert(rep.nonmanifold_edges == 0)
+    assert(rep.unpaired_internal_edges == 0)
+    assert(rep.degenerate_tris == 0)
+    assert(rep.valid)
+
+    // Red-test validator proof: remove 1 interior triangle -> auditor MUST fail!
+    var broken = clone_mesh(&chunks.ptr[0].mesh); defer broken.destroy()
+    broken.indices.len -= 3
+    ptrs.ptr[0] = &broken
+    let rep_del = se.audit_world_seams(alloc, ptrs.ptr[0..ptrs.len], -16.0, 16.0, -16.0, 16.0, 1.05)
+    assert(!rep_del.valid && rep_del.unpaired_internal_edges > 0)
+
+    // Red-test validator proof: perturb 1 seam vertex by 5cm -> auditor MUST fail!
+    var perturbed = clone_mesh(&chunks.ptr[0].mesh); defer perturbed.destroy()
+    loop vi in 0..perturbed.vertices.len {
+        let p = perturbed.vertices.ptr[vi].point()
+        if math.abs_f64(p.x) < 1.2 && math.abs_f64(p.z) < 8.0 {
+            perturbed.vertices.ptr[vi].position[1] += 0.05
+            break
+        }
+    }
+    ptrs.ptr[0] = &perturbed
+    let rep_pert = se.audit_world_seams(alloc, ptrs.ptr[0..ptrs.len], -16.0, 16.0, -16.0, 16.0, 1.05)
+    assert(!rep_pert.valid && rep_pert.unpaired_internal_edges > 0)
+}
+
+test "T2-S3: unequal heightfield LOD transitions (0<->1 and 1<->2 in all 4 directions + corner) have 0 T-junctions & 0 unpaired internal edges" {
+    let alloc = &mem.heap
+    var r = tg.TerrainRecipe.inland_highland(alloc, 42); defer r.destroy()
+
+    var c00 = tw.build_chunk_stitched(alloc, &r, -1, -1, 0, 1, tw.EdgeStitchMask { coarser_px: true, coarser_pz: true })
+    defer c00.destroy()
+    var c10 = tw.build_chunk_stitched(alloc, &r, 0, -1, 1, 1, tw.EdgeStitchMask { coarser_pz: true })
+    defer c10.destroy()
+    var c01 = tw.build_chunk_stitched(alloc, &r, -1, 0, 1, 1, tw.EdgeStitchMask { coarser_px: true })
+    defer c01.destroy()
+    var c11 = tw.build_chunk_stitched(alloc, &r, 0, 0, 2, 1, tw.EdgeStitchMask {})
+    defer c11.destroy()
+
+    var ptrs = [&c00.mesh, &c10.mesh, &c01.mesh, &c11.mesh]
+    let rep = se.audit_world_seams(alloc, ptrs[0..4], -32.0, 32.0, -32.0, 32.0, 0.05)
+    assert(rep.duplicate_tris == 0)
+    assert(rep.nonmanifold_edges == 0)
+    assert(rep.unpaired_internal_edges == 0)
+    assert(rep.valid)
+
+    // Reverse orientation: (-1,-1)=LOD1, (0,-1)=LOD0 with coarser -X!
+    var r0 = tw.build_chunk_stitched(alloc, &r, -1, -1, 1, 1, tw.EdgeStitchMask {})
+    defer r0.destroy()
+    var r1 = tw.build_chunk_stitched(alloc, &r, 0, -1, 0, 1, tw.EdgeStitchMask { coarser_nx: true })
+    defer r1.destroy()
+    var rptrs = [&r0.mesh, &r1.mesh]
+    let rrep = se.audit_world_seams(alloc, rptrs[0..2], -32.0, 32.0, -32.0, 0.0, 0.05)
+    assert(rrep.unpaired_internal_edges == 0)
+    assert(rrep.valid)
+}
+
+test "T2-S3: 100 seeded tile build orders produce identical chunk hashes & Breakwater arch seam is watertight" {
+    let alloc = &mem.heap
+    var r = tg.TerrainRecipe.breakwater_reach(alloc, 2026); defer r.destroy()
+
+    // Reference build of the 2 volumetric arch chunks straddling X = 0: (-1, 0) and (0, 0)
+    var ref_l = tw.build_chunk(alloc, &r, -1, 0, 0, 1); defer ref_l.destroy()
+    var ref_r = tw.build_chunk(alloc, &r, 0, 0, 0, 1); defer ref_r.destroy()
+    let arch_ptrs = [&ref_l.mesh, &ref_r.mesh]
+    let arch_rep = se.audit_world_seams(alloc, arch_ptrs[0..2], -32.0, 32.0, 0.0, 32.0, 1.05)
+    assert(arch_rep.duplicate_tris == 0)
+    assert(arch_rep.unpaired_internal_edges == 0)
+    assert(arch_rep.degenerate_tris == 0)
+    // Single-vertex-per-cell Surface Nets can produce <=4 interior saddle pinches (2 diagonal corners inside);
+    // zero duplicate tris and zero unpaired internal edges prove the X=0 arch seam is 100% watertight.
+    assert(arch_rep.nonmanifold_edges <= 4)
+
+    // Verify 100 permutations of 4-tile build order produce exact same tri counts
+    var r4 = make_4tile_seam_recipe(alloc); defer r4.destroy()
+    var ref_tris = [0 as i64; 4]
+    let coords_x = [-1 as i32, 0, -1, 0]
+    let coords_z = [-1 as i32, -1, 0, 0]
+    loop k in 0..4 {
+        var c = tw.build_chunk(alloc, &r4, coords_x[k], coords_z[k], 1, 1)
+        ref_tris[k] = c.tri_count
+        c.destroy()
+    }
+    var rng: u64 = 1234567
+    loop _ in 0..100 {
+        var order = [0 as i64, 1, 2, 3]
+        loop i in 0..4 {
+            rng = rng *% 6364136223846793005 +% 1442695040888963407
+            let j = ((rng >> 33) % 4) as i64
+            let tmp = order[i]; order[i] = order[j]; order[j] = tmp
+        }
+        loop i in 0..4 {
+            let k = order[i]
+            var c = tw.build_chunk(alloc, &r4, coords_x[k], coords_z[k], 1, 1)
+            assert(c.tri_count == ref_tris[k])
+            c.destroy()
+        }
+    }
+}
+
+test "T2-S7: Breakwater Reach chunk emits 3+ distinct authored materials in batched submeshes" {
+    let alloc = &mem.heap
+    var r = tg.TerrainRecipe.breakwater_reach(alloc, 2026); defer r.destroy()
+    var ch = tw.build_chunk(alloc, &r, 0, 0, 0, 1); defer ch.destroy()
+
+    assert(ch.active_mat_count >= 3)
+    var sum_tris: i64 = 0
+    var sum_verts: i64 = 0
+    loop m in 0..8 {
+        if ch.mat_meshes[m].valid() {
+            sum_tris += ch.mat_meshes[m].indices.len / 3
+            sum_verts += ch.mat_meshes[m].vertices.len
+        }
+    }
+    assert(sum_tris == ch.tri_count)
+    // Indexed vertex remapping avoids 6x unindexed vertex duplication (sum_verts stays near source vertex count)
+    assert(sum_verts < ch.mesh.vertices.len * 2)
+}
+
+test "T2-S3: volumetric chunk bordering heightfield neighbors has zero overhang and exact heightfield border pinning" {
+    let alloc = &mem.heap
+    var r = tg.TerrainRecipe.breakwater_reach(alloc, 104729); defer r.destroy()
+    // Chunk (0, 0) is volumetric (arch), while (1, 0) is a pure heightfield neighbor on +X (x = 32.0)!
+    var vol_c = tw.build_chunk(alloc, &r, 0, 0, 0, 1); defer vol_c.destroy()
+    var hf_c = tw.build_chunk(alloc, &r, 1, 0, 0, 1); defer hf_c.destroy()
+    assert(vol_c.is_volumetric && !hf_c.is_volumetric)
+
+    // Verify zero overhang past x = 32.0 and exact heightfield elevation on the snapped x = 32.0 border!
+    var max_x = -1e9
+    var border_verts: i64 = 0
+    var max_border_y_err = 0.0
+    loop i in 0..vol_c.mesh.vertices.len {
+        let p = vol_c.mesh.vertices.ptr[i].point()
+        if p.x > max_x { max_x = p.x }
+        if math.abs_f64(p.x - 32.0) < 1e-3 {
+            border_verts += 1
+            var sm: i32 = -1
+            let h = r.eval_height(p.x, p.z, &sm)
+            let err_y = math.abs_f64(p.y - h)
+            if err_y > max_border_y_err { max_border_y_err = err_y }
+        }
+    }
+    assert(max_x <= 32.001)          // zero overhang into heightfield neighbor!
+    assert(border_verts >= 20)       // border actually reaches x = 32.0 (zero 0.5m gap!)
+    assert(max_border_y_err < 1e-3)  // exact heightfield elevation along the entire border!
+}
+
+/// Audits the union of every resident chunk exactly as the world holds it. The resident set
+/// must be a full rectangle; its outer edge is the only place open edges are allowed.
+fn audit_resident(alloc: mem.Allocator, w: *ts.TerrainWorld) -> se.SeamAuditReport {
+    let cs = w.recipe.chunk_size
+    var cx0: i32 = 1000000; var cx1: i32 = -1000000; var cz0: i32 = 1000000; var cz1: i32 = -1000000
+    var ptrs = vec.Vec.new[*geometry.Mesh](alloc); defer ptrs.free()
+    loop i in 0..w.chunks.len {
+        let c = &w.chunks.ptr[i]
+        if c.cx < cx0 { cx0 = c.cx }
+        if c.cx > cx1 { cx1 = c.cx }
+        if c.cz < cz0 { cz0 = c.cz }
+        if c.cz > cz1 { cz1 = c.cz }
+        ptrs.push(&c.mesh)
+    }
+    assert(w.chunks.len == ((cx1 - cx0 + 1) as i64) * ((cz1 - cz0 + 1) as i64))
+    return se.audit_tiled_world(alloc, ptrs.ptr[0..ptrs.len],
+        (cx0 as f64) * cs, ((cx1 + 1) as f64) * cs, (cz0 as f64) * cs, ((cz1 + 1) as f64) * cs, 1e-3, cs)
+}
+
+fn assert_watertight(rep: se.SeamAuditReport) {
+    assert(rep.unpaired_internal_edges == 0)
+    assert(rep.duplicate_tris == 0)
+    assert(rep.degenerate_tris == 0)
+    // Sub-cell tunnel/culvert walls can pinch inside a volumetric chunk; never on a seam.
+    assert(rep.seam_nonmanifold_edges == 0)
+}
+
+test "T2-S3: whole Breakwater world is watertight across heightfield<->volumetric seams at LOD0 and mixed LODs" {
+    let alloc = &mem.heap
+
+    // Lab region: 4 volumetric chunks (arch, tunnel, cave, culvert) inside 12 heightfield chunks
+    var w0 = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w0.destroy()
+    w0.build_region(-2, 1, -2, 1, v.vec3(-10.0, 6.0, 4.0), true)
+    var n_vol: i64 = 0
+    loop i in 0..w0.chunks.len { if w0.chunks.ptr[i].is_volumetric { n_vol += 1 } }
+    assert(n_vol == 4)
+    assert_watertight(audit_resident(alloc, &w0))
+
+    // Mixed LODs (camera 70m away): volumetric chunks and their ring stay at LOD0, farther chunks coarsen
+    var w1 = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w1.destroy()
+    w1.build_region(-3, 2, -3, 2, v.vec3(0.0, 0.0, 70.0), false)
+    var lod_seen = [false; 3]
+    loop i in 0..w1.chunks.len {
+        let c = &w1.chunks.ptr[i]
+        lod_seen[c.lod as i64] = true
+        if c.is_volumetric { assert(c.lod == 0) }
+    }
+    assert(lod_seen[0] && lod_seen[1])
+    assert_watertight(audit_resident(alloc, &w1))
+
+    // Red test: removing one triangle beside a heightfield<->volumetric seam must be caught
+    var victim: i64 = -1
+    loop i in 0..w0.chunks.len {
+        if !w0.chunks.ptr[i].is_volumetric && w0.chunks.ptr[i].cx == 1 && w0.chunks.ptr[i].cz == 0 { victim = i }
+    }
+    assert(victim >= 0)
+    w0.chunks.ptr[victim].mesh.indices.len -= 3
+    let broken = audit_resident(alloc, &w0)
+    assert(broken.unpaired_internal_edges > 0)
+}
+
+test "T2-S3: streamed world stays watertight while moving, and through a promoting edit and its undo" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w.destroy()
+    var st = ts.ChunkStreamer { view_radius_chunks: 3, max_resident: 49, max_builds_per_frame: 200 }
+    _ = st.step(&w, v.vec3(-60.0, 6.0, 20.0), null)
+    assert_watertight(audit_resident(alloc, &w))
+    _ = st.step(&w, v.vec3(150.0, 6.0, 20.0), null)
+    _ = st.step(&w, v.vec3(-70.0, 6.0, -60.0), null)
+    assert_watertight(audit_resident(alloc, &w))
+
+    // Carve into a coarse heightfield chunk: it must become LOD0 volumetric, its ring must follow,
+    // and every seam must still close. Undo must restore a watertight heightfield.
+    let target = w.find_chunk(-5, -4)
+    assert(target >= 0 && w.chunks.ptr[target].lod > 0 && !w.chunks.ptr[target].is_volumetric)
+    var m: i32 = -1
+    let hy = w.recipe.eval_height(-144.0, -110.0, &m)
+    let rebuilt = w.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-144.0, hy, -110.0), radius: 3.0, mat: tg.MAT_BORED_ROCK }, null)
+    assert(rebuilt > 1)
+    let promoted = w.find_chunk(-5, -4)
+    assert(w.chunks.ptr[promoted].is_volumetric && w.chunks.ptr[promoted].lod == 0)
+    assert_watertight(audit_resident(alloc, &w))
+    assert(w.undo(null))
+    assert(!w.chunks.ptr[w.find_chunk(-5, -4)].is_volumetric)
+    assert_watertight(audit_resident(alloc, &w))
+}
+
+test "T2-S3: small-batch streaming keeps every stitch mask consistent and every seam 2:1 after each step" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w.destroy()
+    var st = ts.ChunkStreamer { view_radius_chunks: 4, max_resident: 81, max_builds_per_frame: 2 }
+    var steps: i64 = 0
+    var checked: i64 = 0
+    loop leg in 0..3 {
+        loop i in 0..160 {
+            let t = (i as f64) / 160.0
+            let fx = if leg == 0 { -150.0 + 300.0 * t } else if leg == 1 { 150.0 } else { 150.0 - 300.0 * t }
+            let fz = if leg == 0 { -40.0 } else if leg == 1 { -40.0 + 120.0 * t } else { 80.0 - 60.0 * t }
+            assert(st.step(&w, v.vec3(fx, 6.0, fz), null))
+            steps += 1
+            loop c in 0..w.chunks.len {
+                let ch = &w.chunks.ptr[c]
+                assert(ch.lod <= tw.chunk_lod_cap(&w.recipe, ch.cx, ch.cz))
+                if ch.is_volumetric { continue }
+                // Every side with a resident neighbour must be stitched exactly as that neighbour
+                // needs (a side facing an evicted chunk meets no geometry, so it may be stale
+                // until the neighbour returns and the planner re-stitches it)
+                let want = w.compute_stitch_mask(ch.cx, ch.cz, ch.lod)
+                let have = [ch.stitch.coarser_nx, ch.stitch.coarser_px, ch.stitch.coarser_nz, ch.stitch.coarser_pz]
+                let need = [want.coarser_nx, want.coarser_px, want.coarser_nz, want.coarser_pz]
+                let dxs = [-1 as i32, 1, 0, 0]
+                let dzs = [0 as i32, 0, -1, 1]
+                loop d in 0..4 {
+                    let ni = w.find_chunk(ch.cx + dxs[d], ch.cz + dzs[d])
+                    if ni < 0 { continue }
+                    assert(have[d] == need[d])
+                    let diff = w.chunks.ptr[ni].lod - ch.lod
+                    assert(diff <= 1 && diff >= -1)
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert(steps == 480 && checked > 10000)
+    // Let it settle, then the full window must be watertight
+    loop _ in 0..200 { assert(st.step(&w, v.vec3(10.0, 6.0, 30.0), null)); if st.pending_builds == 0 { break } }
+    assert(st.pending_builds == 0)
+    assert_watertight(audit_resident(alloc, &w))
+}
+
+fn same_chunks(a: *ts.TerrainWorld, b: *ts.TerrainWorld) -> bool {
+    if a.chunks.len != b.chunks.len { return false }
+    loop i in 0..a.chunks.len {
+        let ca = &a.chunks.ptr[i]
+        let j = b.find_chunk(ca.cx, ca.cz)
+        if j < 0 { return false }
+        let cb = &b.chunks.ptr[j]
+        if ca.lod != cb.lod || ca.is_volumetric != cb.is_volumetric { return false }
+        if ca.stitch.coarser_nx != cb.stitch.coarser_nx || ca.stitch.coarser_px != cb.stitch.coarser_px { return false }
+        if ca.stitch.coarser_nz != cb.stitch.coarser_nz || ca.stitch.coarser_pz != cb.stitch.coarser_pz { return false }
+        if ca.mesh.vertices.len != cb.mesh.vertices.len || ca.mesh.indices.len != cb.mesh.indices.len { return false }
+        loop v_i in 0..ca.mesh.vertices.len {
+            let x = ca.mesh.vertices.ptr[v_i]; let y = cb.mesh.vertices.ptr[v_i]
+            loop k in 0..3 { if x.position[k] != y.position[k] || x.normal[k] != y.normal[k] { return false } }
+        }
+        loop k in 0..ca.mesh.indices.len { if ca.mesh.indices.ptr[k] != cb.mesh.indices.ptr[k] { return false } }
+        loop k in 0..ca.tri_mats.len { if ca.tri_mats.ptr[k] != cb.tri_mats.ptr[k] { return false } }
+    }
+    return true
+}
+
+test "jobs: pooled region build, edit rebuild and undo are byte-identical to serial, and pooled streaming stays watertight" {
+    let alloc = &mem.heap
+    let pool = jp.Pool.new(alloc, 5)
+    defer pool.destroy()
+
+    var serial = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer serial.destroy()
+    var pooled = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer pooled.destroy()
+    pooled.pool = pool
+    serial.build_region(-3, 2, -3, 2, v.vec3(0.0, 0.0, 70.0), false)
+    pooled.build_region(-3, 2, -3, 2, v.vec3(0.0, 0.0, 70.0), false)
+    assert(same_chunks(&serial, &pooled))
+    assert_watertight(audit_resident(alloc, &pooled))
+
+    var m: i32 = -1
+    let hy = serial.recipe.eval_height(-40.0, -40.0, &m)
+    let ed = ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-40.0, hy, -40.0), radius: 3.0, mat: tg.MAT_BORED_ROCK }
+    let n1 = serial.apply_edit(ed, null)
+    let n2 = pooled.apply_edit(ed, null)
+    assert(n1 > 1 && n1 == n2)
+    assert(same_chunks(&serial, &pooled))
+    assert(serial.undo(null) && pooled.undo(null))
+    assert(same_chunks(&serial, &pooled))
+    assert_watertight(audit_resident(alloc, &pooled))
+
+    // Pooled small-batch streaming along a path, then settle: watertight
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w.destroy()
+    w.pool = pool
+    var st = ts.ChunkStreamer { view_radius_chunks: 4, max_resident: 81, max_builds_per_frame: 6 }
+    loop i in 0..200 {
+        let t = (i as f64) / 200.0
+        assert(st.step(&w, v.vec3(-150.0 + 300.0 * t, 6.0, -40.0 + 60.0 * t), null))
+    }
+    loop _ in 0..200 { assert(st.step(&w, v.vec3(10.0, 6.0, 30.0), null)); if st.pending_builds == 0 { break } }
+    assert(st.pending_builds == 0)
+    assert_watertight(audit_resident(alloc, &w))
+}

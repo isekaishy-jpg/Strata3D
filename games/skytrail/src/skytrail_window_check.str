@@ -1,0 +1,68 @@
+// Windowed Skytrail on Vulkan: settings panel, VSync, fullscreen, resize, minimise, backend switching.
+use kit.window.run
+use kit.strata3d.host
+use kit.strata3d.render
+use kit.strata3d.display
+use game
+use std.io
+use std.mem
+
+up fn main() -> i64 {
+    var sky = game.Skytrail {}
+    var h = host.Host { game: &sky, config: run.WindowConfig { visible: false, width: 800, height: 450 } }
+    let app = run.App.new(&mem.heap) catch { return 1 }
+    defer app.free()
+    defer h.renderer.destroy()
+    var cx = run.Context { app: app, flow: run.ControlFlow.Poll, exit: false,
+        close_on_request: true, exit_when_no_windows: true, frame: 0, dt: 0.016, time: 0.0 }
+    h.ready(&cx)
+    assert(!h.failed)
+    assert(h.renderer.hwnd != null)
+    assert(h.renderer.select(render.Backend.Vulkan))
+    loop i in 0..24 {
+        if i == 6 { h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.KeyDown(run.F1,0,false) }) }
+        if i == 8 {
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,530,98) })
+            assert(sky.panel.window_tab)
+        }
+        if i == 10 {
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,540,245) })
+            assert(!h.renderer.vsync)
+        }
+        if i == 12 || i == 14 {
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.KeyDown(run.F11,0,false) })
+            assert(app.is_fullscreen(h.id) == (i == 12))
+        }
+        if i == 16 {
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,410,204) })
+            assert(app.window_size(h.id).w == 960)
+        }
+        if i == 18 {
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.Minimized(true) })
+            h.frame(&cx)
+            assert(h.minimized)
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.Minimized(false) })
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.KeyDown(run.ESCAPE,0,false) })
+            assert(!cx.exit && !sky.panel.open)
+        }
+        h.dirty = true
+        h.frame(&cx)
+        assert(h.native && !h.failed && !h.renderer.failed_gpu)
+    }
+    let gpu = h.renderer.gpu
+    if gpu == null { return 2 }
+    assert(gpu.presented == 24 && gpu.width == 960 && gpu.height == 540)
+    assert(gpu.readback.size == 0 && gpu.color.handle == null)
+    assert(h.renderer.select(render.Backend.Software))
+    h.dirty = true
+    h.frame(&cx)
+    assert(!h.native)
+    assert(h.renderer.select(render.Backend.Vulkan))
+    h.dirty = true
+    h.frame(&cx)
+    assert(h.native && !h.renderer.failed_gpu)
+    h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.CloseRequested })
+    assert(h.renderer.gpu == null)
+    io.println("Skytrail presentation, fullscreen, resize, VSync, backend switching and teardown passed")
+    return 0
+}

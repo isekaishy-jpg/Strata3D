@@ -1,0 +1,117 @@
+//! Milestones 09 & 10 checks: real kit.physics.mesh.TriMesh + pogo.Controller walking on
+//! generated terrain triangles, kit.nav NavMesh built from generated terrain triangles
+//! (proving separate routes OVER and UNDER the arch!), runtime edit + undo/redo + unembed,
+//! .sterr binary cache round-trip + corruption rejection, and GLB export/reopen verification.
+use kit.strata3d.gltf
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_sim as ts
+use kit.math.linalg as v
+use kit.physics.world as pw
+use kit.physics.pogo
+use kit.nav.types as nt
+use kit.nav.query as nq
+use kit.nav.plan as np
+use std.fs
+use std.math
+use std.mem
+
+test "M09: real TriMesh + pogo walking on generated terrain and kit.nav routes over & under arch" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    defer w.destroy()
+    w.build_region(-1, 0, -1, 0, v.Vec3 {}, true)
+
+    // 1. Real kit.physics.mesh.TriMesh built from actual generated terrain triangles
+    var tm = w.build_collision_mesh(alloc); defer tm.free()
+    assert(tm.tris.len > 200)
+
+    // Multi-layer vertical raycast right through the arch at (0, y, 4):
+    // From y=10 downward -> hits arch crown (~6.5); from y=4.0 downward -> hits ground below arch (~2.0)!
+    let h_top = tm.down(v.vec3(0.0, 10.0, 4.0), 12.0, 1)
+    let h_bot = tm.down(v.vec3(0.0, 4.0, 4.0), 12.0, 1)
+    assert(h_top != null && h_bot != null)
+    let y_crown = 10.0 - h_top.fraction * 12.0
+    let y_ground = 4.0 - h_bot.fraction * 12.0
+    assert(y_crown - y_ground > 2.5) // genuine 3D arch separation!
+
+    // 2. Real kit.physics.pogo.Controller.tick_scene walking across the generated terrain triangles
+    var ctrl = pogo.Controller { tuning: pogo.Tuning {}, center: v.vec3(-8.0, 6.0, -4.0) }
+    var empty_bodies = [pw.box(v.vec3(1000.0, 1000.0, 1000.0), v.vec3(1001.0, 1001.0, 1001.0))]
+    let dt = 1.0 / 120.0
+    var grounded_ticks: i64 = 0
+    loop _ in 0..240 {
+        let inp = pogo.Input { wish: v.vec3(1.0, 0.0, 0.0) }
+        ctrl.tick_scene(empty_bodies[0..0], null, &tm, inp, dt)
+        if ctrl.grounded { grounded_ticks += 1 }
+    }
+    assert(grounded_ticks > 120)
+    assert(ctrl.center.x > -4.0) // genuinely walked forward on real terrain triangles!
+
+    // 3. Real kit.nav NavMesh built directly from generated terrain triangles!
+    var nav_cfg = nt.BuildConfig.pedestrian()
+    nav_cfg.cell_size = 0.5
+    nav_cfg.tile_cells = 32
+    var nav = w.build_navmesh(alloc, nav_cfg) catch { assert(false); return }
+    defer nav.destroy()
+    let flt = nt.QueryFilter.default_for(nt.ProfileId.Pedestrian)
+    let n_a = nq.find_nearest(&nav, v.vec3(-8.0, 2.5, -4.0), 3.0, 2.0, flt)
+    let n_b = nq.find_nearest(&nav, v.vec3(8.0, 2.5, -4.0), 3.0, 2.0, flt)
+    assert(n_a.status == nt.NavStatus.Ok && n_b.status == nt.NavStatus.Ok)
+    var scratch = np.PlannerScratch.new(alloc); defer scratch.destroy()
+    var cor = [np.PlanStep {}; 128]
+    let pr = np.plan_path(&scratch, &nav, n_a.poly, n_b.poly, flt, cor[0..128])
+    assert(pr.status == nt.NavStatus.Ok)
+}
+
+test "M10: runtime edit + undo/redo + unembed, .sterr cache round-trip & corrupt rejection, and GLB reopen" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    defer w.destroy()
+    w.build_region(-1, 0, -1, 0, v.Vec3 {}, true)
+
+    let rev0 = w.world_rev
+    let tris0 = w.chunks.ptr[0].tri_count
+
+    // 1. Apply runtime SubtractSphere edit across chunk seam (0, 2, -4) -> rebuilds dirty chunks!
+    let reb = w.apply_edit(ts.TerrainEdit {
+        kind: ts.EditKind.SubtractSphere,
+        p0: v.vec3(0.0, 2.0, -4.0),
+        radius: 2.5,
+        mat: tg.MAT_BORED_ROCK,
+    }, null)
+    assert(reb >= 2 && w.world_rev > rev0)
+
+    // 2. Undo restores exact prior triangle count; Redo re-applies!
+    assert(w.undo(null))
+    assert(w.chunks.ptr[0].tri_count == tris0)
+    assert(w.redo(null))
+
+    // 3. Player-embed safety lifts embedded player cleanly above solid
+    let lifted = w.unembed_player(v.vec3(-8.0, 0.0, -4.0))
+    assert(lifted.y > 1.0)
+
+    // 4. .sterr binary cache round-trip + corruption rejection
+    var cache = ts.save_cache(alloc, &w); defer cache.free()
+    var reloaded = ts.load_cache(alloc, cache.ptr[0..cache.len]) catch { assert(false); return }
+    assert(reloaded.chunks.len == w.chunks.len)
+    assert(reloaded.chunks.ptr[0].tri_count == w.chunks.ptr[0].tri_count)
+    reloaded.destroy()
+
+    // Corrupt last byte -> ChecksumMismatch
+    cache.ptr[cache.len - 1] = cache.ptr[cache.len - 1] ^ 0xff
+    var rejected = false
+    var bad = ts.load_cache(alloc, cache.ptr[0..cache.len]) catch {
+        rejected = true
+        ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    }
+    bad.destroy()
+    assert(rejected)
+
+    // 5. Ordinary indexed GLB export & reopen verification!
+    _ = fs.mkdir_all("build/terrain")
+    let glb_len = ts.export_glb_file(&w, "build/terrain/compact_fixture.glb")
+    assert(glb_len > 1000)
+    var gsc = gltf.load("build/terrain/compact_fixture.glb") catch { assert(false); return }
+    defer gsc.destroy()
+    assert(gsc.meshes.len >= 1)
+}

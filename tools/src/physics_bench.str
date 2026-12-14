@@ -1,0 +1,106 @@
+//! Scaling benchmark for `kit.physics.broadphase.Space` vs linear `kit.physics.world`
+//! at 100, 1,000, and 10,000 bodies (median/p95 timings, candidate counts, steady-state allocations).
+use kit.math.linalg as v
+use kit.physics.world as w
+use kit.physics.broadphase as bp
+use std.fmt
+use std.mem
+use std.sort
+use std.time
+use std.vec
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    allocs: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    self.allocs += 1
+    return self.backing.alloc(size, align)
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    return self.backing.resize(ptr, old_size, new_size, align)
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.backing.free(ptr, size, align)
+}
+
+fn cmp_i64(a: i64, b: i64) -> i64 {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+fn run_tier(count: i64) {
+    var bodies = vec.Vec.new[w.Body](&mem.heap)
+    defer bodies.free()
+    bodies.reserve(count + 1)
+    bodies.push(w.plane(v.Vec3 {}, v.vec3(0.0, 1.0, 0.0)))
+
+    var rng: u64 = 0x51a7a3d000000001 ^ (count as u64)
+    let span = if count <= 100 { 40.0 } else if count <= 1000 { 120.0 } else { 360.0 }
+    loop i in 0..count {
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let rx = (((rng >> 33) % 10000) as f64 / 10000.0 - 0.5) * span
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let ry = (((rng >> 33) % 1000) as f64 / 1000.0) * 6.0
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let rz = (((rng >> 33) % 10000) as f64 / 10000.0 - 0.5) * span
+        var b = w.box(v.vec3(rx, ry, rz), v.vec3(rx + 1.0, ry + 1.0, rz + 1.0))
+        if i % 50 == 0 { b.velocity = v.vec3(1.0, 0.0, 0.0) }
+        bodies.push(b)
+    }
+
+    var ca = CountingAlloc { backing: &mem.heap }
+    var space = bp.Space.new(&ca)
+    defer space.free()
+    let slice = bodies.ptr[0..bodies.len]
+    let t_b0 = time.now_ticks()
+    space.build(slice)
+    let build_us = time.elapsed_us(t_b0, time.now_ticks())
+
+    // Warm up once
+    _ = space.slide(slice, w.Capsule {}, v.vec3(0.0, 1.5, 0.0), v.vec3(4.0, 0.0, 2.0), 0.0, 1.0 / 120.0, 1)
+    let allocs_before = ca.allocs
+
+    let runs: i64 = 100
+    var bvh_us = vec.Vec.new[i64](&mem.heap)
+    var lin_us = vec.Vec.new[i64](&mem.heap)
+    defer bvh_us.free()
+    defer lin_us.free()
+    var total_cands: i64 = 0
+
+    loop r in 0..runs {
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let qx = (((rng >> 33) % 10000) as f64 / 10000.0 - 0.5) * span * 0.8
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let qz = (((rng >> 33) % 10000) as f64 / 10000.0 - 0.5) * span * 0.8
+        let orig = v.vec3(qx, 1.5, qz)
+        let vel = v.vec3(4.0, 0.0, 2.5)
+
+        let t0 = time.now_ticks()
+        _ = space.slide(slice, w.Capsule {}, orig, vel, 0.0, 1.0 / 120.0, 1)
+        bvh_us.push(time.elapsed_us(t0, time.now_ticks()))
+        total_cands += space.last_candidates
+
+        let t1 = time.now_ticks()
+        _ = w.slide(slice, w.Capsule {}, orig, vel, 0.0, 1.0 / 120.0, 1)
+        lin_us.push(time.elapsed_us(t1, time.now_ticks()))
+    }
+    let steady_allocs = ca.allocs - allocs_before
+    sort.quicksort[i64](bvh_us.ptr[0..bvh_us.len], cmp_i64)
+    sort.quicksort[i64](lin_us.ptr[0..lin_us.len], cmp_i64)
+
+    fmt.println("N={}: build={}us | BVH med={}us p95={}us avg_cands={} allocs={} | Linear med={}us p95={}us",
+        count, build_us, bvh_us.ptr[runs / 2], bvh_us.ptr[(runs * 95) / 100], total_cands / runs, steady_allocs,
+        lin_us.ptr[runs / 2], lin_us.ptr[(runs * 95) / 100])
+}
+
+up fn main() -> i64 {
+    run_tier(100)
+    run_tier(1000)
+    run_tier(10000)
+    return 0
+}

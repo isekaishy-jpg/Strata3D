@@ -1,0 +1,259 @@
+//! Tidebreak's instrument panel. The kit owns draw order and cached labels.
+//! The engine owns device textures and per-frame transfers.
+use kit.strata3d.render
+use kit.strata3d.texture
+use kit.strata3d.outlines
+use tide_type as face
+use kit.ui.layout
+use tide_menu
+use kit.strata3d.vulkan
+use kit.strata3d.ui_layer as layer
+use kit.ui.draw as ui
+use kit.ui.controls as ctl
+use kit.text.font
+use kit.math.linalg as v
+use std.math
+use std.mem
+use kit.vector.cache
+use kit.vector.path
+use kit.vector.raster
+use tide_world as level
+
+let GOLD: u32 = 0xffc258
+let WHITE: u32 = 0xf4f7ef
+let DARK: u32 = 0x0c202c
+let MINT: u32 = 0x6de4c7
+let SKIN: u64 = 7001
+
+up type Hud = {
+    content: layer.Layer = layer.Layer.new(),
+    menu: tide_menu.Menu = tide_menu.Menu {},
+    large: ui.TexRect = ui.TexRect {},
+    small: ui.TexRect = ui.TexRect {},
+}
+
+up fn Hud.free(h: *Hud) { h.menu.free() h.content.free() }
+
+fn sheet() -> ui.ImageSpec {
+    return ui.ImageSpec { id:SKIN as ui.ImageId,width:104,height:68 }
+}
+
+fn pack(sh: *cache.SpriteSheet,rs: *raster.Rasterizer,m: *raster.Mask,p: *path.Path,
+        size: i32,scale: f64,out_rect: *ui.TexRect) -> bool {
+    if !m.resize(size,size,size) { return false }
+    m.clear()
+    rs.fill_mask(p,path.Affine.scale(scale,scale),path.FillRule.EvenOdd,raster.clip_rect(0,0,size,size),m)
+    let region = sh.pack_mask(m)
+    if region == null { return false }
+    out_rect.* = ui.tex_rect(region.x,region.y,region.w,region.h)
+    p.clear()
+    return true
+}
+
+// Only the nine-slice corner profiles use bitmap filtering.
+fn upload(g: *vulkan.Gpu,hud: *Hud) -> bool {
+    let spec = sheet()
+    var made = cache.SpriteSheet.new(&mem.heap,spec.width,spec.height,2)
+    if made == null { return false }
+    var sh = made
+    defer sh.free()
+    var rs = raster.Rasterizer.new(&mem.heap)
+    defer rs.free()
+    var m = raster.Mask.new(&mem.heap)
+    defer m.free()
+    var p = path.Path.new(&mem.heap)
+    defer p.free()
+    if !p.rounded_rect(0.0,0.0,64.0,64.0,24.0,24.0) || !pack(&sh,&rs,&m,&p,64,1.0,&hud.large) { return false }
+    if !p.rounded_rect(0.0,0.0,32.0,32.0,12.0,12.0) || !pack(&sh,&rs,&m,&p,32,1.0,&hud.small) { return false }
+    var pixels = texture.Pixels { width:spec.width as u32,height:spec.height as u32,rgba:sh.surface.rgba.ptr[0..sh.surface.rgba.len] }
+    return g.has_ui_image(spec.id) || g.ui_image(spec.id,&pixels)
+}
+
+fn icon(d: *ui.DrawList,id: u64,x: i32,y: i32,size: i32,tint: u32) {
+    let s = d.scale
+    outlines.draw(d,id,ui.px_rect(ctl.px(x,s),ctl.px(y,s),ctl.px(x+size,s),ctl.px(y+size,s)),ui.color(tint,255))
+}
+
+fn panel(hud: *Hud,d: *ui.DrawList,r: ctl.Rect,radius: i32,col: ui.Color) {
+    let src = if radius > 5 { hud.large } else { hud.small }
+    let edge = src.w*3/8
+    let b = ui.Borders { left:radius,top:radius,right:radius,bottom:radius }
+    let a = ui.Borders { left:edge,top:edge,right:edge,bottom:edge }
+    let spec = ui.NineSlice { image:sheet(),src:src,src_borders:a,dst_borders:b }
+    d.push_nine_slice(r,spec,col)
+}
+
+fn glass(hud: *Hud,d: *ui.DrawList,x: i32,y: i32,w: i32,h: i32) {
+    panel(hud,d,ctl.rect(x,y+2,w,h),10,ui.color(0x03121e,67))
+    panel(hud,d,ctl.rect(x,y,w,h),10,ui.color(0xb1c9d5,130))
+    panel(hud,d,ctl.rect(x+1,y+1,w-2,h-2),9,ui.color(DARK,241))
+}
+
+fn objective(s: *level.Station) -> str {
+    if s.stage == level.CELL { return "Find the power cell" }
+    if s.stage == level.SOCKET { return "Power the east lift" }
+    if s.stage == level.BOARD { return "Board the lift" }
+    if s.stage == level.VALVE { return "Release the brake" }
+    if s.stage == level.GATE { return "Open the sea gate" }
+    if s.stage == level.SIGNAL { return "Light the beacon" }
+    return "Channel open"
+}
+
+fn mission(hud: *Hud,s: *level.Station) -> bool {
+    let l = &hud.content
+    let d = &l.list
+    let title = l.measure(0,"TIDEBREAK   /   RELAY 07",font.Spec { family:"Consolas",size:13.0,weight:700 })
+    let goal = l.measure(1,objective(s),font.Spec { size:20.0,weight:600 })
+    if title == null || goal == null { return false }
+    let w = 78+math.max_f64(182.0,goal.width+1.0) as i32
+    let accent = if s.stage == level.DONE { MINT } else { GOLD }
+    glass(hud,d,22,22,w,84)
+    panel(hud,d,ctl.rect(38,39,34,34),8,ui.color(accent,255))
+    icon(d,face.BOLT,43,44,24,DARK)
+    if !l.paint(0,84,35,accent) || !l.paint(1,83,51,WHITE) { return false }
+    let span = w-30
+    loop i in 0..6 {
+        let x = 38+i as i32*span/6
+        let end = 38+(i as i32+1)*span/6-4
+        let c: u32 = if i < s.stage { MINT } else if i == s.stage { GOLD } else { 0x48616e }
+        d.push_solid(ctl.rect(x,89,end-x,3),ui.color(c,255))
+    }
+    return true
+}
+
+type Hint = { key: str = "", action: str = "" }
+
+fn prompt(s: *level.Station,grabbed: bool,alt: bool) -> Hint {
+    let use_key = if alt { "F" } else { "E" }
+    if !grabbed { return Hint { key:"Click",action:"Look around" } }
+    if s.stage == level.DONE { return Hint { key:"R",action:"Pilot cleared to sail    /    Restart" } }
+    if s.ready() {
+        if s.stage == level.CELL { return Hint { key:use_key,action:"Take power cell" } }
+        if s.stage == level.SOCKET { return Hint { key:use_key,action:"Install cell" } }
+        if s.stage == level.BOARD { return Hint { key:use_key,action:"Raise lift" } }
+        if s.stage == level.VALVE { return Hint { key:if alt { "Hold F" } else { "Hold E" },action:"Turn valve" } }
+        if s.stage == level.GATE { return Hint { key:use_key,action:"Open gate" } }
+        return Hint { key:use_key,action:"Start beacon" }
+    }
+    if s.stage == level.GATE && !s.across {
+        if !s.bridge_ready() { return Hint { action:"Bridge extending" } }
+        return Hint { key:"Space",action:"Jump at the edge" }
+    }
+    if s.stage == level.SOCKET { return Hint { key:"Q",action:"Throw cell" } }
+    if s.stage == level.CELL && s.time < 7.0 { return Hint { key:"WASD",action:"Move" } }
+    return Hint {}
+}
+
+fn help(hud: *Hud,s: *level.Station,grabbed: bool) -> bool {
+    let l = &hud.content
+    let d = &l.list
+    let hint = prompt(s,grabbed,hud.menu.alt_key)
+    if hint.action.len == 0 { return true }
+    let intro = !grabbed || (s.stage == level.CELL && !s.ready() && s.time < 7.0)
+    let items = [hint,Hint { key:if grabbed { "Alt" } else { "WASD" },action:if grabbed { "Release" } else { "Move" } },
+        Hint { key:"Shift",action:"Sprint" },Hint { key:"Space",action:"Jump" }]
+    let count: i64 = if intro && l.width > 670 { 4 } else { 1 }
+    var widths = [0 as i32;4]
+    var keys = [0 as i32;4]
+    var w: i32 = 8
+    loop i in 0..count {
+        let key = l.measure(2+i*2,items[i].key,font.Spec { size:14.0,weight:600 })
+        let text = l.measure(3+i*2,items[i].action,font.Spec { size:15.0,weight:500 })
+        if text == null || key == null { return false }
+        if items[i].key.len > 0 { keys[i] = math.max_f64(24.0,key.width+16.0) as i32 }
+        widths[i] = keys[i]+text.width as i32+28
+        w += widths[i]
+    }
+    let y = l.height-78
+    let left = (l.width-w)/2
+    glass(hud,d,left,y,w,50)
+    var x = left+13
+    loop i in 0..count {
+        if keys[i] > 0 {
+            panel(hud,d,ctl.rect(x,y+13,keys[i],25),5,ui.color(if i == 0 { GOLD } else { WHITE },255))
+            let kw = l.labels.ptr[2+i*2].metrics().width as i32
+            if !l.paint(2+i*2,x+(keys[i]-kw)/2,y+15,DARK) { return false }
+        }
+        if !l.paint(3+i*2,x+keys[i]+8,y+14,WHITE) { return false }
+        x += widths[i]
+    }
+    if s.stage == level.VALVE && s.ready() {
+        d.push_clip(ctl.rect(left+9,y+46,((w-18) as f64*s.turn) as i32,3))
+        d.push_solid(ctl.rect(left+9,y+46,w-18,3),ui.color(MINT,255))
+        d.pop_clip()
+    }
+    return true
+}
+
+fn marker(hud: *Hud,r: *render.Renderer,s: *level.Station) {
+    let l = &hud.content
+    let d = &l.list
+    let cx = l.width/2
+    let cy = l.height/2
+    panel(hud,d,ctl.rect(cx-3,cy-3,7,7),3,ui.color(DARK,195))
+    panel(hud,d,ctl.rect(cx-1,cy-1,3,3),1,ui.color(WHITE,255))
+    if s.stage == level.DONE || s.ready() { return }
+    let p = r.camera.view(s.target().add(v.vec3(0.0,0.86,0.0)))
+    let f = l.height as f64*r.camera.focal/math.max_f64(0.01,p.z)
+    var x = math.clamp_f64(cx as f64+p.x*f,23.0,l.width as f64-23.0) as i32
+    var y = math.clamp_f64(cy as f64-p.y*f,32.0,l.height as f64-106.0) as i32
+    if p.z < 0.0 { x = if p.x < 0.0 { 23 } else { l.width-23 } y = cy }
+    if x < 300 && y < 125 { y = 125 }
+    panel(hud,d,ctl.rect(x-15,y-15,30,30),10,ui.color(DARK,211))
+    icon(d,face.DIAMOND,x-12,y-12,24,GOLD)
+}
+
+fn pause(h: *Hud,book: *outlines.Book,s: *level.Station) -> bool {
+    let l = &h.content
+    let d = &l.list
+    let scale = d.scale
+    let y = (l.height-561)/2
+    let w = d.viewport.right
+    let height = d.viewport.bottom
+    d.push_solid_px(d.viewport,ui.color(0x031825,105))
+    d.push_solid_px(ui.px_rect(0,0,ctl.px(374,scale),height),ui.color(0x061c28,249))
+    d.push_solid(ctl.rect(36,y+6,26,26),ui.color(GOLD,255))
+    icon(d,face.BOLT,39,y+9,20,DARK)
+    if l.measure(10,"TIDEBREAK   /   RELAY 07",font.Spec { family:"Consolas",size:14.0,weight:700 }) == null ||
+        !l.paint(10,74,y+10,GOLD) { return false }
+    let heading = l.measure(13,face.TITLE,font.Spec { family:"Segoe UI",size:60.0,weight:700 })
+    if heading == null || !l.paint_auto(book,13,34,y+97-math.round(heading.baseline) as i32,WHITE) { return false }
+    if l.measure(11,objective(s),font.Spec { size:16.0,weight:500 }) == null ||
+        !l.paint_auto(book,11,37,y+109,0xb5ced5) { return false }
+    let session = &h.menu.session
+    session.set_viewport(w,height,scale,layout.Edges { left:36.0,top:y as f64+155.0,
+        right:w as f64/scale-336.0,bottom:height as f64/scale-y as f64-519.0 })
+    if !session.prepare_layout(&l.ctx) { return false }
+    session.paint(&l.ctx,&l.pages,d)
+    loop i in 0..session.router.items.len {
+        let item = &session.router.items.ptr[i]
+        let b = item.bounds_px
+        if item.id == session.router.focused {
+            d.push_solid_px(ui.px_rect(b.left-ctl.px(7,scale),b.top,b.left-ctl.px(4,scale),b.bottom),ui.color(GOLD,255))
+        }
+    }
+    let hint = if h.menu.pending == tide_menu.Action.None { "ESC   Resume      TAB   Navigate" } else { "ESC   Cancel      ENTER   Confirm" }
+    if l.measure(12,hint,font.Spec { family:"Consolas",size:13.0 }) == null { return false }
+    return l.paint(12,37,y+541,0xb5ced5)
+}
+
+up fn draw(hud: *Hud,book: *outlines.Book,r: *render.Renderer,s: *level.Station,grabbed: bool) -> bool {
+    let g = r.gpu
+    if g == null { return false }
+    let w = if r.canvas.native { r.client_width } else { r.canvas.width }
+    let h = if r.canvas.native { r.client_height } else { r.canvas.height }
+    // Quarter steps bound the number of cached font sizes during a live resize.
+    let target = math.clamp_f64((h as f64/180.0+0.5) as i32 as f64*0.25,0.75,2.25)
+    let scale = math.min_f64(target,w as f64/400.0)
+    let l = &hud.content
+    if (hud.small.w == 0 || !g.has_ui_image(SKIN as ui.ImageId)) && !upload(g,hud) { return false }
+    if !l.begin(w,h,scale,14) { return false }
+    defer l.pages.end_frame()
+    if hud.menu.open {
+        if !pause(hud,book,s) { return false }
+    } else {
+        if !mission(hud,s) || !help(hud,s,grabbed) { return false }
+        marker(hud,r,s)
+    }
+    return g.overlay_shapes(&l.list,&l.pages,book)
+}

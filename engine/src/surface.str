@@ -1,0 +1,67 @@
+// Win32 Vulkan surface selection. Use a single graphics and present queue.
+use kit.vk.api as vk
+use kit.vk.loader
+use kit.vk.dispatch as load
+use std.mem
+
+extern "kernel32.dll" fn GetModuleHandleW(name: ?*u16) -> ?*u8
+
+up fn create(inst: *loader.Instance, hwnd: *u8) -> vk.VkSurfaceKHR {
+    let make = load.vkCreateWin32SurfaceKHR(inst)
+    if make == null || load.vkDestroySurfaceKHR(inst) == null { return null }
+    var info = vk.VkWin32SurfaceCreateInfoKHR { hinstance: GetModuleHandleW(null), hwnd: hwnd }
+    var value: vk.VkSurfaceKHR = null
+    if make(inst.handle, &info, null, &value) != 0 { return null }
+    return value
+}
+
+up fn destroy(inst: *loader.Instance, surface: vk.VkSurfaceKHR) {
+    if surface == null { return }
+    let drop = load.vkDestroySurfaceKHR(inst)
+    if drop != null { drop(inst.handle, surface, null) }
+}
+
+up fn supported(inst: *loader.Instance, gpu: vk.VkPhysicalDevice, index: u32, surface: vk.VkSurfaceKHR) -> bool {
+    if surface == null { return true }
+    let query = load.vkGetPhysicalDeviceSurfaceSupportKHR(inst)
+    if query == null { return false }
+    var yes: u32 = 0
+    return query(gpu, index, surface, &yes) == 0 && yes != 0
+}
+
+up fn format(inst: *loader.Instance, gpu: vk.VkPhysicalDevice, surface: vk.VkSurfaceKHR) -> i32 {
+    let query = load.vkGetPhysicalDeviceSurfaceFormatsKHR(inst)
+    if query == null { return vk.VK_FORMAT_UNDEFINED }
+    var n: u32 = 0
+    if query(gpu, surface, &n, null) != 0 || n == 0 { return vk.VK_FORMAT_UNDEFINED }
+    let bytes = mem.heap_alloc(n as u64 * sizeof(vk.VkSurfaceFormatKHR) as u64)
+    defer mem.heap_free(bytes)
+    let list = bytes as *vk.VkSurfaceFormatKHR
+    if query(gpu, surface, &n, list) != 0 { return vk.VK_FORMAT_UNDEFINED }
+    loop i in 0..(n as i64) {
+        if list[i].colorSpace == vk.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR {
+            let f = list[i].format
+            if f == vk.VK_FORMAT_UNDEFINED { return vk.VK_FORMAT_B8G8R8A8_UNORM }
+            if f == vk.VK_FORMAT_B8G8R8A8_UNORM || f == vk.VK_FORMAT_R8G8B8A8_UNORM { return f }
+        }
+    }
+    return vk.VK_FORMAT_UNDEFINED
+}
+
+up fn mode(inst: *loader.Instance, gpu: vk.VkPhysicalDevice, surface: vk.VkSurfaceKHR, sync: bool) -> i32 {
+    if sync { return vk.VK_PRESENT_MODE_FIFO_KHR }
+    let query = load.vkGetPhysicalDeviceSurfacePresentModesKHR(inst)
+    if query == null { return vk.VK_PRESENT_MODE_FIFO_KHR }
+    var n: u32 = 0
+    if query(gpu,surface,&n,null) != 0 || n == 0 { return vk.VK_PRESENT_MODE_FIFO_KHR }
+    let bytes = mem.heap_alloc(n as u64 * 4)
+    defer mem.heap_free(bytes)
+    let list = bytes as *i32
+    if query(gpu,surface,&n,list) != 0 { return vk.VK_PRESENT_MODE_FIFO_KHR }
+    var result = vk.VK_PRESENT_MODE_FIFO_KHR
+    loop i in 0..(n as i64) {
+        if list[i] == vk.VK_PRESENT_MODE_IMMEDIATE_KHR { return list[i] }
+        if list[i] == vk.VK_PRESENT_MODE_MAILBOX_KHR { result = list[i] }
+    }
+    return result
+}

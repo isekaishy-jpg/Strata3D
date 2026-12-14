@@ -1,0 +1,20 @@
+// Requested window state and the host's current capture status.
+up type Window = {
+    client_input: bool = false, quit_requested: bool = false,
+    fullscreen: bool = false,
+    size: i32 = 0,
+    size_pending: bool = false,
+    want_grab: bool = false,
+    grabbed: bool = false,
+    grab_failed: bool = false,
+}
+
+up fn Window.release(w: *Window) {
+    w.want_grab = false
+}
+
+up fn Window.request_size(w: *Window, width: i32) {
+    w.fullscreen = false
+    w.size = width
+    w.size_pending = true
+}

@@ -1,0 +1,214 @@
+// Assemblies batch geometry by material and movable layer.
+use kit.math.linalg as v
+use std.vec
+use std.mem
+use std.math
+use geometry
+use solid
+use sdf
+
+up type Part = { slot: i64, layer: i64, mesh: geometry.Mesh }
+up type Model = { parts: vec.Vec[Part] }
+
+up fn Model.new() -> Model { return Model { parts: vec.Vec.new[Part](&mem.heap) } }
+
+up fn Model.destroy(m: *Model) {
+    loop i in 0..m.parts.len { m.parts.ptr[i].mesh.destroy() }
+    m.parts.free()
+}
+
+up fn Model.triangles(m: *Model) -> i64 {
+    var n: i64 = 0
+    loop i in 0..m.parts.len { n += m.parts.ptr[i].mesh.indices.len/3 }
+    return n
+}
+
+// The returned pointer is valid until another part is added.
+up fn Model.part(m: *Model, slot: i64, layer: i64) -> *geometry.Mesh {
+    loop i in 0..m.parts.len {
+        let p = &m.parts.ptr[i]
+        if p.slot == slot && p.layer == layer { return &p.mesh }
+    }
+    m.parts.push(Part { slot: slot, layer: layer, mesh: geometry.Mesh.new() })
+    return &m.parts.ptr[m.parts.len-1].mesh
+}
+
+type Field = { shape: solid.Shape }
+fn Field.distance(self: *Field, p: v.Vec3) -> f64 { return self.shape.sample(p).d }
+
+fn normal(vertex: geometry.Vertex) -> v.Vec3 {
+    return v.vec3(vertex.normal[0] as f64,vertex.normal[1] as f64,vertex.normal[2] as f64)
+}
+
+fn insert(dst: *geometry.Mesh,p: v.Vec3,n: v.Vec3) -> u32 {
+    let ref = if math.abs_f64(n.y) < 0.95 { v.vec3(0.0,1.0,0.0) } else { v.vec3(0.0,0.0,1.0) }
+    return dst.add(p,n,ref.cross(n).normalize(),p.x,p.z)
+}
+
+type EdgePoint = { pos: v.Vec3, n: v.Vec3 }
+
+fn boundary(shape: solid.Shape, a: geometry.Vertex, b: geometry.Vertex, slot: i64) -> EdgePoint {
+    var lo = 0.0
+    var hi = 1.0
+    let p = a.point()
+    let q = b.point()
+    loop step in 0..10 {
+        let mid = (lo+hi)*0.5
+        if shape.sample(p.lerp(q,mid)).slot == slot { lo = mid } else { hi = mid }
+    }
+    let t = (lo+hi)*0.5
+    return EdgePoint { pos: p.lerp(q,t), n: normal(a).lerp(normal(b),t).normalize() }
+}
+
+// Split triangles on material transitions. Keep the two sides coincident and
+// share the original lattice vertices within their own material group.
+fn Model.build_field(m: *Model, shape: solid.Shape, origin: v.Vec3, size: f64, cells: i64, fit: sdf.Fit, layer: i64, leaf: i64) -> bool {
+    if size <= 0.0 || cells <= 0 { return false }
+    var field = Field { shape: shape }
+    var src = if leaf > 1 { sdf.extract_octree(&field,origin,size/cells as f64,cells,fit,leaf) } else {
+        sdf.extract_volume(&field,origin,size/cells as f64,cells,fit)
+    }
+    defer src.destroy()
+    if !src.valid() { return false }
+    let tags = mem.heap_alloc(src.vertices.len as u64 * 8) as *i64
+    defer mem.heap_free(tags as *u8)
+    let ids = mem.heap_alloc(src.vertices.len as u64 * 4) as *u32
+    defer mem.heap_free(ids as *u8)
+    let verts = src.vertices.ptr
+    let idx = src.indices.ptr
+    loop i in 0..src.vertices.len {
+        tags[i] = shape.sample(verts[i].point()).slot
+        ids[i] = insert(m.part(tags[i],layer),verts[i].point(),normal(verts[i]))
+    }
+    loop t in 0..(src.indices.len/3) {
+        let a = idx[3*t]
+        let b = idx[3*t+1]
+        let c = idx[3*t+2]
+        if tags[a] == tags[b] && tags[b] == tags[c] {
+            m.part(tags[a],layer).face(ids[a],ids[b],ids[c])
+            continue
+        }
+        loop k in 0..3 {
+            let i = idx[3*t+k]
+            let j = idx[3*t+(k+1)%3]
+            let l = idx[3*t+(k+2)%3]
+            if tags[i] == tags[j] || tags[i] == tags[l] { continue }
+            let p = boundary(shape,verts[i],verts[j],tags[i])
+            let q = boundary(shape,verts[i],verts[l],tags[i])
+            let one = m.part(tags[i],layer)
+            let u = insert(one,p.pos,p.n)
+            let w = insert(one,q.pos,q.n)
+            if tags[j] == tags[l] {
+                one.face(ids[i],u,w)
+                let two = m.part(tags[j],layer)
+                let x = insert(two,p.pos,p.n)
+                let y = insert(two,q.pos,q.n)
+                two.face(x,ids[j],ids[l])
+                two.face(x,ids[l],y)
+                break
+            }
+            // Three materials meet at a shared centroid.
+            let center = verts[a].point().add(verts[b].point()).add(verts[c].point()).scale(1.0/3.0)
+            let n = normal(verts[a]).add(normal(verts[b])).add(normal(verts[c])).normalize()
+            let middle = insert(one,center,n)
+            one.face(ids[i],u,middle)
+            one.face(ids[i],middle,w)
+        }
+    }
+    return true
+}
+
+up fn Model.bake(m: *Model, shape: solid.Shape, origin: v.Vec3, size: f64, cells: i64, fit: sdf.Fit, layer: i64) -> bool {
+    return m.build_field(shape,origin,size,cells,fit,layer,1)
+}
+
+// Opt in only for fields whose distances safely bound the nearest surface.
+up fn Model.bake_adaptive(m: *Model, shape: solid.Shape, origin: v.Vec3, size: f64, cells: i64, fit: sdf.Fit, layer: i64) -> bool {
+    return m.build_field(shape,origin,size,cells,fit,layer,4)
+}
+
+fn axis(i: i64) -> v.Vec3 {
+    if i == 0 { return v.vec3(1.0,0.0,0.0) }
+    if i == 1 { return v.vec3(0.0,1.0,0.0) }
+    return v.vec3(0.0,0.0,1.0)
+}
+
+fn stitch(mesh: *geometry.Mesh, id: u32, stride: u32) {
+    let k = id-stride
+    mesh.face(k-1,k,id)
+    mesh.face(k-1,id,id-1)
+}
+
+// A bevelled cuboid. Project the six face grids onto the rounded boundary.
+up fn block(mesh: *geometry.Mesh, center: v.Vec3, half: v.Vec3, bevel: f64) {
+    if half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 { return }
+    var r = if bevel < 0.0 { 0.0 } else { bevel }
+    loop i in 0..3 {
+        let extent = half.dot(axis(i))
+        if r > extent*0.99 { r = extent*0.99 }
+    }
+    let count = if r == 0.0 { 2 } else { 6 }
+    loop face in 0..6 {
+        let k = face/2
+        let sign = if face%2 == 0 { 1.0 } else { -1.0 }
+        let normal = axis(k).scale(sign)
+        let u = axis((k+1)%3)
+        let w = normal.cross(u)
+        let h = half.dot(axis(k))-r
+        let a = half.dot(u)-r
+        let b = half.dot(w)*sign-r
+        loop j in 0..count {
+            loop i in 0..count {
+                let x = if i < count/2 { -a } else { a }
+                let y = if j < count/2 { -b } else { b }
+                var n = normal
+                if r > 0.0 {
+                    let dx = if i < 3 { i-2 } else { i-3 }
+                    let dy = if j < 3 { j-2 } else { j-3 }
+                    n = n.add(u.scale(dx as f64*0.5)).add(w.scale(dy as f64*0.5)).normalize()
+                }
+                let p = center.add(normal.scale(h)).add(u.scale(x)).add(w.scale(y)).add(n.scale(r))
+                let id = mesh.add(p,n,w.cross(n).normalize(),i as f64/(count-1) as f64,j as f64/(count-1) as f64)
+                if i > 0 && j > 0 { stitch(mesh,id,count as u32) }
+            }
+        }
+    }
+}
+
+// Revolve a (radius, axial distance) profile around a unit axis. Each segment
+// has its own normals so a rim can meet the end cap at a sharp edge.
+up fn lathe(mesh: *geometry.Mesh, center: v.Vec3, direction: v.Vec3, profile: []v.Vec2, steps: i64) {
+    if steps < 3 || steps > 2048 || profile.len < 2 || direction.length() < 0.00001 { return }
+    let n = direction.normalize()
+    let ref = if math.abs_f64(n.y) < 0.9 { axis(1) } else { axis(0) }
+    let u = ref.cross(n).normalize()
+    let w = n.cross(u)
+    loop j in 1..profile.len {
+        let dr = profile[j].x-profile[j-1].x
+        let dy = profile[j].y-profile[j-1].y
+        if dr == 0.0 && dy == 0.0 { continue }
+        loop k in 0..2 {
+            let q = profile[j-1+k]
+            loop i in 0..(steps+1) {
+                let angle = (i%steps) as f64*6.283185307179586/steps as f64
+                let radial = u.scale(math.cos(angle)).add(w.scale(math.sin(angle)))
+                let pos = center.add(n.scale(q.y)).add(radial.scale(q.x))
+                let norm = radial.scale(dy).sub(n.scale(dr)).normalize()
+                let id = mesh.add(pos,norm,n.cross(radial),i as f64/steps as f64,q.y)
+                if k == 1 && i > 0 {
+                    let prev = id-(steps+1) as u32
+                    if profile[j-1].x > 0.0 { mesh.face(prev-1,prev,id) }
+                    if q.x > 0.0 { mesh.face(prev-1,id,id-1) }
+                }
+            }
+        }
+    }
+}
+
+up fn drum(mesh: *geometry.Mesh, center: v.Vec3, direction: v.Vec3, r: f64, h: f64, steps: i64) {
+    if r <= 0.0 || h <= 0.0 { return }
+    let b = if r*0.12 < h*0.45 { r*0.12 } else { h*0.45 }
+    var profile: [6]v.Vec2 = [v.vec2(0.0,-h),v.vec2(r-b,-h),v.vec2(r,-h+b),
+        v.vec2(r,h-b),v.vec2(r-b,h),v.vec2(0.0,h)]
+    lathe(mesh,center,direction,profile[0..6],steps)
+}

@@ -1,0 +1,104 @@
+//! Milestone 10 — Offline Terrain CLI Tool (`terrain_tool.exe`).
+//! Commands:
+//!   terrain_tool bake <out.sterr> [--inland|--compact]
+//!   terrain_tool inspect <in.sterr>
+//!   terrain_tool validate <in.sterr>
+//!   terrain_tool query <in.sterr> <x> <z>
+//!   terrain_tool export-glb <in.sterr> <out.glb>
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_sim as ts
+use kit.math.linalg as v
+use std.env
+use std.fs
+use std.io
+use std.mem
+
+fn str_eq(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    loop i in 0..a.len { if a[i] != b[i] { return false } }
+    return true
+}
+
+fn parse_f64_arg(s: str) -> f64 {
+    var sign = 1.0; var i: i64 = 0
+    if i < s.len && s[i] == '-' { sign = -1.0; i += 1 }
+    var w = 0.0
+    loop i < s.len && s[i] >= '0' && s[i] <= '9' { w = w * 10.0 + ((s[i] - '0') as f64); i += 1 }
+    var f = 0.0; var sc = 0.1
+    if i < s.len && s[i] == '.' {
+        i += 1
+        loop i < s.len && s[i] >= '0' && s[i] <= '9' { f += ((s[i] - '0') as f64) * sc; sc *= 0.1; i += 1 }
+    }
+    return sign * (w + f)
+}
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    var argv = env.args(alloc); defer env.free_args(&argv, alloc)
+    if argv.len < 3 {
+        io.println("usage: terrain_tool <bake|inspect|validate|query|export-glb> <path> [args]")
+        return 1
+    }
+    let cmd = argv.ptr[1]
+    let path1 = argv.ptr[2]
+
+    if str_eq(cmd, "bake") {
+        var is_inland = false; var is_compact = false
+        if argv.len >= 4 && str_eq(argv.ptr[3], "--inland") { is_inland = true }
+        if argv.len >= 4 && str_eq(argv.ptr[3], "--compact") { is_compact = true }
+        let rec = if is_inland { tg.TerrainRecipe.inland_highland(alloc, 99991) } else if is_compact { tg.TerrainRecipe.compact_fixture(alloc) } else { tg.TerrainRecipe.breakwater_reach(alloc, 104729) }
+        var w = ts.TerrainWorld.new(alloc, rec); defer w.destroy()
+        if is_compact {
+            w.build_region(-1, 0, -1, 0, v.Vec3 {}, true)
+        } else {
+            w.build_region(-2, 1, -2, 1, v.Vec3 {}, false)
+        }
+        var bytes = ts.save_cache(alloc, &w); defer bytes.free()
+        fs.write_file(path1, bytes.ptr[0..bytes.len]) catch { io.println("error: write failed"); return 2 }
+        io.print("TERRAIN_BAKED chunks="); io.print_i64(w.chunks.len)
+        io.print(" bytes="); io.println_i64(bytes.len)
+        return 0
+    }
+
+    var input = mem.Arena.new(alloc)
+    defer input.destroy()
+    let raw = fs.read_file(path1, &input) catch { io.println("error: cannot read .sterr"); return 2 }
+    var w = ts.load_cache(alloc, raw) catch { io.println("error: invalid or corrupt .sterr"); return 3 }
+    defer w.destroy()
+
+    if str_eq(cmd, "validate") {
+        io.print("VALID chunks="); io.println_i64(w.chunks.len)
+        return 0
+    }
+    if str_eq(cmd, "inspect") {
+        var tris: i64 = 0; var vols: i64 = 0
+        loop i in 0..w.chunks.len {
+            tris += w.chunks.ptr[i].tri_count
+            if w.chunks.ptr[i].is_volumetric { vols += 1 }
+        }
+        io.print("version="); io.println_i64(ts.STERR_VERSION as i64)
+        io.print("bytes="); io.println_i64(raw.len)
+        io.print("chunks="); io.println_i64(w.chunks.len)
+        io.print("volumetric_chunks="); io.println_i64(vols)
+        io.print("triangles="); io.println_i64(tris)
+        return 0
+    }
+    if str_eq(cmd, "query") {
+        if argv.len < 5 { io.println("usage: terrain_tool query <in.sterr> <x> <z>"); return 1 }
+        let x = parse_f64_arg(argv.ptr[3]); let z = parse_f64_arg(argv.ptr[4])
+        var tm = w.build_collision_mesh(alloc); defer tm.free()
+        let hit = tm.down(v.vec3(x, 40.0, z), 80.0, 1)
+        if hit == null { io.println("MISS"); return 4 }
+        io.print("HIT y_mm="); io.println_i64(((40.0 - hit.fraction * 80.0) * 1000.0) as i64)
+        return 0
+    }
+    if str_eq(cmd, "export-glb") {
+        if argv.len < 4 { io.println("usage: terrain_tool export-glb <in.sterr> <out.glb>"); return 1 }
+        let nb = ts.export_glb_file(&w, argv.ptr[3])
+        if nb <= 0 { io.println("error: glb export failed"); return 5 }
+        io.print("EXPORTED_GLB bytes="); io.println_i64(nb)
+        return 0
+    }
+    io.println("error: unknown command")
+    return 1
+}

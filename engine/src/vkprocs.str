@@ -1,0 +1,300 @@
+// Resolve the Vulkan 1.0 device commands once per device.
+use kit.vk.api as vk
+use kit.vk.loader
+use kit.vk.dispatch as load
+
+up type Procs = {
+    cmdBlitImage: vk.PFN_vkCmdBlitImage,
+    cmdCopyBufferToImage: vk.PFN_vkCmdCopyBufferToImage,
+    createComputePipelines: vk.PFN_vkCreateComputePipelines,
+    cmdDispatch: vk.PFN_vkCmdDispatch,
+    cmdUpdateBuffer: vk.PFN_vkCmdUpdateBuffer,
+    createQueryPool: vk.PFN_vkCreateQueryPool,
+    destroyQueryPool: vk.PFN_vkDestroyQueryPool,
+    cmdResetQueryPool: vk.PFN_vkCmdResetQueryPool,
+    cmdWriteTimestamp: vk.PFN_vkCmdWriteTimestamp,
+    getQueryPoolResults: vk.PFN_vkGetQueryPoolResults,
+    createDescriptorSetLayout: vk.PFN_vkCreateDescriptorSetLayout,
+    destroyDescriptorSetLayout: vk.PFN_vkDestroyDescriptorSetLayout,
+    createDescriptorPool: vk.PFN_vkCreateDescriptorPool,
+    destroyDescriptorPool: vk.PFN_vkDestroyDescriptorPool,
+    allocateDescriptorSets: vk.PFN_vkAllocateDescriptorSets,
+    updateDescriptorSets: vk.PFN_vkUpdateDescriptorSets,
+    createSampler: vk.PFN_vkCreateSampler,
+    destroySampler: vk.PFN_vkDestroySampler,
+    cmdBindDescriptorSets: vk.PFN_vkCmdBindDescriptorSets,
+    cmdCopyBuffer: vk.PFN_vkCmdCopyBuffer,
+    cmdBindIndexBuffer: vk.PFN_vkCmdBindIndexBuffer,
+    cmdDrawIndexed: vk.PFN_vkCmdDrawIndexed,
+    cmdPushConstants: vk.PFN_vkCmdPushConstants,
+    createFence: vk.PFN_vkCreateFence,
+    destroyFence: vk.PFN_vkDestroyFence,
+    resetFences: vk.PFN_vkResetFences,
+    waitForFences: vk.PFN_vkWaitForFences,
+    createSemaphore: vk.PFN_vkCreateSemaphore,
+    destroySemaphore: vk.PFN_vkDestroySemaphore,
+    deviceWaitIdle: vk.PFN_vkDeviceWaitIdle,
+    getDeviceQueue: vk.PFN_vkGetDeviceQueue,
+    createBuffer: vk.PFN_vkCreateBuffer,
+    destroyBuffer: vk.PFN_vkDestroyBuffer,
+    getBufferMemoryRequirements: vk.PFN_vkGetBufferMemoryRequirements,
+    bindBufferMemory: vk.PFN_vkBindBufferMemory,
+    createImage: vk.PFN_vkCreateImage,
+    destroyImage: vk.PFN_vkDestroyImage,
+    getImageMemoryRequirements: vk.PFN_vkGetImageMemoryRequirements,
+    bindImageMemory: vk.PFN_vkBindImageMemory,
+    allocateMemory: vk.PFN_vkAllocateMemory,
+    freeMemory: vk.PFN_vkFreeMemory,
+    mapMemory: vk.PFN_vkMapMemory,
+    unmapMemory: vk.PFN_vkUnmapMemory,
+    createImageView: vk.PFN_vkCreateImageView,
+    destroyImageView: vk.PFN_vkDestroyImageView,
+    createRenderPass: vk.PFN_vkCreateRenderPass,
+    destroyRenderPass: vk.PFN_vkDestroyRenderPass,
+    createFramebuffer: vk.PFN_vkCreateFramebuffer,
+    destroyFramebuffer: vk.PFN_vkDestroyFramebuffer,
+    createShaderModule: vk.PFN_vkCreateShaderModule,
+    destroyShaderModule: vk.PFN_vkDestroyShaderModule,
+    createPipelineLayout: vk.PFN_vkCreatePipelineLayout,
+    destroyPipelineLayout: vk.PFN_vkDestroyPipelineLayout,
+    createGraphicsPipelines: vk.PFN_vkCreateGraphicsPipelines,
+    destroyPipeline: vk.PFN_vkDestroyPipeline,
+    createCommandPool: vk.PFN_vkCreateCommandPool,
+    destroyCommandPool: vk.PFN_vkDestroyCommandPool,
+    allocateCommandBuffers: vk.PFN_vkAllocateCommandBuffers,
+    resetCommandPool: vk.PFN_vkResetCommandPool,
+    beginCommandBuffer: vk.PFN_vkBeginCommandBuffer,
+    endCommandBuffer: vk.PFN_vkEndCommandBuffer,
+    cmdBeginRenderPass: vk.PFN_vkCmdBeginRenderPass,
+    cmdEndRenderPass: vk.PFN_vkCmdEndRenderPass,
+    cmdBindPipeline: vk.PFN_vkCmdBindPipeline,
+    cmdBindVertexBuffers: vk.PFN_vkCmdBindVertexBuffers,
+    cmdDraw: vk.PFN_vkCmdDraw,
+    cmdCopyImageToBuffer: vk.PFN_vkCmdCopyImageToBuffer,
+    cmdPipelineBarrier: vk.PFN_vkCmdPipelineBarrier,
+    queueSubmit: vk.PFN_vkQueueSubmit,
+    queueWaitIdle: vk.PFN_vkQueueWaitIdle,
+    cmdSetViewport: vk.PFN_vkCmdSetViewport,
+    cmdSetScissor: vk.PFN_vkCmdSetScissor,
+}
+
+up fn resolve(d: *loader.Device) -> ?Procs {
+    let deviceWaitIdle = load.vkDeviceWaitIdle(d)
+    if deviceWaitIdle == null { return null }
+    let getDeviceQueue = load.vkGetDeviceQueue(d)
+    if getDeviceQueue == null { return null }
+    let createBuffer = load.vkCreateBuffer(d)
+    if createBuffer == null { return null }
+    let destroyBuffer = load.vkDestroyBuffer(d)
+    if destroyBuffer == null { return null }
+    let getBufferMemoryRequirements = load.vkGetBufferMemoryRequirements(d)
+    if getBufferMemoryRequirements == null { return null }
+    let bindBufferMemory = load.vkBindBufferMemory(d)
+    if bindBufferMemory == null { return null }
+    let createImage = load.vkCreateImage(d)
+    if createImage == null { return null }
+    let destroyImage = load.vkDestroyImage(d)
+    if destroyImage == null { return null }
+    let getImageMemoryRequirements = load.vkGetImageMemoryRequirements(d)
+    if getImageMemoryRequirements == null { return null }
+    let bindImageMemory = load.vkBindImageMemory(d)
+    if bindImageMemory == null { return null }
+    let allocateMemory = load.vkAllocateMemory(d)
+    if allocateMemory == null { return null }
+    let freeMemory = load.vkFreeMemory(d)
+    if freeMemory == null { return null }
+    let mapMemory = load.vkMapMemory(d)
+    if mapMemory == null { return null }
+    let unmapMemory = load.vkUnmapMemory(d)
+    if unmapMemory == null { return null }
+    let createImageView = load.vkCreateImageView(d)
+    if createImageView == null { return null }
+    let destroyImageView = load.vkDestroyImageView(d)
+    if destroyImageView == null { return null }
+    let createRenderPass = load.vkCreateRenderPass(d)
+    if createRenderPass == null { return null }
+    let destroyRenderPass = load.vkDestroyRenderPass(d)
+    if destroyRenderPass == null { return null }
+    let createFramebuffer = load.vkCreateFramebuffer(d)
+    if createFramebuffer == null { return null }
+    let destroyFramebuffer = load.vkDestroyFramebuffer(d)
+    if destroyFramebuffer == null { return null }
+    let createShaderModule = load.vkCreateShaderModule(d)
+    if createShaderModule == null { return null }
+    let destroyShaderModule = load.vkDestroyShaderModule(d)
+    if destroyShaderModule == null { return null }
+    let createPipelineLayout = load.vkCreatePipelineLayout(d)
+    if createPipelineLayout == null { return null }
+    let destroyPipelineLayout = load.vkDestroyPipelineLayout(d)
+    if destroyPipelineLayout == null { return null }
+    let createGraphicsPipelines = load.vkCreateGraphicsPipelines(d)
+    if createGraphicsPipelines == null { return null }
+    let destroyPipeline = load.vkDestroyPipeline(d)
+    if destroyPipeline == null { return null }
+    let createCommandPool = load.vkCreateCommandPool(d)
+    if createCommandPool == null { return null }
+    let destroyCommandPool = load.vkDestroyCommandPool(d)
+    if destroyCommandPool == null { return null }
+    let allocateCommandBuffers = load.vkAllocateCommandBuffers(d)
+    if allocateCommandBuffers == null { return null }
+    let resetCommandPool = load.vkResetCommandPool(d)
+    if resetCommandPool == null { return null }
+    let beginCommandBuffer = load.vkBeginCommandBuffer(d)
+    if beginCommandBuffer == null { return null }
+    let endCommandBuffer = load.vkEndCommandBuffer(d)
+    if endCommandBuffer == null { return null }
+    let cmdBeginRenderPass = load.vkCmdBeginRenderPass(d)
+    if cmdBeginRenderPass == null { return null }
+    let cmdEndRenderPass = load.vkCmdEndRenderPass(d)
+    if cmdEndRenderPass == null { return null }
+    let cmdBindPipeline = load.vkCmdBindPipeline(d)
+    if cmdBindPipeline == null { return null }
+    let cmdBindVertexBuffers = load.vkCmdBindVertexBuffers(d)
+    if cmdBindVertexBuffers == null { return null }
+    let cmdDraw = load.vkCmdDraw(d)
+    if cmdDraw == null { return null }
+    let cmdCopyImageToBuffer = load.vkCmdCopyImageToBuffer(d)
+    if cmdCopyImageToBuffer == null { return null }
+    let cmdPipelineBarrier = load.vkCmdPipelineBarrier(d)
+    if cmdPipelineBarrier == null { return null }
+    let queueSubmit = load.vkQueueSubmit(d)
+    if queueSubmit == null { return null }
+    let queueWaitIdle = load.vkQueueWaitIdle(d)
+    if queueWaitIdle == null { return null }
+    let cmdSetViewport = load.vkCmdSetViewport(d)
+    if cmdSetViewport == null { return null }
+    let cmdSetScissor = load.vkCmdSetScissor(d)
+    if cmdSetScissor == null { return null }
+    let createFence = load.vkCreateFence(d)
+    if createFence == null { return null }
+    let destroyFence = load.vkDestroyFence(d)
+    if destroyFence == null { return null }
+    let resetFences = load.vkResetFences(d)
+    if resetFences == null { return null }
+    let waitForFences = load.vkWaitForFences(d)
+    if waitForFences == null { return null }
+    let createSemaphore = load.vkCreateSemaphore(d)
+    if createSemaphore == null { return null }
+    let destroySemaphore = load.vkDestroySemaphore(d)
+    if destroySemaphore == null { return null }
+    let cmdCopyBuffer = load.vkCmdCopyBuffer(d)
+    if cmdCopyBuffer == null { return null }
+    let cmdBindIndexBuffer = load.vkCmdBindIndexBuffer(d)
+    if cmdBindIndexBuffer == null { return null }
+    let cmdDrawIndexed = load.vkCmdDrawIndexed(d)
+    if cmdDrawIndexed == null { return null }
+    let cmdPushConstants = load.vkCmdPushConstants(d)
+    if cmdPushConstants == null { return null }
+    let createDescriptorSetLayout = load.vkCreateDescriptorSetLayout(d)
+    if createDescriptorSetLayout == null { return null }
+    let destroyDescriptorSetLayout = load.vkDestroyDescriptorSetLayout(d)
+    if destroyDescriptorSetLayout == null { return null }
+    let createDescriptorPool = load.vkCreateDescriptorPool(d)
+    if createDescriptorPool == null { return null }
+    let destroyDescriptorPool = load.vkDestroyDescriptorPool(d)
+    if destroyDescriptorPool == null { return null }
+    let allocateDescriptorSets = load.vkAllocateDescriptorSets(d)
+    if allocateDescriptorSets == null { return null }
+    let updateDescriptorSets = load.vkUpdateDescriptorSets(d)
+    if updateDescriptorSets == null { return null }
+    let createSampler = load.vkCreateSampler(d)
+    if createSampler == null { return null }
+    let destroySampler = load.vkDestroySampler(d)
+    if destroySampler == null { return null }
+    let cmdBindDescriptorSets = load.vkCmdBindDescriptorSets(d)
+    if cmdBindDescriptorSets == null { return null }
+    let createComputePipelines = load.vkCreateComputePipelines(d)
+    if createComputePipelines == null { return null }
+    let cmdDispatch = load.vkCmdDispatch(d)
+    if cmdDispatch == null { return null }
+    let cmdUpdateBuffer = load.vkCmdUpdateBuffer(d)
+    if cmdUpdateBuffer == null { return null }
+    let createQueryPool = load.vkCreateQueryPool(d)
+    if createQueryPool == null { return null }
+    let destroyQueryPool = load.vkDestroyQueryPool(d)
+    if destroyQueryPool == null { return null }
+    let cmdResetQueryPool = load.vkCmdResetQueryPool(d)
+    if cmdResetQueryPool == null { return null }
+    let cmdWriteTimestamp = load.vkCmdWriteTimestamp(d)
+    if cmdWriteTimestamp == null { return null }
+    let getQueryPoolResults = load.vkGetQueryPoolResults(d)
+    if getQueryPoolResults == null { return null }
+    let cmdBlitImage = load.vkCmdBlitImage(d)
+    if cmdBlitImage == null { return null }
+    let cmdCopyBufferToImage = load.vkCmdCopyBufferToImage(d)
+    if cmdCopyBufferToImage == null { return null }
+    return Procs {
+        cmdBlitImage: cmdBlitImage as vk.PFN_vkCmdBlitImage,
+        cmdCopyBufferToImage: cmdCopyBufferToImage as vk.PFN_vkCmdCopyBufferToImage,
+        createComputePipelines: createComputePipelines as vk.PFN_vkCreateComputePipelines,
+        cmdDispatch: cmdDispatch as vk.PFN_vkCmdDispatch,
+        cmdUpdateBuffer: cmdUpdateBuffer as vk.PFN_vkCmdUpdateBuffer,
+        createQueryPool: createQueryPool as vk.PFN_vkCreateQueryPool,
+        destroyQueryPool: destroyQueryPool as vk.PFN_vkDestroyQueryPool,
+        cmdResetQueryPool: cmdResetQueryPool as vk.PFN_vkCmdResetQueryPool,
+        cmdWriteTimestamp: cmdWriteTimestamp as vk.PFN_vkCmdWriteTimestamp,
+        getQueryPoolResults: getQueryPoolResults as vk.PFN_vkGetQueryPoolResults,
+        createDescriptorSetLayout: createDescriptorSetLayout as vk.PFN_vkCreateDescriptorSetLayout,
+        destroyDescriptorSetLayout: destroyDescriptorSetLayout as vk.PFN_vkDestroyDescriptorSetLayout,
+        createDescriptorPool: createDescriptorPool as vk.PFN_vkCreateDescriptorPool,
+        destroyDescriptorPool: destroyDescriptorPool as vk.PFN_vkDestroyDescriptorPool,
+        allocateDescriptorSets: allocateDescriptorSets as vk.PFN_vkAllocateDescriptorSets,
+        updateDescriptorSets: updateDescriptorSets as vk.PFN_vkUpdateDescriptorSets,
+        createSampler: createSampler as vk.PFN_vkCreateSampler,
+        destroySampler: destroySampler as vk.PFN_vkDestroySampler,
+        cmdBindDescriptorSets: cmdBindDescriptorSets as vk.PFN_vkCmdBindDescriptorSets,
+        cmdCopyBuffer: cmdCopyBuffer as vk.PFN_vkCmdCopyBuffer,
+        cmdBindIndexBuffer: cmdBindIndexBuffer as vk.PFN_vkCmdBindIndexBuffer,
+        cmdDrawIndexed: cmdDrawIndexed as vk.PFN_vkCmdDrawIndexed,
+        cmdPushConstants: cmdPushConstants as vk.PFN_vkCmdPushConstants,
+        createFence: createFence as vk.PFN_vkCreateFence,
+        destroyFence: destroyFence as vk.PFN_vkDestroyFence,
+        resetFences: resetFences as vk.PFN_vkResetFences,
+        waitForFences: waitForFences as vk.PFN_vkWaitForFences,
+        createSemaphore: createSemaphore as vk.PFN_vkCreateSemaphore,
+        destroySemaphore: destroySemaphore as vk.PFN_vkDestroySemaphore,
+        deviceWaitIdle: deviceWaitIdle as vk.PFN_vkDeviceWaitIdle,
+        getDeviceQueue: getDeviceQueue as vk.PFN_vkGetDeviceQueue,
+        createBuffer: createBuffer as vk.PFN_vkCreateBuffer,
+        destroyBuffer: destroyBuffer as vk.PFN_vkDestroyBuffer,
+        getBufferMemoryRequirements: getBufferMemoryRequirements as vk.PFN_vkGetBufferMemoryRequirements,
+        bindBufferMemory: bindBufferMemory as vk.PFN_vkBindBufferMemory,
+        createImage: createImage as vk.PFN_vkCreateImage,
+        destroyImage: destroyImage as vk.PFN_vkDestroyImage,
+        getImageMemoryRequirements: getImageMemoryRequirements as vk.PFN_vkGetImageMemoryRequirements,
+        bindImageMemory: bindImageMemory as vk.PFN_vkBindImageMemory,
+        allocateMemory: allocateMemory as vk.PFN_vkAllocateMemory,
+        freeMemory: freeMemory as vk.PFN_vkFreeMemory,
+        mapMemory: mapMemory as vk.PFN_vkMapMemory,
+        unmapMemory: unmapMemory as vk.PFN_vkUnmapMemory,
+        createImageView: createImageView as vk.PFN_vkCreateImageView,
+        destroyImageView: destroyImageView as vk.PFN_vkDestroyImageView,
+        createRenderPass: createRenderPass as vk.PFN_vkCreateRenderPass,
+        destroyRenderPass: destroyRenderPass as vk.PFN_vkDestroyRenderPass,
+        createFramebuffer: createFramebuffer as vk.PFN_vkCreateFramebuffer,
+        destroyFramebuffer: destroyFramebuffer as vk.PFN_vkDestroyFramebuffer,
+        createShaderModule: createShaderModule as vk.PFN_vkCreateShaderModule,
+        destroyShaderModule: destroyShaderModule as vk.PFN_vkDestroyShaderModule,
+        createPipelineLayout: createPipelineLayout as vk.PFN_vkCreatePipelineLayout,
+        destroyPipelineLayout: destroyPipelineLayout as vk.PFN_vkDestroyPipelineLayout,
+        createGraphicsPipelines: createGraphicsPipelines as vk.PFN_vkCreateGraphicsPipelines,
+        destroyPipeline: destroyPipeline as vk.PFN_vkDestroyPipeline,
+        createCommandPool: createCommandPool as vk.PFN_vkCreateCommandPool,
+        destroyCommandPool: destroyCommandPool as vk.PFN_vkDestroyCommandPool,
+        allocateCommandBuffers: allocateCommandBuffers as vk.PFN_vkAllocateCommandBuffers,
+        resetCommandPool: resetCommandPool as vk.PFN_vkResetCommandPool,
+        beginCommandBuffer: beginCommandBuffer as vk.PFN_vkBeginCommandBuffer,
+        endCommandBuffer: endCommandBuffer as vk.PFN_vkEndCommandBuffer,
+        cmdBeginRenderPass: cmdBeginRenderPass as vk.PFN_vkCmdBeginRenderPass,
+        cmdEndRenderPass: cmdEndRenderPass as vk.PFN_vkCmdEndRenderPass,
+        cmdBindPipeline: cmdBindPipeline as vk.PFN_vkCmdBindPipeline,
+        cmdBindVertexBuffers: cmdBindVertexBuffers as vk.PFN_vkCmdBindVertexBuffers,
+        cmdDraw: cmdDraw as vk.PFN_vkCmdDraw,
+        cmdCopyImageToBuffer: cmdCopyImageToBuffer as vk.PFN_vkCmdCopyImageToBuffer,
+        cmdPipelineBarrier: cmdPipelineBarrier as vk.PFN_vkCmdPipelineBarrier,
+        queueSubmit: queueSubmit as vk.PFN_vkQueueSubmit,
+        queueWaitIdle: queueWaitIdle as vk.PFN_vkQueueWaitIdle,
+        cmdSetViewport: cmdSetViewport as vk.PFN_vkCmdSetViewport,
+        cmdSetScissor: cmdSetScissor as vk.PFN_vkCmdSetScissor,
+    }
+}

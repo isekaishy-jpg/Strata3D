@@ -1,0 +1,114 @@
+// Straight-alpha RGBA8 pixels. The caller owns the pixel allocator.
+use std.mem
+use std.windows.Win32.Graphics.GdiPlus as gd
+
+up type Pixels = { width: u32, height: u32, rgba: []u8 }
+
+up type Error = | Path | Decoder | Dimensions | Channels
+
+up fn valid_size(w: u32, h: u32) -> bool {
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384 && w as u64 * h as u64 <= 67108864
+}
+
+up fn Pixels.valid(p: *Pixels) -> bool {
+    return valid_size(p.width,p.height) && p.rgba.len == p.width as i64 * p.height as i64 * 4
+}
+
+up fn levels(w: u32, h: u32) -> u32 {
+    if !valid_size(w,h) { return 0 }
+    var edge = if w > h { w } else { h }
+    var count: u32 = 1
+    loop edge > 1 {
+        edge = edge / 2
+        count += 1
+    }
+    return count
+}
+
+// Use the built-in Windows image codecs. Lock as non-premultiplied ARGB,
+// whose in-memory byte order on Win64 is BGRA. Release the file before return.
+up fn load(path: str, alloc: mem.Allocator) -> Pixels ! Error {
+    if path.len == 0 || path.len > 32767 { return err(Error.Path) }
+    loop i in 0..path.len { if path[i] == 0 { return err(Error.Path) } }
+    let wide = mem.wide_temp(path)
+    if wide == null { return err(Error.Path) }
+    defer mem.free_temp(wide as ?*u8)
+    var init = gd.GdiplusStartupInput { GdiplusVersion: 1, SuppressExternalCodecs: 1 }
+    var token: u64 = 0
+    if gd.GdiplusStartup(&token,&init,null) != 0 { return err(Error.Decoder) }
+    defer gd.GdiplusShutdown(token)
+    var handle: ?*gd.GpBitmap = null
+    if gd.GdipCreateBitmapFromFile(wide,&handle) != 0 { return err(Error.Path) }
+    let bitmap = handle
+    if bitmap == null { return err(Error.Decoder) }
+    let image = bitmap as *gd.GpImage
+    defer gd.GdipDisposeImage(image)
+    var w: u32 = 0
+    var h: u32 = 0
+    if gd.GdipGetImageWidth(image,&w) != 0 || gd.GdipGetImageHeight(image,&h) != 0 || !valid_size(w,h) {
+        return err(Error.Dimensions)
+    }
+    var rect = gd.Rect { Width: w as i32, Height: h as i32 }
+    var data = gd.BitmapData {}
+    if gd.GdipBitmapLockBits(bitmap,&rect,1,0x26200a,&data) != 0 { return err(Error.Decoder) }
+    defer gd.GdipBitmapUnlockBits(bitmap,&data)
+    let src = data.Scan0
+    if src == null { return err(Error.Decoder) }
+    let size = w as i64 * h as i64 * 4
+    let out = mem.alloc_array[u8](alloc,size)
+    loop y in 0..(h as i64) {
+        loop x in 0..(w as i64) {
+            let i = y*data.Stride as i64+x*4
+            let k = (y*w as i64+x)*4
+            out[k] = src[i+2]
+            out[k+1] = src[i+1]
+            out[k+2] = src[i]
+            out[k+3] = src[i+3]
+        }
+    }
+    return ok(Pixels { width: w, height: h, rgba: out[0..size] })
+}
+
+// Pack independent grayscale inputs into occlusion, roughness and metallic.
+// Missing channels multiply the authored scalar by one.
+up fn pack_orm(w: u32, h: u32, ao: ?*Pixels, rough: ?*Pixels, metal: ?*Pixels, alloc: mem.Allocator) -> Pixels ! Error {
+    if !valid_size(w,h) { return err(Error.Dimensions) }
+    let channels: [3]?*Pixels = [ao,rough,metal]
+    loop j in 0..3 {
+        let p = channels[j]
+        if p != null && (!p.valid() || p.width != w || p.height != h) { return err(Error.Channels) }
+    }
+    let size = w as i64*h as i64*4
+    let out = mem.alloc_array[u8](alloc,size)
+    loop i in 0..(size/4) {
+        let k = i*4
+        out[k] = if ao == null { 255 } else { ao.rgba[k] }
+        out[k+1] = if rough == null { 255 } else { rough.rgba[k] }
+        out[k+2] = if metal == null { 255 } else { metal.rgba[k] }
+        out[k+3] = 255
+    }
+    return ok(Pixels { width: w, height: h, rgba: out[0..size] })
+}
+
+// Device-local texture handles. Zero means absent. Base and emission use
+// sRGB sampling. Tangent-space normals and packed ORM use linear sampling.
+up type Maps = {
+    base: u32 = 0,
+    normal: u32 = 0,
+    orm: u32 = 0,
+    emission: u32 = 0,
+}
+
+up let BASE: u32 = 4
+up let NORMAL: u32 = 8
+up let ORM: u32 = 16
+up let EMISSION: u32 = 32
+
+up fn Maps.flags(m: *Maps) -> u32 {
+    var bits: u32 = 0
+    if m.base != 0 { bits = bits | BASE }
+    if m.normal != 0 { bits = bits | NORMAL }
+    if m.orm != 0 { bits = bits | ORM }
+    if m.emission != 0 { bits = bits | EMISSION }
+    return bits
+}

@@ -1,7 +1,18 @@
-/build/
+build/
 /target/
 *.exe
 *.exe.built
 *.pdb
 *.obj
 *.str.tmp
+exports/
+
+# Docs and screenshots stay local
+docs/
+
+# Private games: only Skytrail and Tidebreak are published with the engine
+games/bay/
+games/frontier/
+games/lab/
+games/workshop/
+games/pogo/

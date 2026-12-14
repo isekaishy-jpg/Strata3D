@@ -1,0 +1,71 @@
+//! Procedural stereo. The callback owns its oscillators and filters. Only the
+//! packed controls cross threads, so restarting the world cannot invalidate audio.
+use std.atomic
+use std.math
+use tide_world as game
+
+up type Sound = {
+    control: i64 = 0,
+    step: i64 = 0, distance: f64 = 0.0,
+    noise: i64 = 27711, left: f64 = 0.0, right: f64 = 0.0,
+    swell: f64 = 0.0, phase: f64 = 0.0, motor: f64 = 0.0, gain: f64 = 0.0,
+    last: i64 = 0, ping: f64 = 0.0, foot: f64 = 0.0, bell: f64 = 0.0,
+}
+
+up fn Sound.silence(a: *Sound) { atomic.store(&a.control,0,atomic.Order.Release) }
+
+up fn Sound.update(a: *Sound,s: *game.Station) {
+    let v = s.mover.velocity
+    if s.mover.grounded { a.distance += math.sqrt(v.x*v.x+v.z*v.z)/120.0 }
+    if a.distance >= 1.85 || s.mover.landed {
+        a.distance = 0.0
+        a.step = 1-a.step
+    }
+    var motor: i64 = 0
+    if s.stage == game.VALVE && !s.upper { motor = 90 }
+    if s.stage >= game.GATE { motor = (s.rpm*70.0) as i64 }
+    if s.stage >= game.SIGNAL && s.bodies.ptr[s.lift+2].velocity.x < 0.0 { motor = 120 }
+    let packed = 1+s.stage+a.step*16+motor*32
+    atomic.store(&a.control,packed,atomic.Order.Release)
+}
+
+up fn Sound.mix(a: *Sound,out: *f32,n: i64) {
+    let bits = atomic.load(&a.control,atomic.Order.Acquire)
+    let stage = bits & 15
+    let target = if bits == 0 { 0.0 } else { 1.0 }
+    if bits != 0 && a.last != 0 {
+        if stage != (a.last & 15) { a.ping = 1.0 a.bell = 0.0 }
+        if (bits & 16) != (a.last & 16) { a.foot = 1.0 }
+    }
+    a.last = bits
+    let drive = (bits >> 5) as f64*0.01
+    let final_note = stage == 7
+    let pitch = if final_note { 0.03076 } else { 0.06152+stage as f64*0.006 }
+    loop i in 0..n {
+        a.gain += (target-a.gain)*0.002
+        a.motor += (drive-a.motor)*0.00018
+        a.noise = (a.noise*1664525+1013904223) & 4294967295
+        let x = a.noise as f64/2147483648.0-1.0
+        let y = (a.noise & 65535) as f64/32768.0-1.0
+        a.left += (x-a.left)*0.041
+        a.right += (y-a.right)*0.039
+        a.swell += 0.000021
+        let wash = 0.066+0.027*math.sin(a.swell)+0.012*math.sin(a.swell*1.81)
+        a.phase += 0.0051+0.0062*a.motor
+        var value = (math.sin(a.phase)+0.4*math.sin(a.phase*2.03))*a.motor*0.026
+        if a.foot > 0.001 {
+            value += a.foot*(a.left*0.21+0.038*math.sin(a.phase*1.86)+x*a.foot*0.026)
+            a.foot = a.foot*0.99912
+        }
+        if a.ping > 0.001 {
+            a.bell += pitch
+            value += a.ping*(math.sin(a.bell)+0.58*math.sin(a.bell*1.5))*0.046
+            if final_note {
+                value += a.ping*math.sin(a.bell*1.25)*0.032
+                a.ping = a.ping*0.999955
+            } else { a.ping = a.ping*0.99973 }
+        }
+        out[i*2] = ((value+wash*(a.left+0.43*a.right))*a.gain) as f32
+        out[i*2+1] = ((value+wash*(a.right+0.43*a.left))*a.gain) as f32
+    }
+}

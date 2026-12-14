@@ -1,0 +1,73 @@
+//! Milestones 01 & 02 checks: composable field recipe, Lipschitz propagation under anisotropic
+//! scaling, explicit cut-face provenance, sdf.Volume & solid.Shape adapters, and 120 Hz
+//! mechanical clearance verification (both valid pocket AND intentionally undersized failure!).
+use kit.strata3d.sdf_field as sf
+use kit.strata3d.sdf
+use kit.strata3d.solid
+use kit.math.linalg as v
+use std.math
+use std.mem
+
+fn near(a: f64, b: f64, eps: f64) -> bool { return math.abs_f64(a - b) <= eps }
+
+test "M01: field recipe, cut-face provenance, anisotropic Lipschitz bound, and Volume/Shape adapters" {
+    let alloc = &mem.heap
+    var rec = sf.FieldRecipe.new(alloc); defer rec.destroy()
+
+    // Base box (mat=1) with an angled cylindrical bore (mat=2, cut_mat=7)
+    _ = rec.add(sf.FieldOp {
+        prim: sf.PrimKind.OrientedBox, combine: sf.CombineKind.Union, mat: 1,
+        p0: v.vec3(0.0, 0.0, 0.0), p1: v.vec3(2.0, 2.0, 2.0), radius: 0.05,
+    })
+    _ = rec.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut, mat: 2, cut_mat: 7,
+        p0: v.vec3(-3.0, 0.0, 0.0), p1: v.vec3(3.0, 0.0, 0.0), radius: 0.6,
+    })
+
+    // Origin is inside the cut void -> positive distance (+0.6)!
+    let s_void = rec.sample_full(v.vec3(0.0, 0.0, 0.0))
+    assert(s_void.d > 0.55)
+    // Just inside the bore wall (y = 0.601) -> cut-face material provenance = 7!
+    let s_wall = rec.sample_full(v.vec3(0.0, 0.59, 0.0))
+    assert(s_wall.mat == 7)
+    // Outer wall (y = 2.01, x = 0, z = 1.5) -> base material = 1!
+    let s_out = rec.sample_full(v.vec3(0.0, 2.01, 1.5))
+    assert(s_out.mat == 1 && s_out.d > 0.0)
+
+    // Adapters: works as engine.sdf.Volume and engine.solid.Shape!
+    let vol: sdf.Volume = &rec
+    let shp: solid.Shape = &rec
+    assert(near(vol.distance(v.vec3(0.0, 0.0, 0.0)), s_void.d, 1e-12))
+    assert(shp.sample(v.vec3(0.0, 0.59, 0.0)).slot == 7)
+
+    // Anisotropic scaling propagates conservative Lipschitz bound (> 1.0)!
+    var aniso = sf.FieldRecipe.new(alloc); defer aniso.destroy()
+    _ = aniso.add(sf.FieldOp {
+        prim: sf.PrimKind.Sphere, combine: sf.CombineKind.Union, mat: 1,
+        p0: v.vec3(0.0, 0.0, 0.0), radius: 1.0, scale: v.vec3(4.0, 1.0, 1.0),
+    })
+    assert(aniso.lipschitz_bound >= 3.99)
+}
+
+test "M02: 120 Hz extending deck + lifting lock + 2 pocket doors clearance pass and undersized failure" {
+    let alloc = &mem.heap
+    var asm_ok = sf.ClearanceAssembly {}
+    var housing = asm_ok.build_housing_recipe(alloc, 9)
+    defer housing.destroy()
+
+    // 1. Full 120 Hz stroke MUST clear housing by at least margin (~0.06m)!
+    let min_clear = asm_ok.verify_120hz(&housing)
+    assert(min_clear >= 0.05)
+
+    // 2. Supporting side wall ABOVE the deck path (x=0.0, y=1.5, z=0.0) MUST remain solid (< 0)!
+    //    (Proves we subtracted the 2-leg union, NOT the entire enclosing bounding box!)
+    assert(housing.distance(v.vec3(0.0, 1.5, 0.0)) < -0.5)
+
+    // 3. Intentionally undersized pocket (margin = -0.04m) MUST fail clearance check (< 0)!
+    var asm_bad = asm_ok
+    asm_bad.margin = v.vec3(-0.04, -0.04, -0.04)
+    var bad_housing = asm_bad.build_housing_recipe(alloc, 9)
+    defer bad_housing.destroy()
+    let bad_clear = asm_ok.verify_120hz(&bad_housing)
+    assert(bad_clear < 0.0)
+}

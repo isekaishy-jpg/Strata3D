@@ -1,0 +1,378 @@
+//! Jobs 2 terrain trial checks (opt-in path; default gameplay untouched). Run: ./jobs.ps1 checks
+//!
+//! Prints `JOBS_CHECK <name> PASS|FAIL` lines and `JOBS_MEASURE` lines; exits non-zero on any failure.
+use kit.strata3d.geometry
+use kit.strata3d.render
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_world as tw
+use kit.strata3d.terrain_sim as ts
+use kit.strata3d.jobs_terrain as jt
+use kit.jobs.pool as jp
+use kit.jobs.runtime as rtm
+use kit.math.linalg as v
+use std.atomic
+use std.fmt
+use std.hash
+use std.mem
+use std.sort
+use std.time
+
+var FAILS: i64 = 0
+
+fn check(name: str, ok_: bool) {
+    if ok_ { fmt.println("JOBS_CHECK {} PASS", name) } else { fmt.println("JOBS_CHECK {} FAIL", name); FAILS += 1 }
+}
+
+fn new_world() -> ts.TerrainWorld {
+    return ts.TerrainWorld.new(&mem.heap, tg.TerrainRecipe.breakwater_reach(&mem.heap, 104729))
+}
+
+fn mesh_hash(m: *geometry.Mesh, h: u32) -> u32 {
+    var c = hash.Crc32.new()
+    let hb = [(h & 255) as u8, ((h >> 8) & 255) as u8, ((h >> 16) & 255) as u8, ((h >> 24) & 255) as u8]
+    c.update(hb[0..4])
+    if m.vertices.len > 0 { c.update((m.vertices.ptr as *u8)[0..(m.vertices.len * sizeof(geometry.Vertex))]) }
+    if m.indices.len > 0 { c.update((m.indices.ptr as *u8)[0..(m.indices.len * 4)]) }
+    return c.finish()
+}
+
+fn chunk_hash(c: *tw.TerrainChunk) -> u32 {
+    var h = mesh_hash(&c.mesh, (c.lod as u32) * 31 + 7)
+    loop m in 0..8 { h = mesh_hash(&c.mat_meshes[m], h) }
+    return h
+}
+
+fn mask_eq(a: tw.EdgeStitchMask, b: tw.EdgeStitchMask) -> bool {
+    return a.coarser_nx == b.coarser_nx && a.coarser_px == b.coarser_px && a.coarser_nz == b.coarser_nz && a.coarser_pz == b.coarser_pz
+}
+
+// Every resident chunk equals a fresh serial build of its key, and every heightfield chunk's
+// stitch mask agrees with its resident neighbours (a crack-free set).
+fn world_consistent(w: *ts.TerrainWorld) -> bool {
+    var good = true
+    loop i in 0..w.chunks.len {
+        let ch = &w.chunks.ptr[i]
+        var fresh = tw.build_chunk_stitched(&mem.heap, &w.recipe, ch.cx, ch.cz, ch.lod, ch.revision, ch.stitch)
+        if chunk_hash(&fresh) != chunk_hash(ch) { good = false }
+        fresh.destroy()
+        if !ch.is_volumetric && !mask_eq(ch.stitch, w.compute_stitch_mask(ch.cx, ch.cz, ch.lod)) { good = false }
+    }
+    return good
+}
+
+// Same resident keys, LODs, masks and geometry
+fn worlds_equal(a: *ts.TerrainWorld, b: *ts.TerrainWorld) -> bool {
+    if a.chunks.len != b.chunks.len { return false }
+    loop i in 0..a.chunks.len {
+        let ca = &a.chunks.ptr[i]
+        let j = b.find_chunk(ca.cx, ca.cz)
+        if j < 0 { return false }
+        let cb = &b.chunks.ptr[j]
+        if ca.lod != cb.lod || !mask_eq(ca.stitch, cb.stitch) || chunk_hash(ca) != chunk_hash(cb) { return false }
+    }
+    return true
+}
+
+fn serial_settle(w: *ts.TerrainWorld, st: *ts.ChunkStreamer, focus: v.Vec3) {
+    var guard: i64 = 0
+    loop guard < 200 {
+        _ = st.step(w, focus, null)
+        if st.pending_builds == 0 { break }
+        guard += 1
+    }
+}
+
+fn cmp_i64(a: i64, b: i64) -> i64 { return if a < b { -1 as i64 } else if a > b { 1 as i64 } else { 0 as i64 } }
+
+fn pct(xs: *i64, n: i64, p: i64) -> i64 {
+    if n == 0 { return 0 }
+    sort.quicksort[i64](xs[0..n], cmp_i64)
+    let k = (n * p) / 100
+    return xs[if k >= n { n - 1 } else { k }]
+}
+
+// --- independent High work: small simulation batches throughout -------------------------
+type Sim = { pos: [2048]f64 = [0.0; 2048], vel: [2048]f64 = [0.0; 2048], busy: bool = false, done: i64 = 0, lat_max_us: i64 = 0, lat_sum_us: i64 = 0 }
+
+fn sim_step(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let s = ctx as *Sim
+    loop i in 0..2048 { s.vel[i] = s.vel[i] * 0.99 - 0.01 * s.pos[i]; s.pos[i] += s.vel[i] * 0.016 + 0.001 }
+    return 0
+}
+
+type SimTick = { sim: *Sim, t0: i64 }
+
+fn sim_tick(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let t = ctx as *SimTick
+    _ = sim_step(t.sim as *u8, x)
+    x.set_value(t.t0 as u64)
+    return 0
+}
+
+fn sim_free(ctx: *u8) { mem.free_array[SimTick](&mem.heap, ctx as *SimTick, 1) }
+
+fn sim_done(ctx: *u8, d: *rtm.Delivery) {
+    let s = ctx as *Sim
+    s.busy = false
+    if d.status != rtm.Status.Succeeded { return }
+    s.done += 1
+    let lat = (time.now_ns() - (d.value as i64)) / 1000
+    s.lat_sum_us += lat
+    if lat > s.lat_max_us { s.lat_max_us = lat }
+}
+
+fn sim_kick(rt: *rtm.Runtime, s: *Sim) {
+    if s.busy { return }
+    let t = mem.alloc_array[SimTick](&mem.heap, 1)
+    t.* = SimTick { sim: s, t0: time.now_ns() }
+    let h = rt.try_spawn(rtm.Class.High, rtm.Desc { run: sim_tick, ctx: t as *u8, cleanup: sim_free, urgency: rtm.Urgency.Urgent, deliver: sim_done, deliver_ctx: s as *u8 }) catch {
+        sim_free(t as *u8)
+        return
+    }
+    _ = rt.release(h)
+    s.busy = true
+}
+
+// Every visible chunk's material meshes have slots; no slot is shared by two chunks or sits on the
+// free list while a chunk uses it
+fn slots_sound(w: *ts.TerrainWorld) -> bool {
+    var used = mem.alloc_array[u8](&mem.heap, 65536)
+    mem.zero_bytes(used, 65536)
+    var good = true
+    loop i in 0..w.chunks.len {
+        let ch = &w.chunks.ptr[i]
+        loop m in 0..8 {
+            let sl = ch.mat_gpu_slots[m]
+            if ch.mat_meshes[m].valid() && sl < 0 { good = false }
+            if sl >= 0 {
+                if sl >= 65536 || used[sl] != 0 { good = false } else { used[sl] = 1 }
+            }
+        }
+    }
+    loop k in 0..w.free_gpu_slots.len {
+        let sl = w.free_gpu_slots.ptr[k]
+        if sl >= 0 && sl < 65536 && used[sl] == 1 { good = false }
+    }
+    mem.free_array[u8](&mem.heap, used, 65536)
+    return good
+}
+
+// GPU publication with rollback on a real (headless) Vulkan device
+fn gpu_checks(rt: *rtm.Runtime) {
+    var r = render.Renderer {}
+    if !r.resize(640, 360) || !r.select(render.Backend.Vulkan) {
+        fmt.println("JOBS_CHECK gpu_publication SKIP (no Vulkan device)")
+        r.destroy()
+        return
+    }
+    let gpu = r.gpu
+    var w = new_world()
+    jt.attach_runtime(&w, rt)
+    var at = jt.AsyncTerrain.new(rt, jt.AsyncConfig {})
+    at.gpu = gpu
+    let f0 = v.vec3(10.0, 0.0, 20.0)
+    let ok0 = at.settle(&w, f0, 20000)
+    check("gpu_publication_settles_with_fresh_slots", ok0 && at.stats.gpu_published > 0 && at.stats.gpu_rollbacks == 0 && slots_sound(&w))
+    // two failed uploads half-way through a batch: rolled back, old tiles kept, then retried
+    at.cfg.fail_gpu_next = 2
+    var sound_each_frame = true
+    let f1 = v.vec3(-60.0, 0.0, -40.0)
+    let deadline = time.now_ns() + 20000 * 1000000
+    var settled = false
+    loop time.now_ns() < deadline {
+        _ = rt.wait_owner_work(2)
+        let pending = at.frame(&w, f1)
+        if !slots_sound(&w) { sound_each_frame = false }
+        if pending == 0 && at.inflight == 0 { settled = true; break }
+    }
+    fmt.println("JOBS_MEASURE gpu published_batches={} rollbacks={} slots_allocated={} free_slots={}", at.stats.gpu_published, at.stats.gpu_rollbacks, w.total_gpu_slots_allocated, w.free_gpu_slots.len)
+    check("gpu_rollback_keeps_old_tiles_and_releases_new_slots", at.stats.gpu_rollbacks == 2 && sound_each_frame)
+    check("gpu_rollback_retried_to_a_consistent_world", settled && world_consistent(&w) && slots_sound(&w))
+    // the GPU world stays bounded: slots are recycled, not leaked, across a long move
+    let alloc_before = w.total_gpu_slots_allocated
+    _ = at.settle(&w, v.vec3(100.0, 0.0, 100.0), 20000)
+    _ = at.settle(&w, f0, 20000)
+    check("gpu_slots_recycled", w.total_gpu_slots_allocated <= alloc_before + 200 && slots_sound(&w))
+    // shut the builds down before the device goes
+    loop at.inflight > 0 { _ = rt.wait_owner_work(2); _ = rt.pump(64, 0) catch { panic("pump") } }
+    at.destroy()
+    jt.detach_runtime(&w)
+    w.destroy()
+    r.destroy()
+}
+
+fn new_rt() -> *rtm.Runtime {
+    return rtm.Runtime.create(&mem.heap, rtm.Config { budget: jp.default_workers(), max_owner_backlog: 256 }) catch { panic("runtime") }
+}
+
+up fn main() -> i64 {
+    let nw = jp.default_workers()
+    // 1. Parity: the 36-chunk region and a promoting edit. Each executor exists alone while it is
+    //    measured (one worker budget at a time): serial; the legacy pool (nw workers); the
+    //    runtime's default split (Mid gets its share); a runtime giving all nw workers to Mid.
+    var region_us = [0 as i64; 4]
+    var edit_us = [0 as i64; 4]
+    var hashes = [0 as u32; 4]
+    loop mode in 0..4 {
+        var w = new_world()
+        var pool: ?*jp.Pool = null
+        var prt: ?*rtm.Runtime = null
+        if mode == 1 { pool = jp.Pool.new(&mem.heap, nw); w.pool = pool }
+        if mode == 2 { prt = rtm.Runtime.create(&mem.heap, rtm.Config { budget: nw }) catch { panic("runtime") } }
+        if mode == 3 {
+            prt = rtm.Runtime.create(&mem.heap, rtm.Config { budget: nw, high: rtm.ClassConfig { workers: 0 }, mid: rtm.ClassConfig { workers: nw }, low: rtm.ClassConfig { workers: 0 } }) catch { panic("runtime") }
+        }
+        let pr = prt
+        if pr != null { jt.attach_runtime(&w, pr) }
+        let t0 = time.now_ns()
+        w.build_region(-3, 2, -3, 2, v.vec3(0.0, 0.0, 70.0), false)
+        region_us[mode] = (time.now_ns() - t0) / 1000
+        var mh: i32 = -1
+        let hy = w.recipe.eval_height(-70.0, -70.0, &mh)
+        let t1 = time.now_ns()
+        _ = w.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-70.0, hy, -70.0), radius: 3.0 }, null)
+        edit_us[mode] = (time.now_ns() - t1) / 1000
+        var h: u32 = 0
+        loop cz in -3..3 { loop cx in -3..3 { let i = w.find_chunk(cx as i32, cz as i32); if i >= 0 { h = h ^ (chunk_hash(&w.chunks.ptr[i]) + (i as u32)) } } }
+        hashes[mode] = h
+        w.pool = null
+        jt.detach_runtime(&w)
+        w.destroy()
+        if pool != null { pool.destroy() }
+        if pr != null { _ = pr.destroy() }
+    }
+    fmt.println("JOBS_MEASURE region36_us serial={} pool({})={} runtime(default split)={} runtime(mid={})={}", region_us[0], nw, region_us[1], region_us[2], nw, region_us[3])
+    fmt.println("JOBS_MEASURE promoting_edit_us serial={} pool={} runtime(default split)={} runtime(mid={})={}", edit_us[0], edit_us[1], edit_us[2], nw, edit_us[3])
+    check("parity_region_and_edit_geometry", hashes[0] == hashes[1] && hashes[0] == hashes[2] && hashes[0] == hashes[3])
+
+    let rt = new_rt()
+    let e = rt.effective()
+    fmt.println("JOBS_MEASURE runtime workers high={} mid={} low={}", e.workers[0], e.workers[1], e.workers[2])
+
+    // 2. Cold start: async settle equals the serial ChunkStreamer at the same focus
+    let focus0 = v.vec3(10.0, 0.0, 20.0)
+    var ws = new_world()
+    var st = ts.ChunkStreamer { view_radius_chunks: 2, max_resident: 25, max_builds_per_frame: 100 }
+    serial_settle(&ws, &st, focus0)
+    var wa = new_world()
+    jt.attach_runtime(&wa, rt)
+    var at = jt.AsyncTerrain.new(rt, jt.AsyncConfig {})
+    let settled0 = at.settle(&wa, focus0, 20000)
+    check("cold_start_settles", settled0)
+    check("cold_start_equals_serial_streamer", worlds_equal(&wa, &ws))
+    check("cold_start_consistent", world_consistent(&wa))
+
+    // 3. The 280 m flight with independent High simulation batches throughout
+    var sim = Sim {}
+    var frame_us = mem.alloc_array[i64](&mem.heap, 400)
+    var nf: i64 = 0
+    let c0 = at.stats.committed_chunks
+    loop k in 0..280 {
+        let focus = v.vec3(-140.0 + (k as f64), 0.0, 20.0)
+        let t = time.now_ns()
+        sim_kick(rt, &sim)
+        _ = at.frame(&wa, focus)
+        frame_us[nf] = (time.now_ns() - t) / 1000
+        nf += 1
+        _ = rt.wait_owner_work(1) // stands in for the rest of the frame
+    }
+    let during = at.stats.committed_chunks - c0
+    let fp95 = pct(frame_us, nf, 95)
+    let fmax = frame_us[nf - 1]
+    let flight_end = v.vec3(139.0, 0.0, 20.0)
+    let settled1 = at.settle(&wa, flight_end, 20000)
+    loop sim.busy { _ = rt.wait_owner_work(2); _ = rt.pump(16, 0) catch { panic("pump") } }
+    fmt.println("JOBS_MEASURE flight async owner_frame_us p95={} max={} | chunks committed during flight={} | sim batches={} avg_lat_us={} max_lat_us={}", fp95, fmax, during, sim.done, sim.lat_sum_us / (if sim.done > 0 { sim.done } else { 1 as i64 }), sim.lat_max_us)
+    check("flight_progress_while_flying", during > 0)
+    check("flight_settles", settled1)
+    check("flight_settled_consistent", world_consistent(&wa))
+    // results share the owner's per-frame pump limit with terrain commits, so not every frame
+    check("high_sim_ran_throughout", sim.done * 3 >= nf)
+    // the same flight on the synchronous streamer (runtime parity adapter), for comparison
+    var wsync = new_world()
+    jt.attach_runtime(&wsync, rt)
+    var st2 = ts.ChunkStreamer { view_radius_chunks: 2, max_resident: 25, max_builds_per_frame: 2 }
+    serial_settle(&wsync, &st2, v.vec3(-140.0, 0.0, 20.0))
+    nf = 0
+    loop k in 0..280 {
+        let t = time.now_ns()
+        _ = st2.step(&wsync, v.vec3(-140.0 + (k as f64), 0.0, 20.0), null)
+        frame_us[nf] = (time.now_ns() - t) / 1000
+        nf += 1
+    }
+    let sp95 = pct(frame_us, nf, 95)
+    fmt.println("JOBS_MEASURE flight sync_streamer(step, 2 builds/frame) frame_us p95={} max={}", sp95, frame_us[nf - 1])
+    jt.detach_runtime(&wsync)
+    wsync.destroy()
+
+    // 4. A far result finishing after newer near requests: rejected, never overwrites
+    var wf = new_world()
+    jt.attach_runtime(&wf, rt)
+    var af = jt.AsyncTerrain.new(rt, jt.AsyncConfig { slow_cx: 4, slow_cz: 0, slow_ms: 250 })
+    _ = af.frame(&wf, v.vec3(70.0, 0.0, 20.0))   // (4, 0) is in this window, and slow
+    loop k in 0..5 { _ = rt.wait_owner_work(2); _ = af.frame(&wf, v.vec3(70.0, 0.0, 20.0)) }
+    let far_focus = v.vec3(-120.0, 0.0, 20.0)        // (4, 0) leaves the window; near work proceeds
+    let settled2 = af.settle(&wf, far_focus, 20000)
+    fmt.println("JOBS_MEASURE far_after_near stale={} commits_before_stale={}", af.stats.rejected_stale, af.stats.stale_after_commits)
+    check("far_after_near_rejected_stale", af.stats.rejected_stale >= 1 && af.stats.stale_after_commits >= 1)
+    check("far_after_near_settled_consistent", settled2 && world_consistent(&wf) && wf.find_chunk(4, 0) < 0)
+    af.destroy()
+
+    // 5. Repeated reversals across a seam
+    loop k in 0..30 {
+        let x = if k % 2 == 0 { 31.0 } else { 33.5 }
+        loop f in 0..3 { _ = af.frame(&wf, v.vec3(x + 64.0, 0.0, 20.0)); _ = rt.wait_owner_work(1) }
+    }
+    let settled3 = af.settle(&wf, v.vec3(97.5, 0.0, 20.0), 20000)
+    check("seam_reversals_settled_consistent", settled3 && world_consistent(&wf))
+
+    // 6. An edit promoting a tile to volume while batches are in flight
+    var mh2: i32 = -1
+    let hy2 = wf.recipe.eval_height(90.0, 20.0, &mh2)
+    _ = af.frame(&wf, v.vec3(60.0, 0.0, 20.0))
+    let rev0 = wf.world_rev
+    _ = wf.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(90.0, hy2, 20.0), radius: 3.0 }, null)
+    let settled4 = af.settle(&wf, v.vec3(60.0, 0.0, 20.0), 20000)
+    let ei = wf.find_chunk(tw.world_to_chunk(90.0, wf.recipe.chunk_size), tw.world_to_chunk(20.0, wf.recipe.chunk_size))
+    check("edit_during_streaming_settled_consistent", settled4 && wf.world_rev > rev0 && world_consistent(&wf))
+    check("edit_promoted_tile_volumetric", ei >= 0 && wf.chunks.ptr[ei].is_volumetric)
+
+    // 7. Simulated failed publication: resources released, then retried
+    af.cfg.fail_publish_next = 3
+    let fp0 = af.stats.failed_publish
+    let settled5 = af.settle(&wf, v.vec3(-60.0, 0.0, -40.0), 20000)
+    check("failed_publication_retried", settled5 && af.stats.failed_publish - fp0 == 3 && world_consistent(&wf))
+    check("no_chunk_leaked_after_failures", atomic.load[i64](&jt.LIVE_CHUNKS, atomic.Order.Acquire) == 0)
+    fmt.println("JOBS_MEASURE async stats batches={} builds={} committed={} stale={} seam={} failed={} publish_failures={} evicted={}", af.stats.batches, af.stats.builds, af.stats.committed_batches, af.stats.rejected_stale, af.stats.rejected_seam, af.stats.rejected_failed, af.stats.failed_publish, af.stats.evicted)
+
+    // 8. Collision on the async-built world (read on the owner, from a coherent committed set)
+    var tm = wf.build_collision_mesh(&mem.heap)
+    let hit = ts.raycast_trimesh(&tm, v.vec3(-60.0, 200.0, -40.0), v.vec3(0.0, -1.0, 0.0), 400.0)
+    check("collision_on_async_world", hit.hit)
+    tm.free()
+
+    // 8b. GPU publication with rollback (real headless Vulkan; SKIP without a device)
+    gpu_checks(rt)
+
+    // 9. Shutdown under load: batches in flight, then shutdown(CancelPending)
+    _ = at.frame(&wa, v.vec3(-100.0, 0.0, -100.0)) // a big jump: many builds start
+    _ = af.frame(&wf, v.vec3(100.0, 0.0, 100.0))
+    let inflight_at_shutdown = at.inflight + af.inflight
+    let rep = rt.shutdown(10000, rtm.ShutdownMode.CancelPending) catch { panic("shutdown") }
+    fmt.println("JOBS_MEASURE shutdown_under_load inflight_batches={} complete={} elapsed_us={}", inflight_at_shutdown, rep.complete, rep.elapsed_ns / 1000)
+    check("shutdown_under_load_complete", rep.complete && inflight_at_shutdown > 0 && at.inflight == 0 && af.inflight == 0)
+    at.destroy()
+    af.destroy()
+    check("no_chunks_or_snapshots_leaked", atomic.load[i64](&jt.LIVE_CHUNKS, atomic.Order.Acquire) == 0 && atomic.load[i64](&jt.LIVE_SNAPS, atomic.Order.Acquire) == 0)
+    check("worlds_still_consistent_after_shutdown", world_consistent(&wa) && world_consistent(&wf))
+    jt.detach_runtime(&wa)
+    jt.detach_runtime(&wf)
+    check("runtime_destroyed", rt.destroy())
+    mem.free_array[i64](&mem.heap, frame_us, 400)
+    ws.destroy()
+    wa.destroy()
+    wf.destroy()
+    if FAILS > 0 { fmt.println("JOBS_CHECKS {} failed", FAILS); return 1 }
+    fmt.println("JOBS_CHECKS all passed")
+    return 0
+}

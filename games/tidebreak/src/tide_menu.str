@@ -1,0 +1,120 @@
+//! Live pause screen. Session owns layout, text and hit testing.
+//! Host changes are applied by the game when an action is drained.
+use kit.ui.runtime
+use kit.ui.input
+use kit.ui.layout
+use kit.ui.template
+use kit.ui.window_adapter
+use kit.window.run
+use std.mem
+use std.str as strings
+
+let XML = r#"<Column class="menu">
+    <Button id="resume" class="primary" action="resume" text="Resume"/>
+    <Button id="display" class="option" action="display">
+        <Label class="name" text="Display"/><Label class="value" text="{display}"/>
+    </Button>
+    <Button id="sync" class="option" action="sync">
+        <Label class="name" text="Vertical sync"/><Label class="value" text="{sync}"/>
+    </Button>
+    <Button id="sound" class="option" action="sound">
+        <Label class="name" text="Game audio"/><Label class="value" text="{sound}"/>
+    </Button>
+    <Button id="look" class="option" action="look">
+        <Label class="name" text="Look speed"/><Label class="value" text="{look}"/>
+    </Button>
+    <Button id="bind" class="option" action="bind">
+        <Label class="name" text="Interact key"/><Label class="value" text="{bind}"/>
+    </Button>
+    <Button id="restart" class="action" action="restart" text="{restart}"/>
+    <Button id="quit" class="action" action="quit" text="{quit}"/>
+</Column>"#
+
+let CSS = r#"
+.menu { display: flex; flex-direction: column; gap: 4px; }
+Button { height: 42px; width: 300px; padding: 10px; background: #173540; color: #f3f8f7; font-size: 16px; font-weight: 600; }
+.option { display: flex; flex-direction: row; align-items: center; }
+.name { width: 166px; height: 23px; color: #e0ebee; font-size: 16px; }
+.value { width: 110px; height: 23px; color: #82e8cb; font-size: 16px; font-weight: 600; }
+.primary { background: #ffc258; color: #0c202c; font-weight: 700; }
+Button:focus { background: #325568; }
+Button:hover { background: #416579; }
+Button:pressed { background: #204454; }
+.primary:focus { background: #ffc258; }
+.primary:hover { background: #ffdb93; }
+.primary:pressed { background: #eaa340; }
+"#
+
+up type Action = | None | Resume | Display | Sync | Sound | Restart | Quit
+
+up type Menu = {
+    session: runtime.Session = runtime.Session.new(&mem.heap,7),
+    data: template.DataStore = template.DataStore.new(&mem.heap),
+    open: bool = false, recapture: bool = false,
+    pending: Action = Action.None,
+    speed: i32 = 1, alt_key: bool = false,
+}
+
+up fn Menu.free(m: *Menu) { m.session.free() m.data.free() }
+
+up fn Menu.sensitivity(m: *Menu) -> f64 {
+    return if m.speed == 0 { 0.0014 } else if m.speed == 2 { 0.00365 } else { 0.00235 }
+}
+
+up fn Menu.sync(m: *Menu,fullscreen: bool,vsync: bool,muted: bool) -> bool {
+    m.data.set_str("display",if fullscreen { "Fullscreen" } else { "Windowed" })
+    m.data.set_str("sync",if vsync { "On" } else { "Off" })
+    m.data.set_str("sound",if muted { "Muted" } else { "On" })
+    m.data.set_str("look",if m.speed == 0 { "Slow" } else if m.speed == 2 { "Fast" } else { "Normal" })
+    m.data.set_str("bind",if m.alt_key { "F" } else { "E" })
+    m.data.set_str("restart",if m.pending == Action.Restart { "Confirm restart" } else { "Restart relay" })
+    m.data.set_str("quit",if m.pending == Action.Quit { "Confirm exit" } else { "Quit to desktop" })
+    if !m.session.loaded {
+        m.session.load(XML,CSS,template.HostResolver {},&m.data) catch { return false }
+    }
+    m.session.sync_data(&m.data)
+    return true
+}
+
+up fn Menu.show(m: *Menu,grabbed: bool,fullscreen: bool,vsync: bool,muted: bool) -> bool {
+    m.pending = Action.None
+    if !m.sync(fullscreen,vsync,muted) { return false }
+    m.recapture = grabbed
+    m.session.router.focused = runtime.hash_widget_id("resume",0)
+    m.session.dispatch(input.InputEvent { kind:input.InputKind.FocusLost })
+    m.open = true
+    return true
+}
+
+up fn Menu.route(m: *Menu,ev: run.Event) -> Action {
+    let e = window_adapter.from_window_event(ev,0,0)
+    if e == null || e.button != 0 { return Action.None }
+    if e.kind == input.InputKind.Cancel {
+        if m.pending == Action.None { return Action.Resume }
+        m.pending = Action.None
+        return Action.None
+    }
+    if e.kind == input.InputKind.FocusLost { m.pending = Action.None }
+    m.session.dispatch(e)
+    let events = m.session.actions()
+    if events.len == 0 { return Action.None }
+    let name = events[0].action
+    m.session.clear_actions()
+    let pending = m.pending
+    m.pending = Action.None
+    if strings.eq(name,"resume") { return Action.Resume }
+    if strings.eq(name,"display") { return Action.Display }
+    if strings.eq(name,"sync") { return Action.Sync }
+    if strings.eq(name,"sound") { return Action.Sound }
+    if strings.eq(name,"bind") { m.alt_key = !m.alt_key }
+    if strings.eq(name,"look") { m.speed = (m.speed+1)%3 }
+    if strings.eq(name,"restart") {
+        if pending == Action.Restart { return pending }
+        m.pending = Action.Restart
+    }
+    if strings.eq(name,"quit") {
+        if pending == Action.Quit { return pending }
+        m.pending = Action.Quit
+    }
+    return Action.None
+}

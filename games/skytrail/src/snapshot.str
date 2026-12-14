@@ -1,0 +1,37 @@
+use kit.strata3d.render
+use game
+use std.mem
+use std.fs
+use kit.media.png
+
+fn save(path: str, page: i64) -> i64 {
+    var r = render.Renderer {}
+    if !r.resize(800, 450) { return 1 }
+    defer r.destroy()
+    var g = game.Skytrail {}
+    if page != 0 { g.options() }
+    g.panel.window_tab = page == 2
+    g.win.size = 1280
+    g.draw(&r)
+    var arena = mem.Arena.pages(16777216)
+    defer arena.destroy()
+    let count = 800 * 450
+    let rgb = mem.alloc_array[u8](&arena, count * 3)
+    let pixels = r.color.pixels.data_of()
+    loop i in 0..count {
+        rgb[3*i] = (pixels[i] >> 16) as u8
+        rgb[3*i+1] = (pixels[i] >> 8) as u8
+        rgb[3*i+2] = pixels[i] as u8
+    }
+    let bytes = png.encode_rgb(800, 450, rgb[0..(count*3)], &arena) catch { return 2 }
+    let written = fs.write_file(path, bytes) catch { return 3 }
+    return if written == bytes.len { 0 } else { 4 }
+}
+
+up fn main() -> i64 {
+    let code = save("docs/skytrail.png", 0)
+    if code != 0 { return code }
+    let settings = save("docs/settings.png", 1)
+    if settings != 0 { return settings }
+    return save("docs/window.png", 2)
+}

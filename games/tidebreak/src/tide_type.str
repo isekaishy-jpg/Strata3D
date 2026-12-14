@@ -1,0 +1,47 @@
+//! The same packed curves drive the display and the depth-tested station names.
+use kit.strata3d.outlines
+use kit.text.label
+use kit.text.font
+use kit.text.slug
+use kit.text.slug_gdi
+use kit.vector.path
+use kit.vector.svg_path
+use kit.ui.draw as ui
+use std.mem
+
+up let BOLT: u64 = 7100
+up let DIAMOND: u64 = 7101
+up let TITLE: str = "Paused"
+
+up fn prepare(book: *outlines.Book) -> bool {
+    var p = path.Path.new(&mem.heap)
+    defer p.free()
+    var o = slug.GlyphOutline.new(&mem.heap)
+    defer o.free()
+    svg_path.parse("M16 2 H24 L17 13 H26 L9 30 L14 18 H6 Z",&p) catch { return false }
+    slug.GlyphOutline.from_path(&p,path.Affine.identity(),BOLT,&o)
+    if !book.add(&o,0.0,0.0,32.0,32.0) { return false }
+    p.clear()
+    // Slug uses nonzero winding. Reverse the inner contour of the diamond.
+    svg_path.parse("M16 2 L30 16 L16 30 L2 16 Z M16 6 L6 16 L16 26 L26 16 Z",&p) catch { return false }
+    if !p.circle(16.0,16.0,3.0) { return false }
+    slug.GlyphOutline.from_path(&p,path.Affine.identity(),DIAMOND,&o)
+    if !book.add(&o,0.0,0.0,32.0,32.0) { return false }
+    var ctx = label.Context.new(&mem.heap)
+    defer ctx.free()
+    if !ctx.init() { return false }
+    book.display_face = font.Spec { family:"Segoe UI",size:128.0,weight:700 }
+    let face = ctx.face(book.display_face,1.0)
+    if face == null { return false }
+    let characters = "Paused01237POWERLIFTSEAG"
+    loop i in 0..characters.len {
+        let code = characters[i] as u32
+        let key = 7200 as u64+code as u64
+        if book.find(key as ui.ImageId) != null { continue }
+        let index = face.glyph_index(ctx.dc,code)
+        if index == null || !slug_gdi.extract_glyph(ctx.dc,face,index,key,&o,&mem.heap) { return false }
+        if !book.add(&o,-0.125,-1.0,1.25,1.25) { return false }
+        book.shapes.ptr[book.shapes.len-1].font_index = index
+    }
+    return true
+}

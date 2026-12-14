@@ -1,0 +1,111 @@
+//! One shared text context and atlas per overlay. The caller supplies stable label
+//! indices so a changing prompt never evicts an unrelated caption's layout.
+use kit.ui.draw
+use outlines
+use std.math
+use kit.ui.controls as ctl
+use kit.text.atlas
+use kit.text.font
+use kit.text.label
+use std.mem
+use std.vec
+
+up type Layer = {
+    list: draw.DrawList,
+    ctx: label.Context,
+    pages: atlas.Atlas,
+    labels: vec.Vec[label.Label],
+    width: i32 = 0, height: i32 = 0,
+    ready: bool = false,
+}
+
+up fn Layer.new() -> Layer {
+    return Layer { list:draw.DrawList.new(&mem.heap),ctx:label.Context.new(&mem.heap),
+        pages:atlas.Atlas.new(&mem.heap),labels:vec.Vec.new[label.Label](&mem.heap) }
+}
+
+up fn Layer.free(l: *Layer) {
+    loop i in 0..l.labels.len { l.labels.ptr[i].free() }
+    l.labels.free()
+    l.list.free()
+    l.pages.free()
+    l.ctx.free()
+}
+
+up fn Layer.begin(l: *Layer,w: i32,h: i32,scale: f64,slots: i64) -> bool {
+    if !l.ready {
+        if slots < 1 || !l.ctx.init() || !l.pages.init(512,512,4) { return false }
+        l.labels.reserve(slots)
+        loop i in 0..slots { l.labels.push(label.Label.new(&mem.heap)) }
+        l.ready = true
+    }
+    if slots != l.labels.len || w <= 0 || h <= 0 || !l.list.begin(w,h,scale) { return false }
+    l.width = (w as f64/scale) as i32
+    l.height = (h as f64/scale) as i32
+    return l.pages.begin_frame()
+}
+
+up fn Layer.measure(l: *Layer,slot: i64,text: str,spec: font.Spec) -> ?label.Metrics {
+    if slot < 0 || slot >= l.labels.len { return null }
+    let item = &l.labels.ptr[slot]
+    item.set_text(text)
+    item.set_style(label.Style { font:spec,scale:l.list.scale })
+    return item.measure(&l.ctx,label.Constraints {})
+}
+
+// The text kit emits physical pixel quads. Only the logical origin is scaled here.
+up fn Layer.paint(l: *Layer,slot: i64,x: i32,y: i32,rgb: u32) -> bool {
+    if slot < 0 || slot >= l.labels.len { return false }
+    let item = &l.labels.ptr[slot]
+    let c = l.list.current_clip()
+    let clip = atlas.Rect { left:c.left,top:c.top,right:c.right,bottom:c.bottom }
+    if !item.prepare(&l.ctx,&l.pages,label.Constraints {},ctl.px(x,l.list.scale),ctl.px(y,l.list.scale),clip,rgb,255) { return false }
+    l.list.push_text_quads(0,0,item.quads())
+    return true
+}
+
+// Preflight the entire shaped label before emitting. A missing glyph,
+// fallback face or small em size sends the complete label to the A8 path.
+fn covered(item: *label.Label,book: *outlines.Book) -> bool {
+    let p = &item.ink
+    loop i in 0..p.count {
+        let line = &p.rows_of()[i].line
+        loop j in 0..line.count as i64 {
+            let run = &line.of()[j]
+            let f = run.face
+            if f == null || f.em < 32.0 { return false }
+            loop k in 0..run.count as i64 {
+                if book.letter(f,run.glyphs_of()[k].index) == null { return false }
+            }
+        }
+    }
+    return true
+}
+
+// Like paint(), with optional analytical rendering for large measured labels.
+up fn Layer.paint_auto(l: *Layer,book: *outlines.Book,slot: i64,x: i32,y: i32,rgb: u32) -> bool {
+    if slot < 0 || slot >= l.labels.len { return false }
+    let item = &l.labels.ptr[slot]
+    if !item.shaped || !covered(item,book) { return l.paint(slot,x,y,rgb) }
+    let p = &item.ink
+    loop i in 0..p.count {
+        let row = &p.rows_of()[i]
+        let line = &row.line
+        loop j in 0..line.count as i64 {
+            let run = &line.of()[j]
+            let f = run.face
+            if f == null { return false }
+            loop k in 0..run.count as i64 {
+                let g = &run.glyphs_of()[k]
+                let shape = book.letter(f,g.index)
+                if shape == null { return false }
+                let left = ctl.px(x,l.list.scale)+row.x+g.x+math.round(shape.left as f64*f.em) as i32
+                let top = ctl.px(y,l.list.scale)+row.y+g.baseline+math.round(shape.top as f64*f.em) as i32
+                let r = draw.px_rect(left,top,left+math.round(shape.width as f64*f.em) as i32,
+                    top+math.round(shape.height as f64*f.em) as i32)
+                if !outlines.draw(&l.list,shape.info.glyph_id,r,draw.color(rgb,255)) { return false }
+            }
+        }
+    }
+    return true
+}

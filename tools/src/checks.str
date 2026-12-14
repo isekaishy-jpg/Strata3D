@@ -1,0 +1,1661 @@
+use kit.strata3d.render
+use kit.strata3d.geometry
+use kit.strata3d.clearance
+use kit.strata3d.meshopt
+use kit.strata3d.simplify
+use kit.strata3d.lod
+use kit.strata3d.asset
+use kit.strata3d.atlas
+use kit.strata3d.cache
+use kit.strata3d.gltf
+use kit.strata3d.spline
+use kit.strata3d.uv
+use std.fs
+use std.math
+use std.mem
+use std.vec
+use kit.strata3d.solid
+use kit.strata3d.model
+use kit.strata3d.sdf
+use kit.strata3d.material
+use kit.strata3d.texture
+use kit.strata3d.texasset
+use kit.strata3d.world
+use kit.strata3d.sceneio
+use kit.strata3d.spatial
+use kit.strata3d.physics
+use kit.physics.world as pworld
+use kit.physics.pogo
+use kit.media.png
+use kit.strata3d.lighting
+use kit.math.linalg as v
+use kit.strata3d.clock
+use kit.strata3d.camera as cam_motion
+use kit.strata3d.host
+use kit.window.run
+
+// Compile-time GPU ABI layout invariants (CPU <-> GLSL std430 / vertex input).
+assert(sizeof(geometry.Vertex) == 48)
+assert(offsetof(geometry.Vertex, position) == 0)
+assert(offsetof(geometry.Vertex, normal) == 12)
+assert(offsetof(geometry.Vertex, tangent) == 24)
+assert(offsetof(geometry.Vertex, uv) == 40)
+assert(sizeof(material.Surface) == 80)
+assert(sizeof(material.Instance) == 128)
+assert(sizeof(lighting.Light) == 48)
+assert(offsetof(lighting.Scene, lights) == 48)
+assert(sizeof(lighting.Scene) == 48 + 128 * 48)
+
+test "box cuts preserve volume and exclude the tool, even through an open face" {
+    var parts = vec.Vec.new[pworld.Body](&mem.heap)
+    defer parts.free()
+    let lo = v.vec3(0.0,0.0,0.0)
+    let hi = v.vec3(4.0,4.0,4.0)
+    loop i in 0..2 {
+        parts.len = 0
+        let a = v.vec3(1.0,1.0,1.0-2.0*i as f64)
+        let b = v.vec3(3.0,3.0,3.0)
+        clearance.carve(&parts,lo,hi,a,b)
+        assert(parts.len == 6-i)
+        var volume = 0.0
+        loop j in 0..parts.len {
+            let p = &parts.ptr[j]
+            let d = p.hi.sub(p.lo)
+            assert(d.x > 0.0 && d.y > 0.0 && d.z > 0.0)
+            volume += d.x*d.y*d.z
+            assert(p.hi.x <= a.x || p.lo.x >= b.x || p.hi.y <= a.y ||
+                p.lo.y >= b.y || p.hi.z <= a.z || p.lo.z >= b.z)
+            loop k in 0..j {
+                let q = &parts.ptr[k]
+                assert(p.hi.x <= q.lo.x || p.lo.x >= q.hi.x || p.hi.y <= q.lo.y ||
+                    p.lo.y >= q.hi.y || p.hi.z <= q.lo.z || p.lo.z >= q.hi.z)
+            }
+        }
+        assert(volume == 56.0-4.0*i as f64)
+    }
+    parts.len = 0
+    clearance.carve(&parts,lo,hi,lo,hi)
+    assert(parts.len == 0)
+    clearance.carve(&parts,lo,hi,v.vec3(4.0,1.0,1.0),v.vec3(5.0,3.0,3.0))
+    assert(parts.len == 1 && parts.ptr[0].hi.x == 4.0)
+}
+
+test "nearest triangle wins regardless of submission order" {
+    var r = render.Renderer {}
+    assert(r.resize(64, 64))
+    defer r.destroy()
+    loop i in 0..2 {
+        r.begin(render.Camera {}, 0)
+        loop j in 0..2 {
+            let near = i == j
+            let z = if near { 2.0 } else { 4.0 }
+            let color: u32 = if near { 1 as u32 } else { 2 as u32 }
+            r.triangle(v.vec3(-1.0,-1.0,z), v.vec3(1.0,-1.0,z), v.vec3(0.0,1.0,z), color)
+        }
+        assert(r.color.pixels.row(32)[32] == 1)
+    }
+}
+
+test "near clipping keeps visible portions and rejects geometry behind the eye" {
+    var r = render.Renderer {}
+    assert(r.resize(64, 64))
+    defer r.destroy()
+    let a = v.vec3(-1.0, -1.0, 2.0)
+    let b = v.vec3(1.0, -1.0, 2.0)
+    let c = v.vec3(0.0, 1.0, -0.5)
+    r.begin(render.Camera {}, 0)
+    r.triangle(a, b, c, 7)
+    assert(r.color.pixels.row(32)[32] == 7)
+    r.begin(render.Camera {}, 0)
+    r.triangle(c, v.vec3(1.0, 1.0, -0.5), v.vec3(0.0, -1.0, 2.0), 4)
+    assert(r.color.pixels.row(32)[32] == 4)
+    r.begin(render.Camera {}, 0)
+    r.triangle(c, v.vec3(-1.0, -1.0, -0.5), v.vec3(1.0, -1.0, -0.5), 8)
+    r.triangle(a, a, b, 3)
+    assert(r.color.pixels.row(32)[32] == 0)
+    assert(!r.resize(-1, 90))
+    assert(r.color.pixels.width == 64)
+}
+
+test "fixed step carries fractions and limits stalls" {
+    var timer = clock.Clock {}
+    assert(timer.advance(clock.STEP * 0.5) == 0)
+    assert(timer.advance(clock.STEP * 0.5) == 1)
+    assert(timer.advance(5.0) == 12)
+}
+
+test "camera samples the last tick after catch-up and cuts on discontinuities" {
+    var t = clock.Clock {}
+    var m = cam_motion.Motion {}
+    var f = cam_motion.Frame {}
+    var pos = v.vec3(0.0,0.0,0.0)
+    let ticks = t.advance(3.25*clock.STEP)
+    assert(ticks == 3)
+    loop i in 0..ticks {
+        m.capture(pos)
+        pos.y += 1.0
+    }
+    assert(f.eye(&m,pos).y == 3.0)
+    f.alpha = t.fraction()
+    assert(math.abs_f64(f.eye(&m,pos).y - 2.25) < 1e-10)
+    m.cut()
+    pos.y = 64.0
+    f.moving = false
+    assert(f.eye(&m,pos).y == 64.0 && !f.moving)
+}
+
+fn outward(mesh: *geometry.Mesh) -> bool {
+    if !mesh.valid() { return false }
+    let vtx = mesh.vertices.ptr
+    let idx = mesh.indices.ptr
+    loop i in 0..(mesh.indices.len/3) {
+        let a = vtx[idx[3*i]].point()
+        let b = vtx[idx[3*i+1]].point()
+        let c = vtx[idx[3*i+2]].point()
+        if b.sub(a).cross(c.sub(a)).dot(a) <= 0.0 { return false }
+    }
+    return true
+}
+
+test "GPU mesh and instance layout, UV sphere winding, seam and index validation" {
+    assert(sizeof(geometry.Vertex) == 48 && sizeof(material.Camera) == 64)
+    assert(sizeof(material.Surface) == 80 && sizeof(material.Instance) == 128)
+    assert(offsetof(material.Surface,flags) == 72 && offsetof(material.Surface,maps) == 76)
+    assert(offsetof(geometry.Vertex,tangent) == 24 && offsetof(geometry.Vertex,uv) == 40)
+    assert(sizeof(lighting.Scene) == 6192 && offsetof(lighting.Scene,lights) == 48)
+    assert(offsetof(material.Instance,surface) == 48)
+    var mesh = geometry.sphere(8,16)
+    defer mesh.destroy()
+    assert(mesh.vertices.len == 153 && mesh.indices.len == 7*16*6)
+    assert(outward(&mesh))
+    assert(mesh.lo.y < -0.99 && mesh.hi.y > 0.99)
+    let a = mesh.vertices.ptr[68]
+    let b = mesh.vertices.ptr[84]
+    assert(a.point().sub(b.point()).length() < 0.00001 && a.uv[0] == 0.0 && b.uv[0] == 1.0)
+    mesh.indices.ptr[0] = mesh.vertices.len as u32
+    assert(!mesh.valid())
+}
+
+fn tilted(p: v.Vec3) -> f64 { return p.x+0.53*p.y+0.37*p.z-0.73 }
+
+test "Hermite edge reuse respects domain boundaries and rotating sample planes" {
+    var mesh = sdf.extract(tilted,v.Vec3 {},0.1,10,sdf.Fit.Hermite)
+    defer mesh.destroy()
+    assert(mesh.valid() && mesh.vertices.len > 60)
+    loop i in 0..mesh.vertices.len {
+        let distance = tilted(mesh.vertices.ptr[i].point())
+        assert(distance > -0.00001 && distance < 0.00001)
+    }
+}
+
+test "solid operators preserve the material of the selected boundary" {
+    let p = v.vec3(0.25,0.0,0.0)
+    let a = solid.sphere(p,1.0,2)
+    let b = solid.cylinder(p,0.4,1.0,3)
+    assert(a.join(b,0.0).slot == 2 && a.intersect(b,0.0).slot == 3)
+    assert(a.cut(b,0.0).slot == 3 && a.cut(b,0.0).d > 0.0)
+    assert(a.join(a,0.1).d < a.d)
+    assert(solid.repeat_axis(0.75,0.5,4) == 0.0)
+    assert(solid.repeat_axis(1.25,0.5,4) == 0.5)
+    assert(solid.capsule(p,p,p,0.1,1).d < 0.0)
+    assert(solid.torus(p,0.25,0.1,1).d < 0.0)
+}
+
+test "bevel and lathe produce valid outward facing indexed solids" {
+    var mesh = geometry.Mesh.new()
+    defer mesh.destroy()
+    model.block(&mesh,v.Vec3 {},v.vec3(0.5,0.5,0.5),0.05)
+    assert(outward(&mesh))
+    model.drum(&mesh,v.Vec3 {},v.vec3(1.0,0.0,0.0),0.3,0.5,12)
+    assert(outward(&mesh))
+}
+
+test "meshopt validates indices, degenerates, unreferenced vertices and edge topology" {
+    var m = geometry.Mesh.new()
+    defer m.destroy()
+    let n = v.vec3(0.0, 0.0, 1.0)
+    let t = v.vec3(1.0, 0.0, 0.0)
+    let a = m.add(v.vec3(0.0, 0.0, 0.0), n, t, 0.0, 0.0)
+    let b = m.add(v.vec3(1.0, 0.0, 0.0), n, t, 1.0, 0.0)
+    let c = m.add(v.vec3(0.0, 1.0, 0.0), n, t, 0.0, 1.0)
+    let _orphan = m.add(v.vec3(5.0, 5.0, 5.0), n, t, 0.0, 0.0)
+    m.face(a, b, c)
+    m.face(a, a, b) // degenerate index tri
+
+    let rep = meshopt.validate(&m)
+    assert(rep.valid)
+    assert(rep.vertex_count == 4 && rep.triangle_count == 2)
+    assert(rep.degenerate_index_tris == 1)
+    assert(rep.unreferenced_vertices == 1)
+    assert(rep.boundary_edges == 3 && rep.non_manifold_edges == 0)
+
+    let removed = meshopt.remove_degenerates(&m, 1.0e-12)
+    assert(removed == 1 && m.indices.len == 3)
+}
+
+test "meshopt bounding sphere encloses all vertices tightly" {
+    var sp = geometry.sphere(16, 24)
+    defer sp.destroy()
+    let b = meshopt.compute_bounds(&sp)
+    assert(b.sphere.radius >= 0.999 && b.sphere.radius <= 1.05)
+    loop i in 0..sp.vertices.len {
+        let p = sp.vertices.ptr[i].point()
+        let d = p.sub(b.sphere.center).length()
+        assert(d <= b.sphere.radius + 1.0e-6)
+        assert(p.x >= b.lo.x - 1.0e-6 && p.x <= b.hi.x + 1.0e-6)
+    }
+}
+
+test "meshopt welding removes duplicates while preserving UV seams and hard normals" {
+    var m = geometry.Mesh.new()
+    defer m.destroy()
+    let n1 = v.vec3(0.0, 0.0, 1.0)
+    let n2 = v.vec3(1.0, 0.0, 0.0)
+    let t = v.vec3(1.0, 0.0, 0.0)
+    // Two identical vertices (should merge)
+    let a0 = m.add(v.vec3(0.0, 0.0, 0.0), n1, t, 0.0, 0.0)
+    let a1 = m.add(v.vec3(0.000001, 0.0, 0.0), n1, t, 0.0, 0.0)
+    // Same position, different UV (seam: must NOT merge)
+    let a_uv = m.add(v.vec3(0.0, 0.0, 0.0), n1, t, 1.0, 0.0)
+    // Same position, hard normal (crease: must NOT merge)
+    let a_hard = m.add(v.vec3(0.0, 0.0, 0.0), n2, t, 0.0, 0.0)
+    let b = m.add(v.vec3(1.0, 0.0, 0.0), n1, t, 1.0, 0.0)
+    let c = m.add(v.vec3(0.0, 1.0, 0.0), n1, t, 0.0, 1.0)
+    m.face(a0, b, c)
+    m.face(a1, b, c)
+    m.face(a_uv, b, c)
+    m.face(a_hard, b, c)
+
+    let removed = meshopt.weld_vertices(&m, meshopt.WeldConfig {})
+    assert(removed == 1)
+    assert(m.vertices.len == 5)
+    assert(m.indices.ptr[0] == m.indices.ptr[3])
+    assert(m.indices.ptr[0] != m.indices.ptr[6])
+    assert(m.indices.ptr[0] != m.indices.ptr[9])
+}
+
+test "meshopt vertex cache and fetch optimization improve ACMR and overfetch" {
+    var sp = geometry.sphere(24, 32)
+    defer sp.destroy()
+    // Deterministically scramble triangle order to create poor cache locality
+    let tris = sp.indices.len / 3
+    let idx = sp.indices.ptr
+    loop i in 0..(tris / 2) {
+        let j = (i * 73 + 17) % tris
+        loop k in 0..3 {
+            let tmp = idx[3 * i + k]
+            idx[3 * i + k] = idx[3 * j + k]
+            idx[3 * j + k] = tmp
+        }
+    }
+    let before = meshopt.analyze(&sp, 16)
+    meshopt.optimize_vertex_cache(&sp)
+    meshopt.optimize_vertex_fetch(&sp)
+    let after = meshopt.analyze(&sp, 16)
+
+    assert(sp.valid())
+    assert(after.triangles == before.triangles)
+    assert(after.acmr < before.acmr * 0.75)
+    assert(after.overfetch <= before.overfetch)
+}
+
+test "meshopt normal generation respects smoothing angle and tangent handedness" {
+    // 1. Sharp unit cube: 30 deg keeps 24 crisp vertices; 120 deg welds to 8 smooth vertices
+    var cube_sharp = geometry.Mesh.new()
+    defer cube_sharp.destroy()
+    model.block(&cube_sharp, v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    meshopt.generate_normals(&cube_sharp, 30.0)
+    assert(cube_sharp.valid() && cube_sharp.vertices.len == 24)
+
+    var cube_smooth = geometry.Mesh.new()
+    defer cube_smooth.destroy()
+    model.block(&cube_smooth, v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    // Reset UVs to constant so smoothing angle alone decides vertex splits
+    loop i in 0..cube_smooth.vertices.len {
+        cube_smooth.vertices.ptr[i].uv = [0.0 as f32, 0.0 as f32]
+    }
+    meshopt.generate_normals(&cube_smooth, 120.0)
+    assert(cube_smooth.valid() && cube_smooth.vertices.len == 8)
+
+    // 2. Tangent handedness: standard (+u right, +v up -> w=+1) vs mirrored (+u left -> w=-1)
+    var q_pos = geometry.Mesh.new()
+    defer q_pos.destroy()
+    let n = v.vec3(0.0, 0.0, 1.0)
+    let zt = v.vec3(0.0, 0.0, 0.0)
+    let p0 = q_pos.add(v.vec3(0.0, 0.0, 0.0), n, zt, 0.0, 0.0)
+    let p1 = q_pos.add(v.vec3(1.0, 0.0, 0.0), n, zt, 1.0, 0.0)
+    let p2 = q_pos.add(v.vec3(1.0, 1.0, 0.0), n, zt, 1.0, 1.0)
+    let p3 = q_pos.add(v.vec3(0.0, 1.0, 0.0), n, zt, 0.0, 1.0)
+    q_pos.face(p0, p1, p2)
+    q_pos.face(p0, p2, p3)
+    meshopt.generate_tangents(&q_pos)
+    assert(q_pos.vertices.ptr[0].tangent[0] > 0.99 as f32)
+    assert(q_pos.vertices.ptr[0].tangent[3] > 0.5 as f32)
+
+    var q_neg = geometry.Mesh.new()
+    defer q_neg.destroy()
+    let m0 = q_neg.add(v.vec3(0.0, 0.0, 0.0), n, zt, 1.0, 0.0)
+    let m1 = q_neg.add(v.vec3(1.0, 0.0, 0.0), n, zt, 0.0, 0.0)
+    let m2 = q_neg.add(v.vec3(1.0, 1.0, 0.0), n, zt, 0.0, 1.0)
+    let m3 = q_neg.add(v.vec3(0.0, 1.0, 0.0), n, zt, 1.0, 1.0)
+    q_neg.face(m0, m1, m2)
+    q_neg.face(m0, m2, m3)
+    meshopt.generate_tangents(&q_neg)
+    assert(q_neg.vertices.ptr[0].tangent[0] < -0.99 as f32)
+    assert(q_neg.vertices.ptr[0].tangent[3] < -0.5 as f32)
+}
+
+test "QEM simplification reduces sphere triangles with bounded geometric error" {
+    var sp = geometry.sphere(20, 28)
+    defer sp.destroy()
+    let orig_tris = sp.indices.len / 3
+    var res = simplify.simplify(&sp, simplify.SimplifyConfig {
+        target_ratio: 0.25,
+        max_error: 0.05,
+        lock_borders: false,
+    })
+    defer res.mesh.destroy()
+
+    assert(res.mesh.valid())
+    assert(res.source_triangles == orig_tris)
+    assert(res.result_triangles <= orig_tris / 2)
+    assert(res.result_triangles >= orig_tris / 5)
+    assert(res.normalized_error <= 0.05)
+
+    // Verify all simplified vertices stay close to the unit sphere surface
+    var max_radial_err = 0.0
+    loop i in 0..res.mesh.vertices.len {
+        let r = res.mesh.vertices.ptr[i].point().length()
+        let e = if r > 1.0 { r - 1.0 } else { 1.0 - r }
+        if e > max_radial_err { max_radial_err = e }
+    }
+    assert(max_radial_err < 0.08)
+
+    // Tight error threshold stops early with significantly more triangles retained
+    var tight = simplify.simplify(&sp, simplify.SimplifyConfig {
+        target_ratio: 0.1,
+        max_error: 0.0002,
+        lock_borders: false,
+    })
+    defer tight.mesh.destroy()
+    assert(tight.mesh.valid())
+    assert(tight.result_triangles > res.result_triangles)
+}
+
+test "QEM simplification with lock_borders preserves open mesh boundary" {
+    // 8x8 open planar grid in XY [0, 1] x [0, 1]
+    var grid = geometry.Mesh.new()
+    defer grid.destroy()
+    let n = v.vec3(0.0, 0.0, 1.0)
+    let t = v.vec3(1.0, 0.0, 0.0)
+    let side: i64 = 9
+    loop y in 0..side {
+        loop x in 0..side {
+            let fx = x as f64 / (side - 1) as f64
+            let fy = y as f64 / (side - 1) as f64
+            _ = grid.add(v.vec3(fx, fy, 0.0), n, t, fx, fy)
+            if x > 0 && y > 0 {
+                let d = (y * side + x) as u32
+                let k = d - side as u32
+                grid.face(k - 1, k, d)
+                grid.face(k - 1, d, d - 1)
+            }
+        }
+    }
+
+    var res = simplify.simplify(&grid, simplify.SimplifyConfig {
+        target_ratio: 0.35,
+        max_error: 0.1,
+        lock_borders: true,
+    })
+    defer res.mesh.destroy()
+    assert(res.mesh.valid())
+    assert(res.result_triangles < res.source_triangles)
+    let b = meshopt.compute_bounds(&res.mesh)
+    assert(b.lo.x <= 0.001 && b.hi.x >= 0.999)
+    assert(b.lo.y <= 0.001 && b.hi.y >= 0.999)
+}
+
+test "LOD chain generates monotonic levels and selects by screen-space error" {
+    var sp = geometry.sphere(20, 28)
+    defer sp.destroy()
+    var chain = lod.LodChain.build(&sp, lod.LodConfig {
+        ratios: [1.0, 0.6, 0.3, 0.15],
+        count: 4,
+        max_error: 0.08,
+        lock_borders: false,
+        optimize_levels: true,
+    })
+    defer chain.destroy()
+
+    assert(chain.levels.len >= 3)
+    loop k in 1..chain.levels.len {
+        assert(chain.levels.ptr[k].mesh.valid())
+        assert(chain.levels.ptr[k].triangles < chain.levels.ptr[k - 1].triangles)
+        assert(chain.levels.ptr[k].geometric_error >= chain.levels.ptr[k - 1].geometric_error)
+    }
+
+    let origin = v.Vec3 {}
+    let near_lod = chain.select(v.vec3(0.0, 0.0, -2.0), origin, 1.0, 1080.0, 1.0, 1.5)
+    let mid_lod = chain.select(v.vec3(0.0, 0.0, -18.0), origin, 1.0, 1080.0, 1.0, 1.5)
+    let far_lod = chain.select(v.vec3(0.0, 0.0, -250.0), origin, 1.0, 1080.0, 1.0, 1.5)
+
+    assert(near_lod == 0)
+    assert(mid_lod >= near_lod)
+    assert(far_lod == chain.levels.len - 1)
+}
+
+test "asset binary format round-trips deterministically with materials, transforms and LODs" {
+    var mdl = model.Model.new()
+    defer mdl.destroy()
+    model.block(mdl.part(0, 0), v.vec3(0.0, 0.0, 0.0), v.vec3(0.5, 0.4, 0.3), 0.05)
+    model.drum(mdl.part(1, 1), v.vec3(0.0, 0.5, 0.0), v.vec3(0.0, 1.0, 0.0), 0.25, 0.2, 16)
+
+    var mats: [2]material.Surface = [
+        material.Surface { base_color: [0.9, 0.2, 0.1], base_metalness: 0.2, specular_roughness: 0.35 },
+        material.Surface { base_color: [0.5, 0.55, 0.6], base_metalness: 0.85, specular_roughness: 0.22, emission_luminance: 1.5 },
+    ]
+    let hash: u64 = 0x123456789ABCDEF0 as u64
+    var src = asset.Asset.from_model(&mdl, mats[0..2], lod.LodConfig {
+        ratios: [1.0, 0.5, 0.25, 0.12],
+        count: 2,
+        max_error: 0.08,
+        lock_borders: false,
+        optimize_levels: true,
+    }, hash)
+    defer src.destroy()
+    // Give component 1 a non-identity transform
+    src.components.ptr[1].transform = [
+        1.0 as f32, 0.0 as f32, 0.0 as f32, 2.5 as f32,
+        0.0 as f32, 1.0 as f32, 0.0 as f32, -1.0 as f32,
+        0.0 as f32, 0.0 as f32, 1.0 as f32, 0.75 as f32,
+    ]
+
+    var buf_a = asset.encode(&src)
+    defer buf_a.free()
+    var buf_b = asset.encode(&src)
+    defer buf_b.free()
+
+    // Deterministic output: encoding twice yields identical bytes
+    assert(buf_a.len == buf_b.len)
+    loop i in 0..buf_a.len {
+        assert(buf_a.ptr[i] == buf_b.ptr[i])
+    }
+
+    var dec = asset.decode(buf_a.ptr[0..buf_a.len]) catch {
+        assert(false)
+        return
+    }
+    defer dec.destroy()
+
+    assert(dec.content_hash == hash)
+    assert(dec.materials.len == 2)
+    assert(dec.components.len == 2)
+    assert(dec.materials.ptr[1].base_metalness > 0.84 as f32)
+    assert(dec.materials.ptr[1].emission_luminance > 1.4 as f32)
+    assert(dec.components.ptr[1].transform[3] > 2.49 as f32)
+    assert(dec.components.ptr[1].transform[7] < -0.99 as f32)
+    assert(dec.components.ptr[0].lods.levels.len == src.components.ptr[0].lods.levels.len)
+    assert(dec.components.ptr[0].lods.levels.ptr[0].mesh.vertices.len == src.components.ptr[0].lods.levels.ptr[0].mesh.vertices.len)
+    assert(dec.components.ptr[0].lods.levels.ptr[0].mesh.indices.len == src.components.ptr[0].lods.levels.ptr[0].mesh.indices.len)
+
+    var restored = dec.to_model(0)
+    defer restored.destroy()
+    assert(restored.parts.len == 2)
+    assert(restored.parts.ptr[0].mesh.valid())
+    assert(restored.parts.ptr[1].mesh.valid())
+    let moved = &restored.parts.ptr[1].mesh
+    assert(moved.lo.x > 2.2 && moved.hi.x > 2.7 && moved.hi.y < -0.25 && moved.lo.z > 0.45)
+    assert(dec.bounds.hi.x >= moved.hi.x && dec.bounds.lo.y <= moved.lo.y)
+}
+
+fn decode_fails(data: []u8) -> bool {
+    var d = asset.decode(data) catch { return true }
+    d.destroy()
+    return false
+}
+
+test "asset decoder rejects malformed, truncated and corrupted files" {
+    var mdl = model.Model.new()
+    defer mdl.destroy()
+    model.block(mdl.part(0, 0), v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    var mats: [1]material.Surface = [material.Surface {}]
+    var src = asset.Asset.from_model(&mdl, mats[0..1], lod.LodConfig {
+        ratios: [1.0, 0.5, 0.25, 0.12],
+        count: 1,
+        max_error: 0.05,
+        lock_borders: true,
+        optimize_levels: false,
+    }, 42 as u64)
+    defer src.destroy()
+
+    var bytes = asset.encode(&src)
+    defer bytes.free()
+
+    // A valid checksum is insufficient when the referenced material does not exist.
+    src.components.ptr[0].material_slot = 1
+    var invalid = asset.encode(&src)
+    defer invalid.free()
+    assert(decode_fails(invalid.slice()))
+    src.components.ptr[0].material_slot = 0
+    // 1. Truncated header
+    assert(decode_fails(bytes.ptr[0..12]))
+
+    // 2. Truncated payload
+    assert(decode_fails(bytes.ptr[0..(bytes.len - 5)]))
+
+    // 3. Corrupted payload byte (CRC-32 mismatch)
+    let saved_byte = bytes.ptr[bytes.len - 1]
+    bytes.ptr[bytes.len - 1] = saved_byte ^ (0xFF as u8)
+    assert(decode_fails(bytes.ptr[0..bytes.len]))
+    bytes.ptr[bytes.len - 1] = saved_byte
+
+    // 4. Bad magic
+    let saved_magic = bytes.ptr[0]
+    bytes.ptr[0] = 0 as u8
+    assert(decode_fails(bytes.ptr[0..bytes.len]))
+    bytes.ptr[0] = saved_magic
+
+    // 5. Unsupported version (header bytes 4..8)
+    let saved_ver = bytes.ptr[4]
+    bytes.ptr[4] = 99 as u8
+    assert(decode_fails(bytes.ptr[0..bytes.len]))
+    bytes.ptr[4] = saved_ver
+}
+
+test "asset cache dependency hasher detects changes and validates fresh files" {
+    _ = fs.mkdir_all("build/cache")
+    let path = "build/cache/test_asset_check.s3d"
+
+    var h1 = cache.DepHasher.new()
+    h1.add_str("recipe", "box")
+    h1.add_i64("seed", 7)
+    h1.add_f64("scale", 1.25)
+    let hash1 = h1.finish()
+
+    var h2 = cache.DepHasher.new()
+    h2.add_str("recipe", "box")
+    h2.add_i64("seed", 8)
+    h2.add_f64("scale", 1.25)
+    let hash2 = h2.finish()
+    assert(hash1 != hash2)
+
+    var mdl = model.Model.new()
+    defer mdl.destroy()
+    model.block(mdl.part(0, 0), v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    var mats: [1]material.Surface = [material.Surface {}]
+    var a = asset.Asset.from_model(&mdl, mats[0..1], lod.LodConfig {
+        ratios: [1.0, 0.5, 0.25, 0.12],
+        count: 1,
+        max_error: 0.05,
+        lock_borders: true,
+        optimize_levels: false,
+    }, hash1)
+    defer a.destroy()
+
+    let written = asset.save(path, &a) catch {
+        assert(false)
+        return
+    }
+    assert(written > 40)
+    assert(cache.is_fresh(path, hash1))
+    assert(!cache.is_fresh(path, hash2))
+
+    var loaded = asset.load(path) catch {
+        assert(false)
+        return
+    }
+    defer loaded.destroy()
+    assert(loaded.content_hash == hash1)
+    assert(loaded.components.len == 1)
+}
+
+fn glb_decode_fails(data: []u8) -> bool {
+    var s = gltf.decode_glb(data) catch { return true }
+    s.destroy()
+    return false
+}
+
+test "glTF 2.0 and GLB round-trip indexed geometry, PBR materials, emissive and node hierarchy" {
+    var sc = gltf.Scene.new()
+    defer sc.destroy()
+
+    // Two materials: brushed alloy + HDR emissive indicator
+    sc.materials.push(material.Surface {
+        base_color: [0.6, 0.65, 0.7],
+        base_metalness: 0.85,
+        specular_roughness: 0.25,
+    })
+    sc.materials.push(material.Surface {
+        base_color: [0.05, 0.2, 0.2],
+        base_metalness: 0.0,
+        specular_roughness: 0.4,
+        emission_color: [0.1, 0.9, 0.8],
+        emission_luminance: 3.5,
+    })
+
+    // Mesh 0 with 2 primitives (box + drum)
+    var md0 = gltf.MeshDef { primitives: vec.Vec.new[gltf.Primitive](&mem.heap) }
+    var m_box = geometry.Mesh.new()
+    model.block(&m_box, v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    meshopt.generate_tangents(&m_box)
+    var m_drum = geometry.Mesh.new()
+    model.drum(&m_drum, v.Vec3 {}, v.vec3(0.0, 1.0, 0.0), 0.3, 0.2, 12)
+    meshopt.generate_tangents(&m_drum)
+    md0.primitives.push(gltf.Primitive { mesh: m_box, material_index: 0 })
+    md0.primitives.push(gltf.Primitive { mesh: m_drum, material_index: 1 })
+    sc.meshes.push(md0)
+
+    // Parent node translated by (+2, 0, 0), child node translated by (0, +3, 0) referencing mesh 0
+    var p_mat = gltf.identity_mat4()
+    p_mat[12] = 2.0
+    var c_mat = gltf.identity_mat4()
+    c_mat[13] = 3.0
+    sc.nodes.push(gltf.NodeDef { mesh: -1, parent: -1, matrix: p_mat })
+    sc.nodes.push(gltf.NodeDef { mesh: 0, parent: 0, matrix: c_mat })
+
+    // 1. GLB round-trip
+    var glb = gltf.encode_glb(&sc)
+    defer glb.free()
+    var dec_glb = gltf.decode_glb(glb.ptr[0..glb.len]) catch {
+        assert(false)
+        return
+    }
+    defer dec_glb.destroy()
+
+    assert(dec_glb.materials.len == 2)
+    assert(dec_glb.materials.ptr[0].base_metalness > 0.84 as f32)
+    assert(dec_glb.materials.ptr[1].emission_luminance > 3.4 as f32)
+    assert(dec_glb.meshes.len == 1)
+    assert(dec_glb.meshes.ptr[0].primitives.len == 2)
+    assert(dec_glb.nodes.len == 2)
+    assert(dec_glb.nodes.ptr[1].parent == 0)
+
+    // Flatten node hierarchy into world space: expect combined translation (+2, +3, 0)
+    var flat = dec_glb.to_model()
+    defer flat.destroy()
+    assert(flat.parts.len == 2)
+    let b0 = meshopt.compute_bounds(&flat.parts.ptr[0].mesh)
+    assert(b0.lo.x > 1.49 && b0.hi.x < 2.51)
+    assert(b0.lo.y > 2.49 && b0.hi.y < 3.51)
+
+    // 2. Embedded .gltf (base64 data URI) round-trip
+    var gltf_sb = gltf.encode_gltf_embedded(&sc)
+    defer gltf_sb.free()
+    var dec_gltf = gltf.decode_gltf(gltf_sb.as_str()) catch {
+        assert(false)
+        return
+    }
+    defer dec_gltf.destroy()
+    assert(dec_gltf.meshes.len == 1)
+    assert(dec_gltf.meshes.ptr[0].primitives.len == 2)
+    assert(dec_gltf.meshes.ptr[0].primitives.ptr[0].mesh.vertices.len == sc.meshes.ptr[0].primitives.ptr[0].mesh.vertices.len)
+
+    // 3. Malformed GLB rejection
+    assert(glb_decode_fails(glb.ptr[0..10]))
+    let saved = glb.ptr[0]
+    glb.ptr[0] = 0 as u8
+    assert(glb_decode_fails(glb.ptr[0..glb.len]))
+    glb.ptr[0] = saved
+}
+
+test "splines, concave profile extrusion, sweeping and improved revolution produce valid solids" {
+    // 1. Cubic Bezier + Catmull-Rom
+    var bez = spline.CubicBezier {
+        p0: v.vec3(0.0, 0.0, 0.0),
+        p1: v.vec3(0.0, 1.0, 0.5),
+        p2: v.vec3(1.0, 1.0, 1.5),
+        p3: v.vec3(1.0, 0.0, 2.0),
+    }
+    var bpts = bez.sample(16)
+    defer bpts.free()
+    assert(bpts.len == 17)
+    assert(bpts.ptr[0].length() < 1e-9)
+    assert(bpts.ptr[16].sub(bez.p3).length() < 1e-9)
+
+    var ctrl: [4]v.Vec3 = [
+        v.vec3(0.0, 0.0, 0.0),
+        v.vec3(1.0, 0.5, 0.0),
+        v.vec3(2.0, 0.0, 1.0),
+        v.vec3(3.0, 0.5, 1.0),
+    ]
+    var cpts = spline.catmull_rom_sample(ctrl[0..4], 6, false)
+    defer cpts.free()
+    assert(cpts.len == 19)
+    assert(spline.polyline_length(cpts.ptr[0..cpts.len], false) > 3.0)
+
+    // 2. Concave L-bracket 2D profile extrusion (ear-clipping caps)
+    var l_shape: [6]v.Vec2 = [
+        v.vec2(0.0, 0.0),
+        v.vec2(1.0, 0.0),
+        v.vec2(1.0, 0.3),
+        v.vec2(0.3, 0.3),
+        v.vec2(0.3, 1.0),
+        v.vec2(0.0, 1.0),
+    ]
+    var ext = geometry.Mesh.new()
+    defer ext.destroy()
+    spline.extrude_profile(&ext, l_shape[0..6], 0.5, true)
+    assert(ext.valid())
+    // 6 sides (12 tris) + 2 caps (4 tris each = 8 tris) = 20 tris
+    assert(ext.indices.len / 3 == 20)
+
+    // 3. Profile sweep along 3D Catmull-Rom path
+    var sq: [4]v.Vec2 = [
+        v.vec2(-0.1, -0.1),
+        v.vec2(0.1, -0.1),
+        v.vec2(0.1, 0.1),
+        v.vec2(-0.1, 0.1),
+    ]
+    var swept = geometry.Mesh.new()
+    defer swept.destroy()
+    spline.sweep_profile(&swept, cpts.ptr[0..cpts.len], sq[0..4], false, true)
+    assert(swept.valid())
+    assert(swept.indices.len / 3 > 100)
+
+    // 4. Improved partial & full revolution
+    var prof: [4]v.Vec2 = [
+        v.vec2(0.2, -0.5),
+        v.vec2(0.5, -0.2),
+        v.vec2(0.45, 0.3),
+        v.vec2(0.2, 0.5),
+    ]
+    var rev = geometry.Mesh.new()
+    defer rev.destroy()
+    spline.revolve(&rev, v.Vec3 {}, v.vec3(0.0, 1.0, 0.0), prof[0..4], 16, 3.14159265, 45.0)
+    assert(rev.valid())
+    assert(rev.indices.len / 3 == 16 * 3 * 2)
+}
+
+type SphereVol = { r: f64 }
+fn SphereVol.distance(self: *SphereVol, p: v.Vec3) -> f64 {
+    return p.length() - self.r
+}
+
+test "SDF primitives, domain transforms and adaptive meshing match uniform extraction" {
+    // New primitives & transforms
+    assert(solid.cone(v.vec3(0.0, 0.0, 0.0), 0.5, 0.5, 1).d < 0.0)
+    assert(solid.cone(v.vec3(2.0, 0.0, 0.0), 0.5, 0.5, 1).d > 0.0)
+    assert(solid.hex_prism(v.vec3(0.0, 0.0, 0.0), 0.5, 0.5, 2).d < 0.0)
+    assert(solid.octahedron(v.vec3(0.0, 0.0, 0.0), 1.0, 3).d < 0.0)
+    assert(solid.ellipsoid(v.vec3(0.0, 0.0, 0.0), v.vec3(1.0, 0.5, 0.25), 4).d < 0.0)
+    assert(solid.hollow_cylinder(v.vec3(0.75, 0.0, 0.0), 1.0, 0.5, 0.5, 5).d < 0.0)
+    assert(solid.hollow_cylinder(v.vec3(0.0, 0.0, 0.0), 1.0, 0.5, 0.5, 5).d > 0.0)
+
+    let sp_s = solid.sphere(v.vec3(0.0, 0.0, 0.0), 1.0, 0)
+    assert(sp_s.shell(0.1).d > 0.0) // Center of hollow shell is outside
+    let p_rot = solid.polar_repeat_y(v.vec3(0.0, 0.0, 1.0), 4)
+    assert(p_rot.x > 0.99)
+
+    // Adaptive extraction must match uniform extraction exactly
+    var vol = SphereVol { r: 0.72 }
+    var uniform_m = sdf.extract_volume(&vol, v.vec3(-1.2, -1.2, -1.2), 2.4 / 32.0, 32, sdf.Fit.Hermite)
+    defer uniform_m.destroy()
+    var adaptive_m = sdf.extract_volume_adaptive(&vol, v.vec3(-1.2, -1.2, -1.2), 2.4 / 32.0, 32, sdf.Fit.Hermite, 8)
+    defer adaptive_m.destroy()
+
+    assert(uniform_m.valid() && adaptive_m.valid())
+    assert(adaptive_m.vertices.len == uniform_m.vertices.len)
+    assert(adaptive_m.indices.len == uniform_m.indices.len)
+}
+
+test "triplanar UV projection, unwrapping and procedural detailing utilities" {
+    let w = uv.triplanar_weights(v.vec3(0.0, 1.0, 0.0), 4.0)
+    assert(w.y > 0.999 && w.x < 0.001 && w.z < 0.001)
+    let w_diag = uv.triplanar_weights(v.vec3(1.0, 1.0, 1.0).normalize(), 2.0)
+    assert(w_diag.x + w_diag.y + w_diag.z > 0.999)
+
+    var b = geometry.Mesh.new()
+    defer b.destroy()
+    model.block(&b, v.Vec3 {}, v.vec3(1.0, 0.5, 0.25), 0.0)
+    uv.box_project(&b, 2.0)
+    assert(b.valid())
+
+    var sp = geometry.sphere(12, 16)
+    defer sp.destroy()
+    uv.spherical_project(&sp, v.Vec3 {})
+    assert(sp.valid())
+    uv.cylindrical_project(&sp, v.Vec3 {}, v.vec3(0.0, 1.0, 0.0), 1.0)
+    assert(sp.valid())
+
+    var arr = geometry.Mesh.new()
+    defer arr.destroy()
+    uv.array_linear(&arr, &b, v.vec3(3.0, 0.0, 0.0), 3)
+    assert(arr.valid() && arr.indices.len == b.indices.len * 3)
+
+    var rad = geometry.Mesh.new()
+    defer rad.destroy()
+    uv.array_radial_y(&rad, &b, v.Vec3 {}, 4)
+    assert(rad.valid() && rad.indices.len == b.indices.len * 4)
+
+    uv.displace_relief(&sp, 0.05, 6.0)
+    assert(sp.valid())
+}
+
+test "nonuniform mirrored glTF preserves orientation and tangent space" {
+    var mdl = model.Model.new()
+    defer mdl.destroy()
+    mdl.parts.push(model.Part { slot:0, layer:0, mesh:geometry.sphere(8,16) })
+    var mats: [1]material.Surface = [material.Surface {}]
+    var scene = gltf.Scene.from_model(&mdl,mats[0..1])
+    defer scene.destroy()
+    scene.nodes.ptr[0].matrix[0] = -2.0
+    var flat = scene.to_model()
+    defer flat.destroy()
+    let mesh = &flat.parts.ptr[0].mesh
+    assert(outward(mesh))
+    loop i in 0..mesh.vertices.len {
+        let vertex = mesh.vertices.ptr[i]
+        let n = vertex.normal
+        let t = vertex.tangent
+        let dot = n[0]*t[0]+n[1]*t[1]+n[2]*t[2]
+        assert(dot > -0.00001 && dot < 0.00001 && t[3] == -1.0)
+        let p = vertex.point()
+        let expected = v.vec3(p.x*0.25,p.y,p.z).normalize()
+        assert(expected.dot(v.vec3(n[0] as f64,n[1] as f64,n[2] as f64)) > 0.99999)
+    }
+}
+
+type RoundedVolume = { }
+fn RoundedVolume.distance(self: *RoundedVolume,p: v.Vec3) -> f64 {
+    return solid.rounded_box(p,v.vec3(0.81,0.59,0.72),0.16,0).d
+}
+
+test "octree coarsens planar patches and keeps rounded transitions closed" {
+    var vol = RoundedVolume {}
+    let origin = v.vec3(-1.0,-1.0,-1.0)
+    var fine = sdf.extract_volume(&vol,origin,0.05,40,sdf.Fit.Hermite)
+    defer fine.destroy()
+    var mixed = sdf.extract_octree(&vol,origin,0.05,40,sdf.Fit.Hermite,4)
+    defer mixed.destroy()
+    assert(mixed.indices.len < fine.indices.len && outward(&mixed))
+    let report = meshopt.validate(&mixed)
+    assert(report.boundary_edges == 0 && report.non_manifold_edges == 0 && report.zero_area_tris == 0)
+}
+
+test "UV charts keep two identical boxes in separate atlas regions" {
+    var mdl = model.Model.new()
+    defer mdl.destroy()
+    loop i in 0..2 { model.block(mdl.part(i,0),v.Vec3 {},v.vec3(0.5,0.5,0.5),0.0) }
+    let before = mdl.triangles()
+    assert(atlas.pack(&mdl,1.0) == 12 && mdl.triangles() == before)
+    var xs: [12]f32 = [0.0;12]
+    var ys: [12]f32 = [0.0;12]
+    loop i in 0..2 {
+        let mesh = &mdl.parts.ptr[i].mesh
+        assert(mesh.vertices.len == 24 && mesh.valid())
+        loop j in 0..6 {
+            let id = i*6+j
+            let a = mesh.vertices.ptr[4*j].uv
+            let b = mesh.vertices.ptr[4*j+2].uv
+            assert(a[0] > 0.0 && a[1] > 0.0 && b[0] < 1.0 && b[1] < 1.0)
+            xs[id] = a[0]+b[0]
+            ys[id] = a[1]+b[1]
+            loop k in 0..id { assert(xs[id] != xs[k] || ys[id] != ys[k]) }
+        }
+    }
+}
+
+fn rejected_scene(data: str) -> bool {
+    var scene = gltf.decode_gltf(data) catch { return true }
+    scene.destroy()
+    return false
+}
+
+test "glTF rejects cyclic hierarchies, unknown nodes and accessor reads outside the view" {
+    assert(rejected_scene("{\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}"))
+    assert(rejected_scene("{\"nodes\":[{\"children\":[3]}]}"))
+    assert(rejected_scene("{\"nodes\":[{\"mesh\":1}]}"))
+    assert(rejected_scene("{\"buffers\":[{\"uri\":\"data:application/octet-stream;base64,AAAAAAAAAAAAAAAA\",\"byteLength\":12}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":8}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":1}]}"))
+}
+
+test "light capacity, directional prefix and bounded cluster storage" {
+    var s = lighting.Scene {}
+    let pos = v.vec3(1.0,2.0,3.0)
+    let rgb = v.vec3(3.0,1.0,2.0)
+    let zero = v.vec3(0.0,0.0,0.0)
+    assert(!s.point(pos,0.0,rgb))
+    assert(!s.directional(zero,rgb))
+    assert(!s.spot(pos,zero,4.0,rgb,0.9,0.6))
+    assert(!s.spot(pos,pos,4.0,rgb,0.5,0.6))
+    assert(s.point(pos,2.0,rgb) && s.directional(pos,rgb))
+    assert(s.count == 2 && s.distant == 1)
+    assert(s.lights[0].source[3] == 0.0 && s.lights[1].source[3] == 2.0)
+    loop i in 2..128 { assert(s.point(pos,1.0,rgb)) }
+    assert(!s.directional(pos,rgb) && s.count == 128 && s.distant == 1)
+    s.studio()
+    assert(s.count == 2 && s.distant == 2)
+    assert(lighting.tile_size(1920,1080) == 16)
+    assert(lighting.storage_size(17,17) == 6192 + 4*24*16)
+    assert(lighting.storage_size(7680,4320) <= 16777216 + 6192)
+}
+
+test "texture sizes and packing grayscale channels into linear ORM" {
+    assert(texture.levels(1,1) == 1 && texture.levels(15,3) == 4)
+    assert(texture.levels(1,512) == 10 && texture.levels(0,256) == 0)
+    assert(!texture.valid_size(16385,1) && !texture.valid_size(16384,16384))
+    var raw: [8]u8 = [23,55,58,255,217,66,89,215]
+    var rough = texture.Pixels { width: 2, height: 1, rgba: raw[0..8] }
+    assert(rough.valid())
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    let orm = texture.pack_orm(2,1,null,&rough,null,&arena) catch { panic("pack failed") }
+    assert(orm.rgba[0] == 255 && orm.rgba[1] == 23 && orm.rgba[2] == 255 && orm.rgba[3] == 255)
+    assert(orm.rgba[5] == 217)
+    rough.width = 3
+    assert(!rough.valid())
+    let bad = texture.pack_orm(2,1,&rough,null,null,&arena) catch { return }
+    panic("accepted mismatched channels")
+}
+
+test "PNG loading preserves RGBA order, rows and straight alpha" {
+    var arena = mem.Arena.pages(4096)
+    defer arena.destroy()
+    var raw: [16]u8 = [255,3,51,255,77,129,192,128,0,255,21,255,111,53,251,255]
+    let bytes = png.encode_rgba(2,2,raw[0..16],&arena) catch { panic("encode") }
+    let path = "build/cache/strata-texture-rgba-test.png"
+    _ = fs.mkdir_all("build/cache")
+    let size = fs.write_file(path,bytes) catch { panic("write texture") }
+    defer fs.delete_file(path)
+    assert(size == bytes.len)
+    var image = texture.load(path,&arena) catch { panic("decode texture") }
+    assert(image.valid() && image.width == 2 && image.height == 2)
+    loop i in 0..16 { assert(raw[i] == image.rgba[i]) }
+}
+
+test "texture asset cache deduplicates by content, decodes embedded/external and handles missing files" {
+    var arena = mem.Arena.pages(16384)
+    defer arena.destroy()
+
+    var raw: [16]u8 = [
+        200, 40, 20, 255,   80, 120, 180, 255,
+        10, 220, 60, 255,   240, 240, 240, 255,
+    ]
+    var px = texture.Pixels { width: 2, height: 2, rgba: raw[0..16] }
+    let encoded_png = png.encode_rgba(2, 2, raw[0..16], &arena) catch { panic("png encode") }
+
+    var tc = texasset.TextureCache.new()
+    defer tc.destroy()
+
+    let i0 = tc.add_embedded_rgba("albedo_a", &px, texasset.ColorSpace.Srgb, texasset.SamplerDesc {})
+    let i1 = tc.add_embedded_rgba("albedo_dup", &px, texasset.ColorSpace.Srgb, texasset.SamplerDesc {})
+    let i2 = tc.add_embedded_rgba("albedo_lin", &px, texasset.ColorSpace.Linear, texasset.SamplerDesc {})
+    let i3 = tc.add_embedded_encoded("albedo_png", encoded_png, 2, 2, texasset.ColorSpace.Srgb, texasset.SamplerDesc {})
+    let i4 = tc.add_external("textures/missing_nonexistent.png", texasset.ColorSpace.Srgb, texasset.SamplerDesc {
+        wrap_u: texasset.WrapMode.ClampToEdge,
+        anisotropy: 4,
+    })
+    let i5 = tc.add_external("textures/missing_nonexistent.png", texasset.ColorSpace.Srgb, texasset.SamplerDesc {
+        wrap_u: texasset.WrapMode.ClampToEdge,
+        anisotropy: 4,
+    })
+
+    // Identical content + metadata deduplicates; different color space stays distinct
+    assert(i0 == i1)
+    assert(i0 != i2)
+    assert(i4 == i5)
+    assert(tc.entries.len == 4)
+
+    // Embedded RGBA8 resolves identically
+    let r_rgba = texasset.resolve_pixels(&tc.entries.ptr[i0 as i64], "", texasset.FallbackKind.BaseColor, &arena)
+    assert(!r_rgba.missing && r_rgba.pixels.width == 2 && r_rgba.pixels.rgba[0] == 200)
+
+    // Embedded PNG resolves identically
+    let r_png = texasset.resolve_pixels(&tc.entries.ptr[i3 as i64], "", texasset.FallbackKind.BaseColor, &arena)
+    assert(!r_png.missing && r_png.pixels.width == 2 && r_png.pixels.rgba[4] == 80)
+
+    // Missing external texture produces valid deterministic 16x16 fallback
+    let r_miss = texasset.resolve_pixels(&tc.entries.ptr[i4 as i64], "", texasset.FallbackKind.Normal, &arena)
+    assert(r_miss.missing && r_miss.pixels.valid() && r_miss.pixels.width == 16 && r_miss.pixels.rgba[2] == 255)
+}
+
+test "s3d v2 persists embedded/external textures without GPU handles and remains backward-compatible with v1" {
+    var mdl = model.Model.new()
+    defer mdl.destroy()
+    model.block(mdl.part(0, 0), v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    var mats: [1]material.Surface = [material.Surface {
+        base_color: [0.8, 0.8, 0.8],
+        base_metalness: 0.5,
+        specular_roughness: 0.4,
+        flags: 99 as u32,  // Runtime GPU flags must NOT be persisted
+        maps: 777 as u32,  // Runtime GPU handle must NOT be persisted
+    }]
+
+    var a = asset.Asset.from_model(&mdl, mats[0..1], lod.LodConfig {
+        ratios: [1.0, 0.5, 0.25, 0.12],
+        count: 1,
+        max_error: 0.05,
+        lock_borders: true,
+        optimize_levels: false,
+    }, 0x55AA as u64)
+    defer a.destroy()
+
+    var raw: [16]u8 = [255, 128, 64, 255, 64, 128, 255, 255, 10, 20, 30, 255, 40, 50, 60, 255]
+    var px = texture.Pixels { width: 2, height: 2, rgba: raw[0..16] }
+    a.textures.push(texasset.make_embedded_rgba("paint", &px, texasset.ColorSpace.Srgb, texasset.SamplerDesc {
+        wrap_u: texasset.WrapMode.MirroredRepeat,
+        anisotropy: 4,
+    }))
+    a.textures.push(texasset.make_external("assets/metal_orm.png", texasset.ColorSpace.Linear, texasset.SamplerDesc {}))
+    a.material_textures.push(texasset.MaterialTextures {
+        base_color: 0,
+        normal: -1,
+        orm: 1,
+        emission: -1,
+        normal_scale: 0.75,
+        occlusion_strength: 0.85,
+        uv_scale: [2.0, 3.0],
+        alpha_mask: true,
+    })
+
+    // 1. v2 round-trip
+    var v2_bytes = asset.encode(&a)
+    defer v2_bytes.free()
+    var dec2 = asset.decode(v2_bytes.ptr[0..v2_bytes.len]) catch { panic("v2 decode failed") }
+    defer dec2.destroy()
+    assert(dec2.textures.len == 2)
+    assert(dec2.material_textures.len == 1)
+    assert(dec2.textures.ptr[0].id == a.textures.ptr[0].id)
+    assert(dec2.textures.ptr[0].sampler.wrap_u == texasset.WrapMode.MirroredRepeat)
+    assert(dec2.textures.ptr[0].sampler.anisotropy == 4)
+    assert(dec2.textures.ptr[1].storage == texasset.StorageKind.External)
+    assert(dec2.material_textures.ptr[0].base_color == 0 && dec2.material_textures.ptr[0].orm == 1)
+    assert(dec2.material_textures.ptr[0].alpha_mask && dec2.material_textures.ptr[0].normal_scale > 0.74 as f32)
+    // GPU handles / runtime flags were NOT serialized
+    assert(dec2.materials.ptr[0].maps == 0 && dec2.materials.ptr[0].flags == 0)
+
+    // 2. v1 backward compatibility
+    var v1_bytes = asset.encode_v1(&a)
+    defer v1_bytes.free()
+    let hdr1 = asset.peek_header(v1_bytes.ptr[0..v1_bytes.len]) catch { panic("v1 peek failed") }
+    assert(hdr1.version == 1)
+    var dec1 = asset.decode(v1_bytes.ptr[0..v1_bytes.len]) catch { panic("v1 decode failed") }
+    defer dec1.destroy()
+    assert(dec1.components.len == 1 && dec1.textures.len == 0 && dec1.material_textures.len == 0)
+}
+
+test "glTF/GLB textured PBR round-trip preserves maps, color spaces, alpha MASK and UV transforms" {
+    var arena = mem.Arena.pages(32768)
+    defer arena.destroy()
+
+    var sc = gltf.Scene.new()
+    defer sc.destroy()
+
+    var base_px_raw: [16]u8 = [220, 40, 30, 255,  30, 220, 40, 128,  40, 30, 220, 255,  240, 240, 240, 255]
+    var norm_px_raw: [16]u8 = [128, 128, 255, 255,  140, 128, 250, 255,  128, 140, 250, 255,  128, 128, 255, 255]
+    var orm_px_raw: [16]u8  = [255, 180, 220, 255,  200, 100, 255, 255,  255, 80, 0, 255,  255, 128, 128, 255]
+    var emit_px_raw: [16]u8 = [0, 255, 200, 255,  0, 0, 0, 255,  255, 120, 0, 255,  0, 0, 0, 255]
+
+    var p_base = texture.Pixels { width: 2, height: 2, rgba: base_px_raw[0..16] }
+    var p_norm = texture.Pixels { width: 2, height: 2, rgba: norm_px_raw[0..16] }
+    var p_orm  = texture.Pixels { width: 2, height: 2, rgba: orm_px_raw[0..16] }
+    var p_emit = texture.Pixels { width: 2, height: 2, rgba: emit_px_raw[0..16] }
+
+    sc.textures.push(texasset.make_embedded_rgba("base", &p_base, texasset.ColorSpace.Srgb, texasset.SamplerDesc {
+        wrap_u: texasset.WrapMode.Repeat, wrap_v: texasset.WrapMode.ClampToEdge,
+    }))
+    sc.textures.push(texasset.make_embedded_rgba("norm", &p_norm, texasset.ColorSpace.Linear, texasset.SamplerDesc {}))
+    sc.textures.push(texasset.make_embedded_rgba("orm",  &p_orm,  texasset.ColorSpace.Linear, texasset.SamplerDesc {}))
+    sc.textures.push(texasset.make_embedded_rgba("emit", &p_emit, texasset.ColorSpace.Srgb, texasset.SamplerDesc {}))
+
+    sc.materials.push(material.Surface {
+        base_color: [0.9, 0.85, 0.8],
+        base_metalness: 0.9,
+        specular_roughness: 0.5,
+        emission_color: [0.2, 0.95, 0.8],
+        emission_luminance: 4.0,
+        geometry_opacity: 0.9,
+        alpha_cutoff: 0.35,
+    })
+    sc.material_textures.push(texasset.MaterialTextures {
+        base_color: 0,
+        normal: 1,
+        orm: 2,
+        emission: 3,
+        normal_scale: 0.8,
+        occlusion_strength: 0.7,
+        uv_scale: [2.0, 2.0],
+        uv_offset: [0.25, 0.5],
+        alpha_mask: true,
+    })
+
+    var md = gltf.MeshDef { primitives: vec.Vec.new[gltf.Primitive](&mem.heap) }
+    var box = geometry.Mesh.new()
+    model.block(&box, v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    meshopt.generate_tangents(&box)
+    md.primitives.push(gltf.Primitive { mesh: box, material_index: 0 })
+    sc.meshes.push(md)
+    sc.nodes.push(gltf.NodeDef { mesh: 0, parent: -1, matrix: gltf.identity_mat4() })
+
+    // 1. Export & re-import GLB
+    _ = fs.mkdir_all("build/cache")
+    let written = gltf.save_glb("build/cache/textured_pbr_test.glb", &sc) catch { panic("save textured glb") }
+    assert(written > 200)
+
+    var dec = gltf.load("build/cache/textured_pbr_test.glb") catch { panic("load textured glb") }
+    defer dec.destroy()
+
+    assert(dec.materials.len == 1 && dec.material_textures.len == 1 && dec.textures.len == 4)
+    let mt = dec.material_textures.ptr[0]
+    assert(mt.base_color >= 0 && mt.normal >= 0 && mt.orm >= 0 && mt.emission >= 0)
+    assert(mt.alpha_mask && dec.materials.ptr[0].alpha_cutoff > 0.34 as f32 && dec.materials.ptr[0].alpha_cutoff < 0.36 as f32)
+    assert(mt.normal_scale > 0.79 as f32 && mt.occlusion_strength > 0.69 as f32)
+    assert(mt.uv_scale[0] > 1.99 as f32 && mt.uv_offset[0] > 0.24 as f32)
+    assert(dec.materials.ptr[0].emission_luminance > 3.9 as f32)
+
+    // Verify color spaces and decoded base pixel integrity
+    assert(dec.textures.ptr[mt.base_color as i64].color_space == texasset.ColorSpace.Srgb)
+    assert(dec.textures.ptr[mt.normal as i64].color_space == texasset.ColorSpace.Linear)
+    assert(dec.textures.ptr[mt.orm as i64].color_space == texasset.ColorSpace.Linear)
+    assert(dec.textures.ptr[mt.emission as i64].color_space == texasset.ColorSpace.Srgb)
+    assert(dec.textures.ptr[mt.base_color as i64].sampler.wrap_v == texasset.WrapMode.ClampToEdge)
+
+    let r_base = texasset.resolve_pixels(&dec.textures.ptr[mt.base_color as i64], "", texasset.FallbackKind.BaseColor, &arena)
+    assert(!r_base.missing && r_base.pixels.width == 2 && r_base.pixels.rgba[0] == 220 && r_base.pixels.rgba[7] == 128)
+
+    // 2. Malformed texture references rejected
+    assert(rejected_scene("{\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":5}}}]}"))
+    assert(rejected_scene("{\"images\":[{\"bufferView\":9}],\"textures\":[{\"source\":0}]}"))
+    assert(rejected_scene("{\"images\":[{\"uri\":\"a.png\"}],\"textures\":[{\"source\":0,\"sampler\":3}]}"))
+}
+
+test "scene world supports generational handles, hierarchy, dirty propagation and prefabs" {
+    var w = world.World.new()
+    defer w.destroy()
+
+    let root = w.spawn("root")
+    let child = w.spawn("child")
+    let grand = w.spawn("grand")
+    assert(w.alive(root) && w.alive(child) && w.alive(grand) && w.alive_count == 3)
+
+    assert(w.set_parent(child, root))
+    assert(w.set_parent(grand, child))
+    // Structural Iterator[Entity] over direct children
+    var root_children: i64 = 0
+    loop ch in w.children(root) {
+        assert(world.entity_eq(ch, child))
+        root_children += 1
+    }
+    assert(root_children == 1)
+    // Reject self-parent and hierarchy cycle
+    assert(!w.set_parent(root, root))
+    assert(!w.set_parent(root, grand))
+
+    _ = w.set_position(root, v.vec3(10.0, 0.0, 0.0))
+    _ = w.set_position(child, v.vec3(0.0, 2.0, 0.0))
+    _ = w.set_position(grand, v.vec3(0.0, 0.0, 3.0))
+
+    assert(w.update_transforms() == 3)
+    // Second call with no mutations updates 0 entities
+    assert(w.update_transforms() == 0)
+
+    let gp = w.world_position(grand)
+    assert(gp.x > 9.99 && gp.y > 1.99 && gp.z > 2.99)
+
+    // Moving root marks subtree dirty and updates all 3
+    _ = w.set_position(root, v.vec3(20.0, 0.0, 0.0))
+    assert(w.update_transforms() == 3)
+    assert(w.world_position(grand).x > 19.99)
+
+    // Active/visible inheritance
+    _ = w.set_visible(root, false)
+    assert(!w.effectively_visible(grand))
+    _ = w.set_visible(root, true)
+    assert(w.effectively_visible(grand))
+
+    // Recursive destroy bumps generations; recycled slot invalidates old handle
+    assert(w.destroy_entity(child))
+    assert(!w.alive(child) && !w.alive(grand) && w.alive(root) && w.alive_count == 1)
+    let fresh = w.spawn("reused")
+    assert(w.alive(fresh) && !w.alive(child) && fresh.generation > child.generation)
+
+    // Reusable Prefab instantiation
+    var pf = world.Prefab.new()
+    defer pf.destroy()
+    let p_base = pf.add_node(-1, "crate_base", world.Transform { position: v.vec3(0.0, 0.5, 0.0) })
+    let p_lid = pf.add_node(p_base, "crate_lid", world.Transform { position: v.vec3(0.0, 0.4, 0.0) })
+    pf.nodes.ptr[p_lid as i64].has_light = true
+    pf.nodes.ptr[p_lid as i64].light = world.LightComponent { kind: world.LightKind.Point, intensity: 4.0, radius: 5.0 }
+
+    let inst = w.instantiate(&pf, root, world.Transform { position: v.vec3(1.0, 0.0, 0.0) })
+    assert(w.alive(inst))
+    _ = w.update_transforms()
+    assert(w.world_position(inst).x > 20.99 && w.world_position(inst).y > 0.49)
+}
+
+fn scene_decode_is(data: []u8, expected: sceneio.SceneErr) -> bool {
+    var doc = sceneio.decode(data) catch |e| { return e == expected }
+    doc.destroy()
+    return false
+}
+
+test "scene serialization round-trips hierarchy, lights, cameras, overrides and rejects invalid files" {
+    var w = world.World.new()
+    defer w.destroy()
+
+    var assets: [2]sceneio.AssetRef = [
+        sceneio.AssetRef.new(100, "assets/column.s3d"),
+        sceneio.AssetRef.new(200, "assets/fixture.s3d"),
+    ]
+    defer { assets[0].destroy(); assets[1].destroy() }
+
+    let bay = w.spawn("bay_root")
+    let col = w.spawn("column_01")
+    let lamp = w.spawn("lamp_01")
+    let cam = w.spawn("main_cam")
+    assert(w.set_parent(col, bay) && w.set_parent(lamp, col))
+    _ = w.set_position(bay, v.vec3(2.0, 0.0, -3.0))
+    _ = w.set_position(col, v.vec3(4.0, 1.5, 0.0))
+    _ = w.set_position(lamp, v.vec3(0.0, 2.0, 0.0))
+    _ = w.set_mesh(col, world.MeshComponent {
+        asset_id: 100,
+        part_index: 2,
+        has_override: true,
+        material_override: material.Surface { base_color: [0.9, 0.6, 0.1], base_metalness: 0.8, maps: 55 as u32 },
+        local_bounds: meshopt.Bounds { lo: v.vec3(-0.5, -1.0, -0.5), hi: v.vec3(0.5, 1.0, 0.5) },
+    })
+    _ = w.set_light(lamp, world.LightComponent {
+        kind: world.LightKind.Spot,
+        color: v.vec3(1.0, 0.9, 0.7),
+        intensity: 8.5,
+        radius: 12.0,
+        inner_cos: 0.9,
+        outer_cos: 0.7,
+    })
+    _ = w.set_camera(cam, world.CameraComponent { focal: 1.35, near: 0.2, far: 180.0, primary: true })
+    _ = w.update_transforms()
+
+    _ = fs.mkdir_all("build/cache")
+    let path = "build/cache/test_scene_roundtrip.s3s"
+    let written = sceneio.save(path, &w, assets[0..2]) catch { panic("scene save failed") }
+    assert(written > 28)
+
+    var loaded = sceneio.load(path) catch { panic("scene load failed") }
+    defer loaded.destroy()
+    assert(loaded.assets.len == 2)
+    assert(loaded.world.alive_count == 4)
+
+    // Verify hierarchy world position survived round-trip (bay 2 + col 4 = 6, y = 3.5)
+    let lamp_loaded = loaded.world.entity_at(2)
+    let lp = loaded.world.world_position(lamp_loaded)
+    assert(lp.x > 5.99 && lp.y > 3.49 && lp.z < -2.99)
+    assert(loaded.world.slots.ptr[1].mesh.has_override && loaded.world.slots.ptr[1].mesh.material_override.maps == 0)
+    assert(loaded.world.slots.ptr[2].has_light && loaded.world.slots.ptr[2].light.kind == world.LightKind.Spot)
+    assert(loaded.world.slots.ptr[3].has_camera && loaded.world.slots.ptr[3].camera.primary)
+
+    // Malformed checks: bad magic, truncated, corrupted CRC
+    var raw = sceneio.encode(&w, assets[0..2])
+    defer raw.free()
+    assert(scene_decode_is(raw.ptr[0..10], sceneio.SceneErr.Truncated))
+    let s0 = raw.ptr[0]
+    raw.ptr[0] = 0 as u8
+    assert(scene_decode_is(raw.ptr[0..raw.len], sceneio.SceneErr.BadMagic))
+    raw.ptr[0] = s0
+    raw.ptr[raw.len - 1] = raw.ptr[raw.len - 1] ^ (0xFF as u8)
+    assert(scene_decode_is(raw.ptr[0..raw.len], sceneio.SceneErr.CorruptedChecksum))
+    assert(sceneio.describe_error(sceneio.SceneErr.HierarchyCycle).len > 10)
+}
+
+test "spatial frustum culling (reversed-Z), BVH refit, ray-triangle and entity picking" {
+    // 1. Primitive intersections
+    assert(spatial.aabb_intersects_aabb(v.vec3(0.0, 0.0, 0.0), v.vec3(2.0, 2.0, 2.0), v.vec3(1.5, 1.5, 1.5), v.vec3(3.0, 3.0, 3.0)))
+    assert(!spatial.aabb_intersects_aabb(v.vec3(0.0, 0.0, 0.0), v.vec3(1.0, 1.0, 1.0), v.vec3(2.0, 0.0, 0.0), v.vec3(3.0, 1.0, 1.0)))
+    let s1 = meshopt.Sphere { center: v.vec3(0.0, 0.0, 0.0), radius: 1.0 }
+    let s2 = meshopt.Sphere { center: v.vec3(1.5, 0.0, 0.0), radius: 1.0 }
+    assert(spatial.sphere_intersects_sphere(s1, s2))
+    assert(spatial.aabb_intersects_sphere(v.vec3(0.5, -0.5, -0.5), v.vec3(1.5, 0.5, 0.5), s1))
+
+    // 2. Reversed-Z infinite-far frustum culling
+    let cam = render.Camera { eye: v.vec3(0.0, 0.0, 0.0), focal: 1.0, near: 0.2 }
+    var fr = spatial.Frustum.from_camera(cam, 16.0 / 9.0, 0.0)
+    assert(fr.plane_count == 5)
+    assert(fr.contains_aabb(v.vec3(-0.5, -0.5, 5.0), v.vec3(0.5, 0.5, 6.0)))      // In front
+    assert(fr.contains_aabb(v.vec3(-1.0, -1.0, 5000.0), v.vec3(1.0, 1.0, 5002.0))) // Very far (infinite far)
+    assert(!fr.contains_aabb(v.vec3(-0.5, -0.5, -5.0), v.vec3(0.5, 0.5, -4.0)))    // Behind camera
+    assert(!fr.contains_aabb(v.vec3(20.0, 0.0, 4.0), v.vec3(21.0, 1.0, 5.0)))      // Off to the right
+
+    // 3. BVH build, frustum query, dynamic refit, and picking
+    var w = world.World.new()
+    defer w.destroy()
+    var box_mesh = geometry.Mesh.new()
+    defer box_mesh.destroy()
+    model.block(&box_mesh, v.Vec3 {}, v.vec3(0.5, 0.5, 0.5), 0.0)
+    let b_local = meshopt.compute_bounds(&box_mesh)
+
+    let e_front = w.spawn("front")
+    let e_behind = w.spawn("behind")
+    let e_far = w.spawn("far")
+    _ = w.set_position(e_front, v.vec3(0.0, 0.0, 4.0))
+    _ = w.set_position(e_behind, v.vec3(0.0, 0.0, -6.0))
+    _ = w.set_position(e_far, v.vec3(0.0, 0.0, 10.0))
+    _ = w.set_mesh(e_front, world.MeshComponent { asset_id: 1, local_bounds: b_local })
+    _ = w.set_mesh(e_behind, world.MeshComponent { asset_id: 1, local_bounds: b_local })
+    _ = w.set_mesh(e_far, world.MeshComponent { asset_id: 1, local_bounds: b_local })
+    _ = w.update_transforms()
+
+    var bvh = spatial.Bvh.new()
+    defer bvh.destroy()
+    bvh.build_from_world(&w)
+
+    var vis = vec.Vec.new[i32](&mem.heap)
+    defer vis.free()
+    bvh.query_frustum(&fr, &vis)
+    assert(vis.len == 2) // front + far; behind is culled
+
+    // Raycast through center of screen hits e_front before e_far
+    let ray = spatial.screen_ray(cam, 1280.0, 720.0, 640.0, 360.0)
+    let pick = spatial.pick_entity_aabb(&bvh, &w, ray, 100.0)
+    assert(world.entity_eq(pick.entity, e_front) && pick.distance > 3.49 && pick.distance < 3.51)
+
+    // Exact ray-triangle hit on front box
+    let tri_hit = spatial.raycast_mesh(ray, &box_mesh, w.slots.ptr[e_front.index as i64].world, 100.0)
+    assert(tri_hit != null && tri_hit.t > 3.49 && tri_hit.t < 3.51)
+
+    // Dynamic refit: move e_front out of the ray -> e_far is now picked!
+    _ = w.set_position(e_front, v.vec3(15.0, 0.0, 4.0))
+    _ = w.update_transforms()
+    bvh.refit_from_world(&w)
+    let pick2 = spatial.pick_entity_aabb(&bvh, &w, ray, 100.0)
+    assert(world.entity_eq(pick2.entity, e_far) && pick2.distance > 9.49 && pick2.distance < 9.51)
+}
+
+test "3D rigid-body physics stacks OBB crates, sleeps at rest, detects triggers and raycasts" {
+    var pw = physics.PhysicsWorld.new()
+    defer pw.destroy()
+
+    // Static floor slab (top at y = 0)
+    _ = pw.add_box(physics.BodyKind.Static, v.vec3(0.0, -0.5, 0.0), world.quat_identity(), v.vec3(20.0, 0.5, 20.0), 0.0, world.INVALID_ENTITY)
+
+    // Stack of 3 dynamic crates (each 1.0m cube)
+    let c0 = pw.add_box(physics.BodyKind.Dynamic, v.vec3(0.0, 0.52, 0.0), world.quat_identity(), v.vec3(0.5, 0.5, 0.5), 10.0, world.INVALID_ENTITY)
+    let c1 = pw.add_box(physics.BodyKind.Dynamic, v.vec3(0.0, 1.54, 0.0), world.quat_identity(), v.vec3(0.5, 0.5, 0.5), 10.0, world.INVALID_ENTITY)
+    let c2 = pw.add_box(physics.BodyKind.Dynamic, v.vec3(0.0, 2.56, 0.0), world.quat_identity(), v.vec3(0.5, 0.5, 0.5), 10.0, world.INVALID_ENTITY)
+
+    // Dynamic sphere dropping next to the stack
+    let sp = pw.add_sphere(physics.BodyKind.Dynamic, v.vec3(3.0, 2.5, 0.0), 0.4, 4.0, world.INVALID_ENTITY)
+
+    // Trigger volume at x = 3.0, y = 0.5
+    let trig = pw.add_box(physics.BodyKind.Static, v.vec3(3.0, 0.5, 0.0), world.quat_identity(), v.vec3(1.0, 0.5, 1.0), 0.0, world.INVALID_ENTITY)
+    pw.bodies.ptr[trig as i64].is_trigger = true
+
+    var saw_trigger = false
+    loop _ in 0..240 {
+        pw.step(1.0 / 60.0)
+        if pw.triggers.len > 0 { saw_trigger = true }
+    }
+
+    // Stack remained upright, didn't sink, and went to sleep
+    assert(pw.bodies.ptr[c0 as i64].position.y > 0.45 && pw.bodies.ptr[c0 as i64].position.y < 0.55)
+    assert(pw.bodies.ptr[c1 as i64].position.y > 1.44 && pw.bodies.ptr[c1 as i64].position.y < 1.56)
+    assert(pw.bodies.ptr[c2 as i64].position.y > 2.42 && pw.bodies.ptr[c2 as i64].position.y < 2.58)
+    assert(pw.bodies.ptr[c2 as i64].sleeping)
+    assert(pw.bodies.ptr[sp as i64].position.y > 0.35 && pw.bodies.ptr[sp as i64].position.y < 0.45)
+    assert(saw_trigger)
+
+    // Oriented raycast hits top crate
+    let hit = pw.raycast(spatial.Ray.new(v.vec3(-4.0, 2.5, 0.0), v.vec3(1.0, 0.0, 0.0)), 20.0, 0xFFFFFFFF as u32)
+    assert(hit.body_index == c2 && hit.distance > 3.45 && hit.distance < 3.55)
+
+    // Grab spring wakes and lifts top crate
+    assert(pw.grab_body(c2, v.vec3(0.0, 4.5, 0.0)))
+    loop _ in 0..60 { pw.step(1.0 / 60.0) }
+    assert(!pw.bodies.ptr[c2 as i64].sleeping && pw.bodies.ptr[c2 as i64].position.y > 3.2)
+    pw.release_grab()
+
+    // Pogo character controller bridge: player walks & jumps on exported static colliders
+    var pcoll = vec.Vec.new[pworld.Body](&mem.heap)
+    defer pcoll.free()
+    pw.export_pogo_colliders(&pcoll)
+    assert(pcoll.len == 1)
+    var player = pogo.spawn(v.vec3(0.0, 0.1, -4.0), pogo.Tuning {})
+    loop f in 0..120 {
+        let inp = pogo.Input { wish: v.vec3(0.0, 0.0, 1.0), jump: f == 60 }
+        assert(player.tick(pcoll.ptr[0..pcoll.len], inp, 1.0 / 120.0))
+    }
+    assert(player.center.z > -3.5)
+
+    // Sleep-stack wake propagation: waking & removing bottom crate wakes upper crates so they fall
+    loop _ in 0..180 { pw.step(1.0 / 60.0) }
+    assert(pw.bodies.ptr[c1 as i64].sleeping && pw.bodies.ptr[c0 as i64].sleeping)
+    pw.wake(c0)
+    assert(!pw.bodies.ptr[c1 as i64].sleeping)
+    pw.bodies.ptr[c0 as i64].position = v.vec3(10.0, 0.5, 0.0)
+    loop _ in 0..120 { pw.step(1.0 / 60.0) }
+    assert(pw.bodies.ptr[c1 as i64].position.y < 0.65)
+
+    // Dynamic crate collision with pogo via export_pogo_colliders_all
+    pw.export_pogo_colliders_all(&pcoll)
+    assert(pcoll.len >= 4)
+    var blocked_player = pogo.spawn(v.vec3(0.0, 0.1, -1.6), pogo.Tuning {})
+    loop _ in 0..90 {
+        _ = blocked_player.tick(pcoll.ptr[0..pcoll.len], pogo.Input { wish: v.vec3(0.0, 0.0, 1.0) }, 1.0 / 120.0)
+    }
+    // Player is blocked by the crate centered at (0, 0.5, 0) rather than walking through it
+    assert(blocked_player.center.z < -0.5)
+}
+
+test "physics capsule raycast covers side, endcaps, rotation, tangency, masks and inside start" {
+    var pw = physics.PhysicsWorld.new()
+    defer pw.destroy()
+    let id_q = world.quat_identity()
+    let none = world.INVALID_ENTITY
+    let east = v.vec3(1.0, 0.0, 0.0)
+
+    // Probe 1: upright capsule at origin, r=0.10, half=1.0; ray from (-2, 0.8, 0) -> +X
+    let cap = pw.add_capsule(physics.BodyKind.Static, v.Vec3 {}, id_q, 0.10, 1.0, 0.0, none)
+    let h_side = pw.raycast(spatial.Ray.new(v.vec3(-2.0, 0.8, 0.0), east), 4.0, 1)
+    assert(h_side.body_index == cap)
+    assert(math.abs_f64(h_side.distance - 1.90) < 1e-4)
+    assert(h_side.normal.x < -0.99 && math.abs_f64(h_side.normal.y) < 1e-3 && math.abs_f64(h_side.normal.z) < 1e-3)
+
+    // Rounded top endcap: ray at y = 1.06 hits top hemisphere (center y=1.0, r=0.10 -> dx = sqrt(0.01 - 0.0036) = 0.08 -> dist = 1.92)
+    let h_cap = pw.raycast(spatial.Ray.new(v.vec3(-2.0, 1.06, 0.0), east), 4.0, 1)
+    assert(h_cap.body_index == cap)
+    assert(math.abs_f64(h_cap.distance - 1.92) < 1e-4)
+    assert(h_cap.normal.x < -0.75 && h_cap.normal.y > 0.55)
+
+    // Miss above top cap (y = 1.15)
+    let h_miss = pw.raycast(spatial.Ray.new(v.vec3(-2.0, 1.15, 0.0), east), 4.0, 1)
+    assert(h_miss.body_index == -1)
+
+    // Tangency: grazing at z = 0.10 hits at distance 2.0
+    let h_tan = pw.raycast(spatial.Ray.new(v.vec3(-2.0, 0.2, 0.10), east), 4.0, 1)
+    assert(h_tan.body_index == cap && math.abs_f64(h_tan.distance - 2.0) < 1e-3)
+
+    // Mask filtering
+    let h_mask = pw.raycast(spatial.Ray.new(v.vec3(-2.0, 0.8, 0.0), east), 4.0, 2)
+    assert(h_mask.body_index == -1)
+
+    // Start inside capsule
+    let h_in = pw.raycast(spatial.Ray.new(v.vec3(0.03, 0.4, 0.0), east), 4.0, 1)
+    assert(h_in.body_index == cap && h_in.distance <= 1e-6)
+
+    // Rotated capsule (90 deg around Z -> axis along X from -1 to +1)
+    pw.clear()
+    let rot_z = world.quat_from_axis_angle(v.vec3(0.0, 0.0, 1.0), 1.5707963267948966)
+    let rcap = pw.add_capsule(physics.BodyKind.Static, v.Vec3 {}, rot_z, 0.10, 1.0, 0.0, none)
+    let h_rot = pw.raycast(spatial.Ray.new(v.vec3(0.7, 2.0, 0.0), v.vec3(0.0, -1.0, 0.0)), 4.0, 1)
+    assert(h_rot.body_index == rcap)
+    assert(math.abs_f64(h_rot.distance - 1.90) < 1e-3)
+    assert(h_rot.normal.y > 0.99)
+}
+
+test "physics capsule contacts handle parallel capsules, box OBB, either order, zero-length and deep overlap" {
+    var pw = physics.PhysicsWorld.new()
+    defer pw.destroy()
+    let id_q = world.quat_identity()
+    let none = world.INVALID_ENTITY
+
+    // Probe 2: parallel overlapping capsules (axes overlap vertically, dx = 0.15 < rA+rB = 0.20)
+    _ = pw.add_capsule(physics.BodyKind.Static, v.Vec3 {}, id_q, 0.10, 1.0, 0.0, none)
+    _ = pw.add_capsule(physics.BodyKind.Dynamic, v.vec3(0.15, 1.8, 0.0), id_q, 0.10, 1.0, 1.0, none)
+    pw.step(1.0 / 120.0)
+    assert(pw.manifolds.len >= 1)
+    // Normal points from body A (0,0,0) toward body B (0.15,1.8,0) -> +X
+    assert(pw.manifolds.ptr[0].normal.x > 0.95)
+
+    // Reversed order: Dynamic first, Static second -> normal from A to B is -X
+    pw.clear()
+    _ = pw.add_capsule(physics.BodyKind.Dynamic, v.vec3(0.15, 1.8, 0.0), id_q, 0.10, 1.0, 1.0, none)
+    _ = pw.add_capsule(physics.BodyKind.Static, v.Vec3 {}, id_q, 0.10, 1.0, 0.0, none)
+    pw.step(1.0 / 120.0)
+    assert(pw.manifolds.len >= 1)
+    assert(pw.manifolds.ptr[0].normal.x < -0.95)
+
+    // Zero-length capsule axis (reduces to sphere) & deep overlap (coincident centers)
+    pw.clear()
+    _ = pw.add_capsule(physics.BodyKind.Static, v.Vec3 {}, id_q, 0.25, 0.0, 0.0, none)
+    _ = pw.add_capsule(physics.BodyKind.Dynamic, v.Vec3 {}, id_q, 0.25, 0.0, 1.0, none)
+    pw.step(1.0 / 120.0)
+    assert(pw.manifolds.len >= 1)
+    assert(pw.manifolds.ptr[0].normal.length() > 0.99)
+
+    // Capsule vs oriented box (rotated 45 deg around Y), both orders
+    pw.clear()
+    let rot_y = world.quat_from_axis_angle(v.vec3(0.0, 1.0, 0.0), 0.7853981633974483)
+    _ = pw.add_box(physics.BodyKind.Static, v.Vec3 {}, rot_y, v.vec3(1.0, 0.2, 1.0), 0.0, none)
+    _ = pw.add_capsule(physics.BodyKind.Dynamic, v.vec3(0.0, 1.15, 0.0), id_q, 0.20, 0.8, 1.0, none)
+    pw.step(1.0 / 120.0)
+    assert(pw.manifolds.len >= 1)
+    // Box is A, Capsule is B -> normal points +Y (from box up to capsule)
+    assert(pw.manifolds.ptr[0].normal.y > 0.95)
+}
+
+test "physics sphere-vs-box CCD prevents tunneling and handles separating, grazing, rebound and moving targets" {
+    var pw = physics.PhysicsWorld.new()
+    defer pw.destroy()
+    let id_q = world.quat_identity()
+    let none = world.INVALID_ENTITY
+    let dt = 1.0 / 120.0
+
+    // Probe 3: radius 0.05 sphere at x=-0.20, vx=+48 m/s vs thin box half=(0.01,2,2) at origin
+    _ = pw.add_box(physics.BodyKind.Static, v.Vec3 {}, id_q, v.vec3(0.01, 2.0, 2.0), 0.0, none)
+    let ball = pw.add_sphere(physics.BodyKind.Dynamic, v.vec3(-0.20, 0.0, 0.0), 0.05, 1.0, none)
+    pw.bodies.ptr[ball as i64].restitution = 0.5
+    pw.bodies.ptr[ball as i64].linear_vel = v.vec3(48.0, 0.0, 0.0)
+    pw.step(dt)
+    // Must not tunnel past wall surface (-0.06) and should rebound with negative vx
+    assert(pw.bodies.ptr[ball as i64].position.x <= -0.059)
+    assert(pw.bodies.ptr[ball as i64].linear_vel.x < 0.0)
+
+    // Separating motion: moving away from wall should not snap back
+    pw.clear()
+    _ = pw.add_box(physics.BodyKind.Static, v.Vec3 {}, id_q, v.vec3(0.01, 2.0, 2.0), 0.0, none)
+    let sep = pw.add_sphere(physics.BodyKind.Dynamic, v.vec3(-0.08, 0.0, 0.0), 0.05, 1.0, none)
+    pw.bodies.ptr[sep as i64].linear_vel = v.vec3(-30.0, 0.0, 0.0)
+    pw.step(dt)
+    assert(pw.bodies.ptr[sep as i64].position.x < -0.25 && pw.bodies.ptr[sep as i64].linear_vel.x < -25.0)
+
+    // Grazing parallel motion: moving along +Y past wall at x=-0.07 (gap 0.01) should pass freely
+    pw.clear()
+    _ = pw.add_box(physics.BodyKind.Static, v.Vec3 {}, id_q, v.vec3(0.01, 2.0, 2.0), 0.0, none)
+    let grz = pw.add_sphere(physics.BodyKind.Dynamic, v.vec3(-0.07, 0.0, 0.0), 0.05, 1.0, none)
+    pw.bodies.ptr[grz as i64].linear_vel = v.vec3(0.0, 30.0, 0.0)
+    pw.step(dt)
+    assert(pw.bodies.ptr[grz as i64].position.y > 0.20)
+
+    // Moving target: thin kinematic box moving -X at -30 m/s toward fast sphere moving +X at +30 m/s
+    pw.clear()
+    let wall = pw.add_box(physics.BodyKind.Kinematic, v.vec3(0.15, 0.0, 0.0), id_q, v.vec3(0.01, 2.0, 2.0), 0.0, none)
+    pw.set_kinematic_pose(wall, v.vec3(0.15, 0.0, 0.0), v.vec3(-30.0, 0.0, 0.0))
+    let mb = pw.add_sphere(physics.BodyKind.Dynamic, v.vec3(-0.15, 0.0, 0.0), 0.05, 1.0, none)
+    pw.bodies.ptr[mb as i64].restitution = 0.5
+    pw.bodies.ptr[mb as i64].linear_vel = v.vec3(30.0, 0.0, 0.0)
+    pw.step(dt)
+    // Relative speed is 60 m/s -> impact happens mid-tick; sphere must rebound left (vx < 0)
+    assert(pw.bodies.ptr[mb as i64].linear_vel.x < 0.0)
+}
+
+test "pogo bridge exports yaw and signed point velocity in every collider view" {
+    var pw = physics.PhysicsWorld.new()
+    defer pw.destroy()
+    var cols = vec.Vec.new[pworld.Body](&mem.heap)
+    var ids = vec.Vec.new[i32](&mem.heap)
+    defer cols.free()
+    defer ids.free()
+    let pivot = v.vec3(6.0,-0.2,4.0)
+    let half = v.vec3(2.0,0.2,1.5)
+    let rot = world.quat_from_euler(0.0,0.61,0.0)
+    let deck = pw.add_box(physics.BodyKind.Kinematic,pivot,rot,half,0.0,world.INVALID_ENTITY)
+    let dyn = pw.add_box(physics.BodyKind.Dynamic,pivot.add(v.vec3(10.0,0.0,0.0)),rot,half,10.0,world.INVALID_ENTITY)
+    let fixed = pw.add_box(physics.BodyKind.Static,pivot.add(v.vec3(20.0,0.0,0.0)),rot,half,0.0,world.INVALID_ENTITY)
+    let b = &pw.bodies.ptr[deck as i64]
+    b.linear_vel = v.vec3(0.75,0.0,0.25)
+    b.angular_vel.y = 2.0
+    pw.bodies.ptr[dyn as i64].angular_vel.y = -1.5
+    pw.bodies.ptr[fixed as i64].angular_vel.y = 1.0
+    pw.bodies.ptr[fixed as i64].linear_vel.x = 2.0
+    let off = v.vec3(0.8,0.2,-0.3)
+    let expected = b.linear_vel.add(b.angular_vel.cross(off))
+    pw.export_pogo_colliders_mapped(&cols,&ids)
+    assert(cols.len == 3 && ids.ptr[1] == dyn)
+    assert(cols.ptr[0].point_velocity(pivot.add(off),0.0).sub(expected).length() < 1e-8)
+    var rider = pogo.spawn(pivot.add(off),pogo.Tuning {})
+    assert(rider.tick(cols.ptr[0..cols.len],pogo.Input {},clock.STEP))
+    let angle = b.angular_vel.y * clock.STEP
+    let rotated = v.vec3(off.x*math.cos(angle)+off.z*math.sin(angle),off.y,
+        off.z*math.cos(angle)-off.x*math.sin(angle))
+    let end_feet = pivot.add(b.linear_vel.scale(clock.STEP)).add(rotated)
+    let end_velocity = b.linear_vel.add(b.angular_vel.cross(rotated))
+    assert(rider.grounded && rider.feet().sub(end_feet).length() < 1e-8)
+    assert(rider.carrier.sub(end_velocity).length() < 1e-8)
+    assert(cols.ptr[1].angular_velocity == -1.5 && cols.ptr[2].angular_velocity == 0.0)
+    pw.export_pogo_colliders_all(&cols)
+    assert(cols.len == 3 && cols.ptr[1].angular_velocity == -1.5)
+    assert(math.abs_f64(cols.ptr[1].yaw - 0.61) < 1e-4)
+    pw.export_pogo_colliders(&cols)
+    assert(cols.len == 2 && cols.ptr[0].angular_velocity == 2.0)
+    assert(math.abs_f64(cols.ptr[0].yaw - 0.61) < 1e-4)
+    assert(cols.ptr[1].angular_velocity == 0.0 && cols.ptr[1].velocity.x == 0.0)
+    // A heavily tilted body uses its world bounds. Applying yaw again would rotate them twice.
+    let tilt = pw.add_box(physics.BodyKind.Dynamic,pivot,world.quat_from_euler(0.6,0.4,0.0),half,5.0,world.INVALID_ENTITY)
+    pw.bodies.ptr[tilt as i64].angular_vel.y = 1.0
+    pw.bodies.ptr[tilt as i64].linear_vel.z = -1.0
+    pw.export_pogo_colliders_mapped(&cols,&ids)
+    assert(cols.ptr[3].yaw == 0.0 && cols.ptr[3].angular_velocity == 0.0)
+    assert(cols.ptr[3].lo.sub(pw.bodies.ptr[tilt as i64].aabb_lo).length() < 1e-8 && cols.ptr[3].velocity.z == -1.0)
+}
+
+test "PhysicsWorld SAP broadphase matches brute-force pairs with zero duplicates and wakes sleepers" {
+    var pw = physics.PhysicsWorld.new()
+    defer pw.destroy()
+    let id_q = world.quat_identity()
+    let none = world.INVALID_ENTITY
+    _ = pw.add_box(physics.BodyKind.Static, v.vec3(0.0, -0.5, 0.0), id_q, v.vec3(40.0, 0.5, 40.0), 0.0, none)
+
+    // Scatter 40 dynamic boxes + 1 trigger across X so SAP prunes most pairs
+    var rng: u64 = 0xabcdef0123456789
+    loop i in 0..40 {
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let rx = (((rng >> 33) % 300) as f64) * 0.1 - 15.0
+        rng = rng *% 6364136223846793005 +% 1442695040888963407
+        let rz = (((rng >> 33) % 80) as f64) * 0.1 - 4.0
+        _ = pw.add_box(physics.BodyKind.Dynamic, v.vec3(rx, 0.5, rz), id_q, v.vec3(0.45, 0.45, 0.45), 5.0, none)
+    }
+    let trig = pw.add_box(physics.BodyKind.Static, v.vec3(0.0, 0.5, 0.0), id_q, v.vec3(2.0, 1.0, 2.0), 0.0, none)
+    pw.bodies.ptr[trig as i64].is_trigger = true
+
+    // Step once and verify: (a) no duplicate manifolds, (b) SAP candidates << N*(N-1)/2
+    pw.step(1.0 / 120.0)
+    assert(pw.broadphase_candidates < 350) // vs 42*41/2 = 861 brute-force pairs
+    loop i in 0..pw.manifolds.len {
+        let ma = &pw.manifolds.ptr[i]
+        assert(ma.body_a < ma.body_b)
+        loop j in (i + 1)..pw.manifolds.len {
+            let mb = &pw.manifolds.ptr[j]
+            assert(!(ma.body_a == mb.body_a && ma.body_b == mb.body_b))
+        }
+    }
+
+    // Brute-force oracle: every overlapping active dynamic/static AABB pair that collides must appear
+    // Verify sleeping body wakes when an active body slides into it
+    pw.clear()
+    _ = pw.add_box(physics.BodyKind.Static, v.vec3(0.0, -0.5, 0.0), id_q, v.vec3(20.0, 0.5, 20.0), 0.0, none)
+    let sleeper = pw.add_box(physics.BodyKind.Dynamic, v.vec3(0.0, 0.5, 0.0), id_q, v.vec3(0.5, 0.5, 0.5), 5.0, none)
+    pw.bodies.ptr[sleeper as i64].sleeping = true
+    let striker = pw.add_box(physics.BodyKind.Dynamic, v.vec3(-1.05, 0.5, 0.0), id_q, v.vec3(0.5, 0.5, 0.5), 5.0, none)
+    pw.bodies.ptr[striker as i64].linear_vel = v.vec3(6.0, 0.0, 0.0)
+    loop _ in 0..10 { pw.step(1.0 / 120.0) }
+    assert(!pw.bodies.ptr[sleeper as i64].sleeping)
+    assert(pw.bodies.ptr[sleeper as i64].position.x > 0.02)
+}

@@ -1,0 +1,69 @@
+//! Alternate a clean frame, HUD and pause screen at a fixed camera.
+//! GPU display includes tone mapping. CPU time covers the overlay submission.
+use kit.strata3d.render
+use tide_art
+use tide_world
+use tide_scene
+use tide_hud
+use std.time
+use std.fmt
+
+type Times = { values: [31]i64 = [0;31] }
+
+fn Times.insert(t: *Times,n: i64,value: i64) {
+    var i = n
+    loop i > 0 && t.values[i-1] > value {
+        t.values[i] = t.values[i-1]
+        i -= 1
+    }
+    t.values[i] = value
+}
+
+up fn main() -> i64 {
+    var r = render.Renderer { samples:4 }
+    defer r.destroy()
+    assert(r.resize(1280,720) && r.select(render.Backend.Vulkan))
+    let g = r.gpu
+    assert(g != null)
+    if g.profile.period_ns <= 0.0 {
+        fmt.println("GPU timestamps unavailable")
+        return 2
+    }
+    g.profile.enabled = true
+    var s = tide_world.start()
+    defer s.destroy()
+    var a = tide_art.create()
+    defer a.destroy()
+    var hud = tide_hud.Hud {}
+    defer hud.free()
+    assert(hud.menu.show(false,false,true,false))
+    var display = [Times {};3]
+    var prep = [Times {};3]
+    var spans = [0 as i64;3]
+    var quads = [0 as i64;3]
+    loop n in 0..37 {
+        loop idx in 0..3 {
+            assert(tide_scene.stage(&a,&s,&r))
+            let start = time.now_ticks()
+            hud.menu.open = idx == 2
+            if idx > 0 { assert(tide_hud.draw(&hud,&a.book,&r,&s,false)) }
+            let elapsed = time.elapsed_us(start,time.now_ticks())
+            let samples = g.profile.samples
+            r.finish()
+            assert(!r.failed_gpu && g.profile.samples == samples+1)
+            if n < 6 { continue }
+            assert(g.ui_batch.upload_bytes == 0 && g.outline_loads == 1)
+            display[idx].insert(n-6,g.profile.display_us)
+            prep[idx].insert(n-6,elapsed as i64)
+            spans[idx] = g.ui_batch.spans.len
+            quads[idx] = g.ui_batch.verts.len/6
+        }
+    }
+    let names = ["clean","HUD","paused"]
+    fmt.println("1280x720 / 31 samples per mode / {} world glyphs / {} outline upload",g.signs.len/6,g.outline_loads)
+    loop i in 0..3 {
+        fmt.println("{}: median display GPU {} us / overlay CPU {} us / {} quads in {} spans",
+            names[i],display[i].values[15],prep[i].values[15],quads[i],spans[i])
+    }
+    return 0
+}

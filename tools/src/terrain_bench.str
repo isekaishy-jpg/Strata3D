@@ -1,0 +1,208 @@
+//! Milestone 12 — Release Terrain & Hybrid SDF Benchmarks (`terrain_bench.exe`).
+//! Separates height gen, erosion, unpruned vs pruned SDF extraction evals & time,
+//! full coastal chunk build, `.sterr` cold bake vs warm load, single edit latency,
+//! collision TriMesh build, kit.nav build, and zero steady-state query allocations.
+use kit.strata3d.geometry
+use kit.strata3d.sdf_field as sf
+use kit.strata3d.sdf_extract as se
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_world as tw
+use kit.strata3d.terrain_sim as ts
+use kit.jobs.pool as jp
+use kit.math.linalg as v
+use kit.nav.types as nt
+use std.io
+use std.mem
+use std.sort
+use std.time
+
+type CountingAlloc = {
+    backing: mem.Allocator,
+    alloc_calls: i64 = 0,
+    live_bytes: i64 = 0,
+}
+
+fn CountingAlloc.alloc(self: *CountingAlloc, size: u64, align: u64) -> ?*u8 {
+    let p = self.backing.alloc(size, align)
+    if p != null { self.alloc_calls += 1; self.live_bytes += size as i64 }
+    return p
+}
+
+fn CountingAlloc.resize(self: *CountingAlloc, ptr: *u8, old_size: u64, new_size: u64, align: u64) -> bool {
+    let r = self.backing.resize(ptr, old_size, new_size, align)
+    if r { self.live_bytes += (new_size as i64) - (old_size as i64) }
+    return r
+}
+
+fn CountingAlloc.free(self: *CountingAlloc, ptr: *u8, size: u64, align: u64) {
+    self.backing.free(ptr, size, align)
+    self.live_bytes -= size as i64
+}
+
+fn cmp_i64(a: i64, b: i64) -> i64 {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+up fn main() -> i64 {
+    var ca = CountingAlloc { backing: &mem.heap }
+    let alloc: mem.Allocator = &ca
+
+    // 1. Height generation & Erosion
+    var bw = tg.TerrainRecipe.breakwater_reach(alloc, 104729)
+    let t_h0 = time.now_ns()
+    var h_csum = 0.0; var sm: i32 = -1
+    loop iz in 0..100 {
+        loop ix in 0..100 {
+            h_csum += bw.eval_height(-50.0 + (ix as f64), -50.0 + (iz as f64), &sm)
+        }
+    }
+    let h_us = (time.now_ns() - t_h0) / 1000
+    io.print("BENCH_HEIGHT samples=10000 total_us="); io.print_i64(h_us)
+    io.print(" csum="); io.println_i64(h_csum as i64)
+
+    let t_e0 = time.now_ns()
+    let (eg, est) = tg.run_erosion(alloc, &bw, -64.0, -64.0, 2.0, 64, 64, 10)
+    let e_us = (time.now_ns() - t_e0) / 1000
+    var eg_m = eg; eg_m.destroy()
+    io.print("BENCH_EROSION grid=64x64 iters=10 total_us="); io.print_i64(e_us)
+    io.print(" max_flow="); io.println_i64(est.max_flow as i64)
+
+    // 2. Unpruned vs Pruned SDF Extraction (distance evals & time)
+    var sp = sf.FieldRecipe.new(alloc); defer sp.destroy()
+    _ = sp.add(sf.FieldOp { prim: sf.PrimKind.Sphere, combine: sf.CombineKind.Union, mat: 1, p0: v.Vec3 {}, radius: 1.6 })
+    var m_u = geometry.Mesh.new(); defer m_u.destroy()
+    var m_p = geometry.Mesh.new(); defer m_p.destroy()
+    let cu = se.ExtractConfig { origin: v.vec3(-6.0, -6.0, -6.0), cell_size: 0.5, nx: 24, ny: 24, nz: 24, lipschitz: 1.0, use_hermite: false, enable_pruning: false }
+    let cp = se.ExtractConfig { origin: v.vec3(-6.0, -6.0, -6.0), cell_size: 0.5, nx: 24, ny: 24, nz: 24, lipschitz: 1.0, use_hermite: false, enable_pruning: true }
+    let t_u0 = time.now_ns(); let su = se.extract_volume(alloc, &sp, cu, &m_u); let u_us = (time.now_ns() - t_u0) / 1000
+    let t_p0 = time.now_ns(); let sp_st = se.extract_volume(alloc, &sp, cp, &m_p); let p_us = (time.now_ns() - t_p0) / 1000
+    io.print("BENCH_EXTRACT unpruned_evals="); io.print_i64(su.distance_evals)
+    io.print(" unpruned_us="); io.print_i64(u_us)
+    io.print(" pruned_evals="); io.print_i64(sp_st.distance_evals)
+    io.print(" pruned_us="); io.println_i64(p_us)
+
+    // 3. Full 4x4 Breakwater Reach chunk build, cold bake, warm load, single edit, TriMesh & NavMesh
+    var w = ts.TerrainWorld.new(alloc, bw)
+    let t_w0 = time.now_ns()
+    w.build_region(-2, 1, -2, 1, v.vec3(-10.0, 6.0, 4.0), false)
+    let w_us = (time.now_ns() - t_w0) / 1000
+
+    let t_bk0 = time.now_ns()
+    var cache = ts.save_cache(alloc, &w); defer cache.free()
+    let bk_us = (time.now_ns() - t_bk0) / 1000
+
+    let t_ld0 = time.now_ns()
+    var rel = ts.load_cache(alloc, cache.ptr[0..cache.len]) catch { w.destroy(); return 1 }
+    let ld_us = (time.now_ns() - t_ld0) / 1000
+    rel.destroy()
+
+    let t_ed0 = time.now_ns()
+    let ed_dirty = w.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-16.0, 6.2, -10.0), radius: 3.0 }, null)
+    let ed_us = (time.now_ns() - t_ed0) / 1000
+
+    let t_cm0 = time.now_ns()
+    var tm = w.build_collision_mesh(alloc)
+    let cm_us = (time.now_ns() - t_cm0) / 1000
+
+    // Zero steady-state query allocations on TriMesh.down!
+    let allocs_before_q = ca.alloc_calls
+    var q_csum = 0.0
+    let t_q0 = time.now_ns()
+    loop i in 0..2000 {
+        let x = -30.0 + ((i % 60) as f64)
+        let hit = tm.down(v.vec3(x, 30.0, 4.0), 60.0, 1)
+        if hit != null { q_csum += hit.fraction }
+    }
+    let q_ns = (time.now_ns() - t_q0) / 2000
+    let q_allocs = ca.alloc_calls - allocs_before_q
+    tm.free()
+
+    var nav_cfg = nt.BuildConfig.pedestrian(); nav_cfg.cell_size = 0.5; nav_cfg.tile_cells = 32
+    let t_nv0 = time.now_ns()
+    var nav = w.build_navmesh(alloc, nav_cfg) catch { w.destroy(); return 2 }
+    let nv_us = (time.now_ns() - t_nv0) / 1000
+    nav.destroy()
+
+    var total_tris: i64 = 0
+    loop i in 0..w.chunks.len { total_tris += w.chunks.ptr[i].tri_count }
+    io.print("BENCH_WORLD chunks="); io.print_i64(w.chunks.len)
+    io.print(" tris="); io.print_i64(total_tris)
+    io.print(" build_us="); io.print_i64(w_us)
+    io.print(" bake_us="); io.print_i64(bk_us)
+    io.print(" load_us="); io.print_i64(ld_us)
+    io.print(" edit_dirty="); io.print_i64(ed_dirty)
+    io.print(" edit_us="); io.println_i64(ed_us)
+    io.print("BENCH_SIM trimesh_us="); io.print_i64(cm_us)
+    io.print(" query_ns="); io.print_i64(q_ns)
+    io.print(" query_allocs="); io.print_i64(q_allocs)
+    io.print(" nav_us="); io.print_i64(nv_us)
+    io.print(" q_csum="); io.println_i64(q_csum as i64)
+
+    // 4. Incremental navigation: first sync (all tiles) vs sync after one carve (touched tiles)
+    var tn = ts.TerrainNav.new(alloc, nav_cfg) catch { w.destroy(); return 3 }
+    let t_ns0 = time.now_ns()
+    _ = tn.sync(&w)
+    let ns_full_us = (time.now_ns() - t_ns0) / 1000
+    let tiles_full = tn.last_rebuilt_tiles
+    _ = w.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-24.0, 7.0, -2.0), radius: 3.0 }, null)
+    let t_ns1 = time.now_ns()
+    _ = tn.sync(&w)
+    let ns_edit_us = (time.now_ns() - t_ns1) / 1000
+    io.print("BENCH_NAV full_build_us="); io.print_i64(nv_us)
+    io.print(" first_sync_us="); io.print_i64(ns_full_us)
+    io.print(" tiles="); io.print_i64(tiles_full)
+    io.print(" edit_sync_us="); io.print_i64(ns_edit_us)
+    io.print(" edit_chunks="); io.print_i64(tn.last_changed_chunks)
+    io.print(" edit_tiles="); io.println_i64(tn.last_rebuilt_tiles)
+    tn.destroy()
+    _ = w.undo(null) // later benches measure the unedited chunks
+
+    // 6. kit.jobs: serial vs pooled, for a 6x6 mixed-LOD region build and a promoting edit
+    let pool = jp.Pool.new(&mem.heap, jp.default_workers())
+    var times = [0 as i64; 4]
+    loop mode in 0..2 {
+        var wj = ts.TerrainWorld.new(&mem.heap, tg.TerrainRecipe.breakwater_reach(&mem.heap, 104729))
+        if mode == 1 { wj.pool = pool }
+        let t_r = time.now_ns()
+        wj.build_region(-3, 2, -3, 2, v.vec3(0.0, 0.0, 70.0), false)
+        times[mode * 2] = (time.now_ns() - t_r) / 1000
+        var mh: i32 = -1
+        let hy = wj.recipe.eval_height(-70.0, -70.0, &mh)
+        let t_e = time.now_ns()
+        _ = wj.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-70.0, hy, -70.0), radius: 3.0 }, null)
+        times[mode * 2 + 1] = (time.now_ns() - t_e) / 1000
+        wj.pool = null
+        wj.destroy()
+    }
+    io.print("BENCH_JOBS workers="); io.print_i64(pool.worker_count())
+    io.print(" region36_serial_us="); io.print_i64(times[0])
+    io.print(" region36_pooled_us="); io.print_i64(times[2])
+    io.print(" promoting_edit_serial_us="); io.print_i64(times[1])
+    io.print(" promoting_edit_pooled_us="); io.println_i64(times[3])
+    pool.destroy()
+
+    // 5. Per-chunk build cost by kind (median of 9 builds each; what one streamer build costs)
+    let kinds_cx = [5 as i32, 5, 5, 0, -1]
+    let kinds_cz = [5 as i32, 5, 5, 0, -1]
+    let kinds_lod = [0 as i32, 1, 2, 0, 0]
+    let kinds_name = ["hf_lod0", "hf_lod1", "hf_lod2", "vol_arch_lod0", "vol_tunnel_lod0"]
+    loop k in 0..5 {
+        var t = [0 as i64; 9]
+        var tri: i64 = 0
+        loop rep in 0..9 {
+            let t0 = time.now_ns()
+            var c = tw.build_chunk(alloc, &w.recipe, kinds_cx[k], kinds_cz[k], kinds_lod[k], 1)
+            t[rep] = (time.now_ns() - t0) / 1000
+            tri = c.tri_count
+            c.destroy()
+        }
+        sort.quicksort[i64](t[0..9], cmp_i64)
+        io.print("BENCH_CHUNK "); io.print(kinds_name[k])
+        io.print(" tris="); io.print_i64(tri)
+        io.print(" build_us_med="); io.print_i64(t[4])
+        io.print(" build_us_max="); io.println_i64(t[8])
+    }
+
+    w.destroy()
+    return 0
+}

@@ -1,0 +1,34 @@
+//! Fixed-tick camera positions. Capture BEFORE each simulation step, then
+//! sample with the clock's remainder. Orientation always comes from live input.
+use kit.math.linalg as v
+use std.math
+
+up type Motion = {
+    previous: v.Vec3 = v.Vec3 {},
+    valid: bool = false,
+}
+
+up fn Motion.capture(m: *Motion, eye: v.Vec3) {
+    m.previous = eye
+    m.valid = true
+}
+
+/// Discard a discontinuous interval on teleport, mode switch or respawn.
+up fn Motion.cut(m: *Motion) { m.valid = false }
+
+up fn Motion.sample(m: *Motion, current: v.Vec3, alpha: f64) -> v.Vec3 {
+    if !m.valid || alpha >= 1.0 { return current }
+    return m.previous.lerp(current, math.max_f64(0.0, alpha))
+}
+
+/// Standalone snapshots default to the current pose. Host-driven draws also
+/// request intermediate frames while there is motion to interpolate.
+up type Frame = { alpha: f64 = 1.0, moving: bool = false }
+
+up fn Frame.eye(f: *Frame, m: *Motion, current: v.Vec3) -> v.Vec3 {
+    if m.valid {
+        let d = current.sub(m.previous)
+        if d.dot(d) > 1e-16 { f.moving = true }
+    }
+    return m.sample(current, f.alpha)
+}

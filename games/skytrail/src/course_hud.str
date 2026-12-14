@@ -1,0 +1,45 @@
+//! Skytrail's course HUD (gate progress over the flight), split from the engine's hud module.
+use kit.strata3d.canvas
+use flight
+use kit.strata3d.hud
+
+fn label(p: *canvas.Canvas, y: i32, size: i32, s: str, ink: u32) {
+    let x = (p.width - (s.len as i32 * 6 - 1) * size) / 2
+    hud.text(p, x + 1, y + 2, size, s, 0x302239)
+    hud.text(p, x, y, size, s, ink)
+}
+
+up fn draw(p: *canvas.Canvas, g: *flight.Flight, hot: bool) {
+    let mid = p.width / 2
+    let h = p.height
+    let digits = "012345678"
+    p.fill_rect(17, 16, 21, 31, 0xff7948)
+    hud.text(p, 29, 19, 2, "SKYTRAIL", 0x322542)
+    hud.text(p, 28, 17, 2, "SKYTRAIL", 0xffefd1)
+    let x = p.width - 254
+    loop i in 0..flight.TOTAL {
+        let left = x + i as i32 * 16
+        var color: u32 = 0x554468
+        if i < g.passed {
+            color = if g.collected[i] { 0xffdc64 as u32 } else { 0xe77775 as u32 }
+        } else if i == g.passed { color = 0xfff7de }
+        p.fill_rect(left, 20, left + 12, 26, color)
+    }
+    if g.finished() {
+        label(p, 62, 4, "FLIGHT COMPLETE", 0xfff2cc)
+        hud.text(p, mid - 25, 103, 3, digits[g.score..(g.score+1)], 0x322542)
+        hud.text(p, mid - 7, 103, 3, "/8", 0x322542)
+        hud.text(p, mid - 26, 101, 3, digits[g.score..(g.score+1)], 0xffe75c)
+        hud.text(p, mid - 8, 101, 3, "/8", 0xffe75c)
+        p.fill_rect(mid - 115, h - 65, mid + 115, h - 32, if hot { 0x54375e as u32 } else { 0x241e3b as u32 })
+        label(p, h - 56, 2, "FLY AGAIN", 0xfff7da)
+    } else if !g.active {
+        let action = if g.pos.z > 0.0 { "RESUME   /   SPACE" } else { "FLY   /   SPACE" }
+        p.fill_rect(mid - 115, h - 65, mid + 115, h - 32, if hot { 0x54375e as u32 } else { 0x241e3b as u32 })
+        p.fill_rect(mid - 115, h - 65, mid - 111, h - 32, 0xffb142)
+        label(p, h - 56, 2, action, 0xffea9f)
+        label(p, h - 23, 1, "MOUSE OR WASD   /   LEFT ALT RELEASES MOUSE   /   F1 SETTINGS", 0xffffff)
+    } else if g.flash > 0.0 && g.passed > 0 {
+        if g.collected[g.passed - 1] { label(p, 48, 2, "PERFECT", 0xffec72) } else { label(p, 48, 2, "MISSED", 0xffc5ae) }
+    }
+}

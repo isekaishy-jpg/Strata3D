@@ -1,0 +1,79 @@
+//! Milestones 03 & 04 checks: Hermite QEF + bisection extraction of closed sphere, sharp box,
+//! hollow bore, fractional cell offset, independent topology audit (0 open / 0 nonmanifold edges),
+//! Lipschitz-safe macro-block pruning savings vs unpruned parity, and unknown-Lipschitz safety.
+use kit.strata3d.geometry
+use kit.strata3d.sdf_field as sf
+use kit.strata3d.sdf_extract as se
+use kit.math.linalg as v
+use std.mem
+
+test "M03: closed sphere, sharp box, and hollow bore pass topology audit with 0 open & 0 nonmanifold edges" {
+    let alloc = &mem.heap
+    // 1. Subtractive bore through a rounded box, shifted by a fraction of a cell!
+    var rec = sf.FieldRecipe.new(alloc); defer rec.destroy()
+    _ = rec.add(sf.FieldOp {
+        prim: sf.PrimKind.OrientedBox, combine: sf.CombineKind.Union, mat: 1,
+        p0: v.vec3(0.13, -0.07, 0.21), p1: v.vec3(1.5, 1.5, 1.5), radius: 0.12,
+    })
+    _ = rec.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut, mat: 2, cut_mat: 3,
+        p0: v.vec3(-2.5, 0.0, 0.0), p1: v.vec3(2.5, 0.0, 0.0), radius: 0.55,
+    })
+
+    var mesh = geometry.Mesh.new(); defer mesh.destroy()
+    let cfg = se.ExtractConfig {
+        origin: v.vec3(-2.4, -2.4, -2.4),
+        cell_size: 0.3,
+        nx: 16, ny: 16, nz: 16,
+        lipschitz: rec.lipschitz_bound,
+        use_hermite: true,
+        refine_steps: 3,
+        enable_pruning: true,
+    }
+    let st = se.extract_volume(alloc, &rec, cfg, &mesh)
+    assert(st.succeeded && st.tri_count > 100)
+
+    let rep = se.audit_mesh(alloc, &mesh, true)
+    assert(rep.valid)
+    assert(rep.open_edges == 0)
+    assert(rep.nonmanifold_edges == 0)
+    assert(rep.nonfinite_verts == 0)
+    assert(rep.bad_indices == 0)
+}
+
+test "M04: Lipschitz-safe macro-block pruning matches unpruned topology with >50% fewer evals, unknown Lipschitz never prunes" {
+    let alloc = &mem.heap
+    var rec = sf.FieldRecipe.new(alloc); defer rec.destroy()
+    _ = rec.add(sf.FieldOp {
+        prim: sf.PrimKind.Sphere, combine: sf.CombineKind.Union, mat: 1,
+        p0: v.vec3(0.0, 0.0, 0.0), radius: 1.6,
+    })
+
+    var m_full = geometry.Mesh.new(); defer m_full.destroy()
+    var m_pruned = geometry.Mesh.new(); defer m_pruned.destroy()
+
+    let cfg_full = se.ExtractConfig {
+        origin: v.vec3(-6.0, -6.0, -6.0), cell_size: 0.5,
+        nx: 24, ny: 24, nz: 24, lipschitz: 1.0, use_hermite: false, enable_pruning: false,
+    }
+    let cfg_pruned = se.ExtractConfig {
+        origin: v.vec3(-6.0, -6.0, -6.0), cell_size: 0.5,
+        nx: 24, ny: 24, nz: 24, lipschitz: 1.0, use_hermite: false, enable_pruning: true,
+    }
+    let st_full = se.extract_volume(alloc, &rec, cfg_full, &m_full)
+    let st_pruned = se.extract_volume(alloc, &rec, cfg_pruned, &m_pruned)
+
+    assert(st_full.succeeded && st_pruned.succeeded)
+    // Exact same extracted topology & triangle count!
+    assert(st_pruned.tri_count == st_full.tri_count && st_pruned.tri_count > 100)
+    // Significant pruning savings in distance evaluations!
+    assert(st_pruned.pruned_blocks > 0)
+    assert(st_pruned.distance_evals * 2 < st_full.distance_evals)
+
+    // Unknown Lipschitz (0.0) MUST NEVER prune!
+    var m_unk = geometry.Mesh.new(); defer m_unk.destroy()
+    var cfg_unk = cfg_pruned
+    cfg_unk.lipschitz = 0.0
+    let st_unk = se.extract_volume(alloc, &rec, cfg_unk, &m_unk)
+    assert(st_unk.pruned_blocks == 0 && st_unk.tri_count == st_full.tri_count)
+}

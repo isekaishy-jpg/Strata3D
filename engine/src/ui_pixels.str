@@ -1,0 +1,186 @@
+//! Reference backend for kit.ui.draw. Paint directly over an opaque software
+//! target, in display space. The caller owns images and atlas data throughout.
+use kit.ui.draw as ui
+use kit.text.atlas
+use kit.text.glyph
+use kit.pixelbuffer.buffer
+use texture
+use outlines
+use overlay
+use std.math
+
+up type Image = { id: ui.ImageId,pixels: texture.Pixels,filter: overlay.Filter = overlay.Filter.Smooth }
+
+fn lookup(images: []Image,id: ui.ImageId) -> ?*Image {
+    loop i in 0..images.len {
+        if images[i].id == id { return &images[i] }
+    }
+    return null
+}
+
+fn mul(a: u32,b: u32) -> u32 { return ((a & 255)*(b & 255)+127)/255 }
+
+fn sample(x: i32,start: i32,end: i32,u: f32,v: f32,dim: i32) -> i64 {
+    let f = (x as f64+0.5-start as f64)/(end as f64-start as f64)
+    let i = ((u as f64+f*(v as f64-u as f64))*dim as f64) as i64
+    if i < 0 { return 0 }
+    if i >= dim as i64 { return dim as i64-1 }
+    return i
+}
+
+// Mirror ui.frag in texel coordinates. A reduction averages up to four
+// bilinear samples per axis. Clamp each to the submitted atlas rectangle.
+type Axis = { start: f64,step: f64,lo: f64,hi: f64,count: i64 }
+fn axis(u: f32,v: f32,dim: u32,length: i32) -> Axis {
+    let start = u as f64*dim as f64
+    let end = v as f64*dim as f64
+    let step = (end-start)/length as f64
+    let last = dim as f64-1.0
+    let lo = math.clamp_f64(math.floor(start+0.001),0.0,last)
+    let hi = math.clamp_f64(math.ceil(end-0.001)-1.0,lo,last)
+    return Axis { start:start,step:step,lo:lo,hi:hi,
+        count:math.clamp_f64(math.ceil(step*0.5-0.001),1.0,4.0) as i64 }
+}
+
+type Weights = { index: [8]i64, weight: [8]f64 }
+fn weights(a: *Axis,pos: i64,stride: i64,w: *Weights) {
+    loop i in 0..a.count {
+        let offset = pos as f64+(i as f64+0.5)/a.count as f64
+        let x = math.clamp_f64(a.start+offset*a.step-0.5,a.lo,a.hi)
+        let left = x as i64
+        let frac = x-left as f64
+        w.index[2*i] = left*stride
+        w.index[2*i+1] = if left < a.hi as i64 { (left+1)*stride } else { left*stride }
+        w.weight[2*i] = 1.0-frac
+        w.weight[2*i+1] = frac
+    }
+}
+
+fn smooth(dst: buffer.Pixels,c: *ui.Cmd,img: *texture.Pixels) {
+    let b = c.bounds
+    let col = c.color.rgb
+    let u = axis(c.u0,c.u1,img.width,b.right-b.left)
+    let v = axis(c.v0,c.v1,img.height,b.bottom-b.top)
+    let opacity = c.color.a as f64/(255.0*(u.count*v.count) as f64)
+    var wx = Weights { index:[0 as i64;8],weight:[0.0;8] }
+    var wy = wx
+    loop y in b.top as i64..b.bottom as i64 {
+        let row = dst.row(y as i32)
+        weights(&v,y-b.top as i64,img.width as i64*4,&wy)
+        loop x in b.left as i64..b.right as i64 {
+            weights(&u,x-b.left as i64,4,&wx)
+            var r = 0.0
+            var g = 0.0
+            var blue = 0.0
+            var alpha = 0.0
+            loop j in 0..(v.count*2) {
+                loop i in 0..(u.count*2) {
+                    let at = wy.index[j]+wx.index[i]
+                    let w = wy.weight[j]*wx.weight[i]
+                    let a = img.rgba[at+3] as u32
+                    r += w*mul(img.rgba[at] as u32,a) as f64
+                    g += w*mul(img.rgba[at+1] as u32,a) as f64
+                    blue += w*mul(img.rgba[at+2] as u32,a) as f64
+                    alpha += w*a as f64
+                }
+            }
+            if alpha <= 0.0 { continue }
+            let red = (r*((col >> 16) & 255) as f64/alpha+0.5) as u32
+            let green = (g*((col >> 8) & 255) as f64/alpha+0.5) as u32
+            let low = (blue*(col & 255) as f64/alpha+0.5) as u32
+            row[x] = glyph.blend(row[x],(red << 16) | (green << 8) | low,(alpha*opacity+0.5) as u8)
+        }
+    }
+}
+
+fn paint(dst: buffer.Pixels,c: *ui.Cmd,img: ?*texture.Pixels) {
+    let b = c.bounds
+    let col = c.color.rgb
+    if img == null && c.color.a == 255 {
+        dst.fill_rect(b.left,b.top,b.right,b.bottom,col)
+        return
+    }
+    loop y in b.top as i64..b.bottom as i64 {
+        let row = dst.row(y as i32)
+        loop x in b.left as i64..b.right as i64 {
+            var rgb = col
+            var a = c.color.a
+            if img != null {
+                let tx = sample(x as i32,b.left,b.right,c.u0,c.u1,img.width as i32)
+                let ty = sample(y as i32,b.top,b.bottom,c.v0,c.v1,img.height as i32)
+                let at = 4*(ty*img.width as i64+tx)
+                rgb = (mul(col >> 16,img.rgba[at] as u32) << 16) |
+                      (mul(col >> 8,img.rgba[at+1] as u32) << 8) | mul(col,img.rgba[at+2] as u32)
+                a = mul(a as u32,img.rgba[at+3] as u32) as u8
+            }
+            row[x] = glyph.blend(row[x],rgb,a)
+        }
+    }
+}
+
+fn text(dst: buffer.Pixels,clip: ui.PxRect,q: *atlas.Quad,p: *atlas.Atlas) -> bool {
+    let b = ui.PxRect.intersect(clip,ui.px_rect(q.left,q.top,q.right,q.bottom))
+    if b.empty() { return true }
+    let page = q.page
+    var mask = glyph.Mask {}
+    if page != null {
+        // The one-pixel outer gutter is excluded by Atlas.mask.
+        let r = atlas.Region { page:page,generation:q.generation,x:1,y:1,width:p.width-2,height:p.height-2 }
+        if !p.mask(r,&mask) { return false }
+    }
+    loop y in b.top as i64..b.bottom as i64 {
+        let row = dst.row(y as i32)
+        loop x in b.left as i64..b.right as i64 {
+            var opacity = q.opacity
+            if page != null {
+                let u = sample(x as i32,q.left,q.right,q.u0,q.u1,p.width)-1
+                let v = sample(y as i32,q.top,q.bottom,q.v0,q.v1,p.height)-1
+                if u < 0 || v < 0 || u >= mask.width as i64 || v >= mask.height as i64 { continue }
+                opacity = mul(opacity as u32,mask.data_of()[v*mask.stride as i64+u] as u32) as u8
+            }
+            row[x] = glyph.blend(row[x],q.rgb,opacity)
+        }
+    }
+    return true
+}
+
+fn outline(dst: buffer.Pixels,c: *ui.Cmd,book: *outlines.Book,shape: *outlines.Shape) {
+    let b = c.bounds
+    let dx = shape.width as f64*(c.u1-c.u0) as f64/(b.right-b.left) as f64
+    let dy = shape.height as f64*(c.v1-c.v0) as f64/(b.bottom-b.top) as f64
+    if dx <= 0.0 || dy <= 0.0 { return }
+    loop y in b.top as i64..b.bottom as i64 {
+        let row = dst.row(y as i32)
+        let v = (shape.top+shape.height*c.v0) as f64+(y as f64-b.top as f64+0.5)*dy
+        loop x in b.left as i64..b.right as i64 {
+            let u = (shape.left+shape.width*c.u0) as f64+(x as f64-b.left as f64+0.5)*dx
+            let cov = book.data.eval_coverage(&shape.info,u,v,1.0/dx,1.0/dy)
+            row[x] = glyph.blend(row[x],c.color.rgb,(cov*c.color.a as f64+0.5) as u8)
+        }
+    }
+}
+
+up fn render_shapes(dst: buffer.Pixels,list: *ui.DrawList,pages: *atlas.Atlas,images: []Image,book: ?*outlines.Book) -> bool {
+    if !dst.valid() || dst.width != list.viewport.right || dst.height != list.viewport.bottom { return false }
+    let commands = list.commands()
+    loop i in 0..commands.len {
+        let cmd = &commands[i]
+        if cmd.kind == ui.CmdKind.Text {
+            let qs = list.quads(cmd)
+            loop j in 0..qs.len { if !text(dst,cmd.clip,&qs[j],pages) { return false } }
+        } else if cmd.kind == ui.CmdKind.Image {
+            if book != null {
+                let shape = book.find(cmd.image)
+                if shape != null { outline(dst,cmd,book,shape) continue }
+            }
+            let img = lookup(images,cmd.image)
+            if img == null || !img.pixels.valid() { return false }
+            if img.filter == overlay.Filter.Smooth { smooth(dst,cmd,&img.pixels) } else { paint(dst,cmd,&img.pixels) }
+        } else { paint(dst,cmd,null) }
+    }
+    return true
+}
+
+up fn render(dst: buffer.Pixels,list: *ui.DrawList,pages: *atlas.Atlas,images: []Image) -> bool {
+    return render_shapes(dst,list,pages,images,null)
+}

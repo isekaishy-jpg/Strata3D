@@ -1,0 +1,209 @@
+// Negative inside. All extents are half sizes. Evaluate in local coordinates.
+use kit.math.linalg as v
+use std.math
+
+up type Sample = { d: f64, slot: i64 }
+up type Shape = interface {
+    fn sample(self, p: v.Vec3) -> Sample
+}
+
+fn min(a: f64,b: f64) -> f64 { return if a < b { a } else { b } }
+fn max(a: f64,b: f64) -> f64 { return if a > b { a } else { b } }
+fn sq(x: f64) -> f64 { return x*x }
+
+up fn sphere(p: v.Vec3, radius: f64, slot: i64) -> Sample {
+    return Sample { d: p.length()-radius, slot: slot }
+}
+
+up fn rounded_box(p: v.Vec3, half: v.Vec3, bevel: f64, slot: i64) -> Sample {
+    let r = max(0.0,min(bevel,min(half.x,min(half.y,half.z))))
+    let x = math.abs_f64(p.x)-half.x+r
+    let y = math.abs_f64(p.y)-half.y+r
+    let z = math.abs_f64(p.z)-half.z+r
+    let outer = math.sqrt(sq(max(x,0.0))+sq(max(y,0.0))+sq(max(z,0.0)))
+    return Sample { d: outer + min(0.0,max(x,max(y,z))) - r, slot: slot }
+}
+
+// Cylinder and torus around local Y.
+up fn cylinder(p: v.Vec3, radius: f64, height: f64, slot: i64) -> Sample {
+    let x = math.sqrt(p.x*p.x+p.z*p.z)-radius
+    let y = math.abs_f64(p.y)-height
+    return Sample { d: math.sqrt(sq(max(x,0.0))+sq(max(y,0.0))) + min(0.0,max(x,y)), slot: slot }
+}
+
+up fn torus(p: v.Vec3, radius: f64, tube: f64, slot: i64) -> Sample {
+    let x = math.sqrt(p.x*p.x+p.z*p.z)-radius
+    return Sample { d: math.sqrt(x*x+p.y*p.y)-tube, slot: slot }
+}
+
+up fn capsule(p: v.Vec3, a: v.Vec3, b: v.Vec3, radius: f64, slot: i64) -> Sample {
+    let axis = b.sub(a)
+    let delta = p.sub(a)
+    let t = min(1.0,max(0.0,delta.dot(axis)/max(axis.dot(axis),0.000000000001)))
+    return sphere(delta.sub(axis.scale(t)),radius,slot)
+}
+
+// Keep the dominant surface's material through a smooth transition.
+fn blend(a: Sample,b: Sample,width: f64,sign: f64) -> Sample {
+    var hit = if (a.d-b.d)*sign >= 0.0 { a } else { b }
+    if width > 0.0 {
+        let t = max(width-math.abs_f64(a.d-b.d),0.0)
+        hit.d += sign*t*t*0.25/width
+    }
+    return hit
+}
+
+up fn Sample.join(a: Sample,b: Sample,width: f64) -> Sample { return blend(a,b,width,-1.0) }
+up fn Sample.intersect(a: Sample,b: Sample,width: f64) -> Sample { return blend(a,b,width,1.0) }
+up fn Sample.cut(a: Sample,b: Sample,width: f64) -> Sample {
+    return a.intersect(Sample { d: -b.d, slot: b.slot },width)
+}
+
+// Map to the nearest copy of a centered finite row.
+up fn repeat_axis(x: f64, pitch: f64, count: i64) -> f64 {
+    if count <= 1 || pitch <= 0.0 { return x }
+    let edge = (count-1) as f64*0.5
+    let i = min(2.0*edge,max(0.0,math.floor(x/pitch+edge+0.5)))
+    return x-(i-edge)*pitch
+}
+
+up fn rotate_y(p: v.Vec3, radians: f64) -> v.Vec3 {
+    let c = math.cos(radians)
+    let s = math.sin(radians)
+    return v.vec3(c*p.x+s*p.z,p.y,c*p.z-s*p.x)
+}
+
+up fn rotate_x(p: v.Vec3, radians: f64) -> v.Vec3 {
+    let c = math.cos(radians)
+    let s = math.sin(radians)
+    return v.vec3(p.x, c*p.y - s*p.z, s*p.y + c*p.z)
+}
+
+up fn rotate_z(p: v.Vec3, radians: f64) -> v.Vec3 {
+    let c = math.cos(radians)
+    let s = math.sin(radians)
+    return v.vec3(c*p.x - s*p.y, s*p.x + c*p.y, p.z)
+}
+
+// Capped cone centered around local Y with base radius r at y = -h and tip at y = +h.
+up fn cone(p: v.Vec3, radius: f64, height: f64, slot: i64) -> Sample {
+    let qx = math.sqrt(p.x * p.x + p.z * p.z)
+    let qy = p.y - height
+    let h2 = 2.0 * height
+    let k1x = 0.0
+    let k1y = 0.0
+    let k2x = radius
+    let k2y = -h2
+    let ca_x = qx - min(qx, if qy < 0.0 { radius } else { 0.0 })
+    let ca_y = math.abs_f64(qy) - h2
+    let denom = max(k2x * k2x + k2y * k2y, 1e-12)
+    let t = min(1.0, max(0.0, (qx * k2x + qy * k2y) / denom))
+    let cb_x = qx - k2x * t
+    let cb_y = qy - k2y * t
+    let s = if cb_x < 0.0 && ca_y < 0.0 { -1.0 } else { 1.0 }
+    let d = s * math.sqrt(min(ca_x * ca_x + ca_y * ca_y, cb_x * cb_x + cb_y * cb_y))
+    return Sample { d: d, slot: slot }
+}
+
+// Regular hexagonal prism centered around local Y.
+up fn hex_prism(p: v.Vec3, radius: f64, height: f64, slot: i64) -> Sample {
+    let kx = -0.8660254037844386
+    let ky = 0.5
+    let kz = 0.5773502691896257
+    var px = math.abs_f64(p.x)
+    var pz = math.abs_f64(p.z)
+    let dot_k = 2.0 * min(kx * px + ky * pz, 0.0)
+    px -= dot_k * kx
+    pz -= dot_k * ky
+    let cx = px - min(radius * kz, max(-radius * kz, px))
+    let cz = pz - radius
+    let d1 = math.sqrt(cx * cx + cz * cz) * (if cz < 0.0 { -1.0 } else { 1.0 })
+    let d2 = math.abs_f64(p.y) - height
+    let d = min(max(d1, d2), 0.0) + math.sqrt(sq(max(d1, 0.0)) + sq(max(d2, 0.0)))
+    return Sample { d: d, slot: slot }
+}
+
+// Regular octahedron of half-extent size.
+up fn octahedron(p: v.Vec3, size: f64, slot: i64) -> Sample {
+    let px = math.abs_f64(p.x)
+    let py = math.abs_f64(p.y)
+    let pz = math.abs_f64(p.z)
+    return Sample { d: (px + py + pz - size) * 0.5773502691896257, slot: slot }
+}
+
+// Approximate bound-preserving ellipsoid with positive radii.
+up fn ellipsoid(p: v.Vec3, radii: v.Vec3, slot: i64) -> Sample {
+    let rx = max(radii.x, 1e-6)
+    let ry = max(radii.y, 1e-6)
+    let rz = max(radii.z, 1e-6)
+    let k0 = v.vec3(p.x / rx, p.y / ry, p.z / rz).length()
+    let k1 = v.vec3(p.x / (rx * rx), p.y / (ry * ry), p.z / (rz * rz)).length()
+    if k1 < 1e-12 { return Sample { d: -min(rx, min(ry, rz)), slot: slot } }
+    return Sample { d: k0 * (k0 - 1.0) / k1, slot: slot }
+}
+
+// Hollow tube around local Y.
+up fn hollow_cylinder(p: v.Vec3, outer_r: f64, inner_r: f64, height: f64, slot: i64) -> Sample {
+    let r = math.sqrt(p.x * p.x + p.z * p.z)
+    let mid_r = 0.5 * (outer_r + inner_r)
+    let half_w = max(0.5 * (outer_r - inner_r), 0.0)
+    let dx = math.abs_f64(r - mid_r) - half_w
+    let dy = math.abs_f64(p.y) - height
+    let d = math.sqrt(sq(max(dx, 0.0)) + sq(max(dy, 0.0))) + min(0.0, max(dx, dy))
+    return Sample { d: d, slot: slot }
+}
+
+// Domain transformations
+up fn mirror_x(p: v.Vec3) -> v.Vec3 { return v.vec3(math.abs_f64(p.x), p.y, p.z) }
+up fn mirror_y(p: v.Vec3) -> v.Vec3 { return v.vec3(p.x, math.abs_f64(p.y), p.z) }
+up fn mirror_z(p: v.Vec3) -> v.Vec3 { return v.vec3(p.x, p.y, math.abs_f64(p.z)) }
+
+// Helical twist around Y (rate in radians per unit Y).
+up fn twist_y(p: v.Vec3, rate: f64) -> v.Vec3 {
+    return rotate_y(p, rate * p.y)
+}
+
+// Smooth bend along Y into X (rate in radians per unit Y).
+up fn bend_y(p: v.Vec3, rate: f64) -> v.Vec3 {
+    let c = math.cos(rate * p.y)
+    let s = math.sin(rate * p.y)
+    return v.vec3(c * p.x - s * p.y, s * p.x + c * p.y, p.z)
+}
+
+fn atan_unit(x: f64) -> f64 {
+    // Minimax rational approximation on [0, 1], max error < 1e-6
+    let x2 = x * x
+    return x * (0.99997726 + x2 * (-0.33262347 + x2 * (0.19354346 + x2 * (-0.11643287 + x2 * (0.05265332 - 0.01172120 * x2)))))
+}
+
+fn atan2_f64(y: f64, x: f64) -> f64 {
+    let pi = 3.14159265358979323846
+    let half_pi = 1.57079632679489661923
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    let ax = math.abs_f64(x)
+    let ay = math.abs_f64(y)
+    var a = if ax >= ay { atan_unit(ay / ax) } else { half_pi - atan_unit(ax / ay) }
+    if x < 0.0 { a = pi - a }
+    return if y < 0.0 { -a } else { a }
+}
+
+// Fold space into `count` symmetric angular sectors around local Y.
+up fn polar_repeat_y(p: v.Vec3, count: i64) -> v.Vec3 {
+    if count <= 1 { return p }
+    let sector = 6.283185307179586 / count as f64
+    let a = atan2_f64(p.z, p.x)
+    let r = math.sqrt(p.x * p.x + p.z * p.z)
+    let idx = math.floor(a / sector + 0.5)
+    let local_a = a - idx * sector
+    return v.vec3(r * math.cos(local_a), p.y, r * math.sin(local_a))
+}
+
+// Hollow out a solid into a thin shell of wall half-thickness `thickness`.
+up fn Sample.shell(self: Sample, thickness: f64) -> Sample {
+    return Sample { d: math.abs_f64(self.d) - max(thickness, 0.0), slot: self.slot }
+}
+
+// Inflate / round a solid outward by `radius`.
+up fn Sample.round(self: Sample, radius: f64) -> Sample {
+    return Sample { d: self.d - radius, slot: self.slot }
+}

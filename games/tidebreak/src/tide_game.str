@@ -1,0 +1,159 @@
+//! Tidebreak. A self-contained first-person relay station run.
+use tide_world as level
+use tide_art as art
+use tide_scene
+use tide_audio
+use kit.physics.pogo as p
+use kit.math.linalg as v
+use kit.window.run
+use kit.strata3d.controls
+use kit.strata3d.render
+use kit.strata3d.clock
+use std.math
+use kit.strata3d.hud
+use tide_hud
+use tide_menu
+
+up type Game = {
+    win: controls.Window = controls.Window { client_input:true },
+    s: level.Station, assets: art.Art,
+    overlay: tide_hud.Hud = tide_hud.Hud {},
+    sound: tide_audio.Sound = tide_audio.Sound {}, muted: bool = false,
+    block_jump: bool = false, block_use: bool = false,
+    active: bool = true, jump: bool = false, interact: bool = false, clean: bool = false,
+}
+
+up fn Game.window(g: *Game) -> *controls.Window { return &g.win }
+up fn Game.running(g: *Game) -> bool { return g.active && !g.overlay.menu.open }
+
+fn Game.restart(g: *Game) {
+    g.s.destroy()
+    g.s = level.start()
+    g.jump = false
+    g.interact = false
+}
+
+fn Game.pause_event(g: *Game,ev: run.Event,r: *render.Renderer) {
+    let m = &g.overlay.menu
+    match ev.kind {
+        run.EventKind.KeyDown(key,scan,repeat) => {
+            if repeat { return }
+            if key == run.F11 {
+                g.win.fullscreen = !g.win.fullscreen
+                m.sync(g.win.fullscreen,r.vsync,g.muted)
+                return
+            }
+        }
+        run.EventKind.Focused(on) => {
+            g.active = on
+            if !on { m.recapture = false }
+        }
+        _ => {}
+    }
+    let pending = m.pending
+    let speed = m.speed
+    let alt_key = m.alt_key
+    let action = m.route(ev)
+    match action {
+        tide_menu.Action.Display => { g.win.fullscreen = !g.win.fullscreen }
+        tide_menu.Action.Sync => { r.vsync = !r.vsync }
+        tide_menu.Action.Sound => { g.muted = !g.muted }
+        tide_menu.Action.Quit => { g.win.quit_requested = true }
+        tide_menu.Action.Resume | tide_menu.Action.Restart => {
+            if action == tide_menu.Action.Restart { g.restart() }
+            m.open = false
+            g.win.want_grab = g.active && m.recapture
+        }
+        tide_menu.Action.None => {}
+    }
+    if m.open && (action != tide_menu.Action.None || pending != m.pending || speed != m.speed || alt_key != m.alt_key) {
+        m.sync(g.win.fullscreen,r.vsync,g.muted)
+    }
+}
+
+up fn Game.event(g: *Game,ev: run.Event,r: *render.Renderer) -> bool {
+    // A held menu key must not jump or use an object on the resume tick.
+    match ev.kind {
+        run.EventKind.KeyDown(key,_,repeat) => {
+            if !repeat && key == run.SPACE { g.block_jump = g.overlay.menu.open }
+            if !repeat && (key == run.E || key == run.F) { g.block_use = g.overlay.menu.open }
+        }
+        run.EventKind.KeyUp(key,_) => {
+            if key == run.SPACE { g.block_jump = false }
+            if key == run.E || key == run.F { g.block_use = false }
+        }
+        _ => {}
+    }
+    if g.overlay.menu.open {
+        g.pause_event(ev,r)
+        return true
+    }
+    match ev.kind {
+        run.EventKind.KeyDown(key,scan,repeat) => {
+            if repeat { return false }
+            if key == run.ESCAPE {
+                if g.overlay.menu.show(g.win.want_grab,g.win.fullscreen,r.vsync,g.muted) {
+                    g.win.release()
+                    g.jump = false
+                    g.interact = false
+                    g.sound.silence()
+                }
+                return true
+            }
+            if key == run.SPACE { g.jump = true }
+            if key == (if g.overlay.menu.alt_key { run.F } else { run.E }) { g.interact = true }
+            if key == run.Q { g.s.toss() return true }
+            if key == run.M { g.muted = !g.muted return true }
+            if key == run.H { g.clean = !g.clean return true }
+            if key == run.LALT { g.win.release() return true }
+            if key == run.F11 { g.win.fullscreen = !g.win.fullscreen return true }
+            if key == run.R { g.restart() return true }
+        }
+        run.EventKind.MouseDown(button,x,y) => { g.win.want_grab = true return true }
+        run.EventKind.RawMouseMotion(dx,dy) => {
+            if g.win.grabbed && g.win.want_grab {
+                g.s.yaw += dx as f64*g.overlay.menu.sensitivity()
+                g.s.pitch = math.clamp_f64(g.s.pitch-dy as f64*g.overlay.menu.sensitivity(),-1.48,1.48)
+                return true
+            }
+        }
+        run.EventKind.Focused(on) => {
+            g.active = on
+            if !on { g.sound.silence() g.win.release() g.jump = false g.interact = false }
+            return true
+        }
+        _ => {}
+    }
+    return false
+}
+
+up fn Game.update(g: *Game,app: *run.App) {
+    let s = &g.s
+    if app.key_down(run.ARROW_LEFT) { s.yaw -= clock.STEP*2.0 }
+    if app.key_down(run.ARROW_RIGHT) { s.yaw += clock.STEP*2.0 }
+    if app.key_down(run.ARROW_UP) { s.pitch = math.min_f64(1.48,s.pitch+clock.STEP*1.6) }
+    if app.key_down(run.ARROW_DOWN) { s.pitch = math.max_f64(-1.48,s.pitch-clock.STEP*1.6) }
+    var x = 0.0
+    var z = 0.0
+    if app.key_down(run.W) { z += 1.0 }
+    if app.key_down(run.S) { z -= 1.0 }
+    if app.key_down(run.A) { x -= 1.0 }
+    if app.key_down(run.D) { x += 1.0 }
+    let a = math.cos(s.yaw)
+    let b = math.sin(s.yaw)
+    s.tick(p.Input { wish:v.vec3(a*x+b*z,0.0,a*z-b*x),jump:g.jump || (!g.block_jump && app.key_down(run.SPACE)),
+        sprint:app.key_down(run.LSHIFT),crouch:app.key_down(run.C) },g.interact || (!g.block_use && app.key_down(if g.overlay.menu.alt_key { run.F } else { run.E })))
+    if g.muted { g.sound.silence() } else { g.sound.update(s) }
+    g.jump = false
+    g.interact = false
+}
+
+up fn Game.draw(g: *Game,r: *render.Renderer) {
+    if !tide_scene.stage(&g.assets,&g.s,r) {
+        hud.text(&r.canvas,24,24,2,"TIDEBREAK REQUIRES VULKAN",0xffc34b)
+        return
+    }
+    let shown = (g.clean && !g.overlay.menu.open) || tide_hud.draw(&g.overlay,&g.assets.book,r,&g.s,g.win.grabbed)
+    r.finish()
+    if !shown { hud.text(&r.canvas,24,24,2,"HUD UNAVAILABLE",0xffc34b) }
+}

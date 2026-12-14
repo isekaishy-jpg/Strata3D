@@ -1,0 +1,51 @@
+// Explicit hardware test of Skytrail on Vulkan: scene parity with the CPU renderer, backend
+// switching from the options panel, flight and resize. Run with build.ps1 gpu.
+use kit.strata3d.render
+use kit.math.linalg as v
+use std.io
+use std.mem
+use flight
+use scene
+use game
+use kit.window.run
+
+up fn main() -> i64 {
+    var r = render.Renderer {}
+    defer r.destroy()
+    if !r.resize(64,64) || !r.select(render.Backend.Vulkan) { return 1 }
+    assert(r.resize(800, 450))
+    var g = flight.Flight {}
+    scene.draw(&r, &g, true)
+    assert(r.backend() == render.Backend.Vulkan)
+    var cpu = render.Renderer {}
+    defer cpu.destroy()
+    assert(cpu.resize(800,450))
+    scene.draw(&cpu, &g, true)
+    let a = r.color.pixels.data_of()
+    let b = cpu.color.pixels.data_of()
+    var changed: i64 = 0
+    loop i in 0..360000 { if a[i] != b[i] { changed += 1 } }
+    io.print("Different pixels out of 360000: ")
+    io.println_i64(changed)
+    assert(changed < 3600)
+    var sky = game.Skytrail {}
+    sky.flight.toggle()
+    sky.options()
+    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left,420,150) }, &r)
+    assert(r.backend() == render.Backend.Software)
+    sky.draw(&r)
+    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left,525,150) }, &r)
+    assert(r.backend() == render.Backend.Vulkan)
+    sky.draw(&r)
+    sky.options()
+    assert(sky.running())
+    loop frame in 0..80 {
+        loop i in 0..12 { sky.flight.tick(0.0,0.0) }
+        if frame == 40 { assert(r.resize(640,450)) }
+        sky.draw(&r)
+        assert(!r.failed_gpu)
+    }
+    assert(sky.flight.passed >= 3)
+    io.println("Vulkan switching, flight and resize passed")
+    return 0
+}

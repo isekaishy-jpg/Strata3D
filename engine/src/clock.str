@@ -1,0 +1,16 @@
+// Return simulation steps owed this frame. Drop excess time after a stall.
+up let STEP: f64 = 1.0 / 120.0
+
+up type Clock = { pending: f64 = 0.0 }
+
+up fn Clock.advance(c: *Clock, seconds: f64) -> i64 {
+    if seconds <= 0.0 { return 0 }
+    c.pending += if seconds > 0.1 { 0.1 } else { seconds }
+    // Fractional frames (e.g. 144 Hz) can round just below a tick boundary.
+    let count = ((c.pending + 1e-12) / STEP) as i64
+    c.pending -= count as f64 * STEP
+    if c.pending < 0.0 { c.pending = 0.0 }
+    return count
+}
+
+up fn Clock.fraction(c: *Clock) -> f64 { return c.pending / STEP }

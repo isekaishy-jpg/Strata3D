@@ -1,0 +1,9 @@
+[package]
+name = "Tidebreak"
+version = "0.1.0"
+entry = "src/tide.str"
+kind = "gui"
+
+# The engine, from the kit store (publish it with ../../publish.ps1)
+[dependencies]
+strata3d = "0.1.0"

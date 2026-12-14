@@ -1,0 +1,87 @@
+// CPU-side indexed mesh. Vertices split at hard edges and UV seams.
+use kit.math.linalg as v
+use std.mem
+use std.vec
+use std.math
+
+up type Vertex = {
+    position: [3]f32, normal: [3]f32, tangent: [4]f32, uv: [2]f32,
+}
+
+up fn Vertex.point(a: Vertex) -> v.Vec3 {
+    return v.vec3(a.position[0] as f64,a.position[1] as f64,a.position[2] as f64)
+}
+
+up type Mesh = {
+    vertices: vec.Vec[Vertex],
+    indices: vec.Vec[u32],
+    lo: v.Vec3 = v.Vec3 {},
+    hi: v.Vec3 = v.Vec3 {},
+}
+
+up fn Mesh.new() -> Mesh {
+    return Mesh { vertices: vec.Vec.new[Vertex](&mem.heap), indices: vec.Vec.new[u32](&mem.heap) }
+}
+
+up fn Mesh.destroy(m: *Mesh) {
+    m.vertices.free()
+    m.indices.free()
+}
+
+up fn Mesh.add(m: *Mesh, p: v.Vec3, n: v.Vec3, t: v.Vec3, u: f64, w: f64) -> u32 {
+    let id = m.vertices.len
+    if id == 0 { m.lo = p m.hi = p }
+    if p.x < m.lo.x { m.lo.x = p.x }
+    if p.x > m.hi.x { m.hi.x = p.x }
+    if p.y < m.lo.y { m.lo.y = p.y }
+    if p.y > m.hi.y { m.hi.y = p.y }
+    if p.z < m.lo.z { m.lo.z = p.z }
+    if p.z > m.hi.z { m.hi.z = p.z }
+    m.vertices.push(Vertex {
+        position: [p.x as f32, p.y as f32, p.z as f32],
+        normal: [n.x as f32, n.y as f32, n.z as f32],
+        tangent: [t.x as f32, t.y as f32, t.z as f32, 1.0 as f32],
+        uv: [u as f32, w as f32],
+    })
+    return id as u32
+}
+
+up fn Mesh.face(m: *Mesh, a: u32, b: u32, c: u32) {
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+}
+
+up fn Mesh.valid(m: *Mesh) -> bool {
+    if m.vertices.len == 0 || m.indices.len == 0 || m.indices.len % 3 != 0 { return false }
+    loop i in 0..m.indices.len {
+        if m.indices.ptr[i] as i64 >= m.vertices.len { return false }
+    }
+    return true
+}
+
+// Unit UV sphere. Duplicate the seam and skip zero-area polar triangles.
+up fn sphere(rings: i64, segments: i64) -> Mesh {
+    var m = Mesh.new()
+    if rings < 2 || segments < 3 || rings > 1024 || segments > 2048 { return m }
+    loop j in 0..(rings+1) {
+        let w = j as f64 / rings as f64
+        let lat = (w - 0.5) * 3.141592653589793
+        let radius = if j == 0 || j == rings { 0.0 } else { math.cos(lat) }
+        loop i in 0..(segments+1) {
+            let u = i as f64 / segments as f64
+            let phi = if i == segments { 0.0 } else { u * 6.283185307179586 }
+            let a = math.cos(phi)
+            let b = math.sin(phi)
+            let p = v.vec3(radius*a,math.sin(lat),-radius*b)
+            m.add(p,p.normalize(),v.vec3(-b,0.0,-a),u,w)
+            if i > 0 && j > 0 {
+                let d = (m.vertices.len-1) as u32
+                let k = d - (segments+1) as u32
+                if j > 1 { m.face(k-1,k,d) }
+                if j < rings { m.face(k-1,d,d-1) }
+            }
+        }
+    }
+    return m
+}

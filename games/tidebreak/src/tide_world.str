@@ -1,0 +1,264 @@
+//! Relay 07. World units are metres. Static collision also drives deck and rail art.
+use kit.physics.world as w
+use kit.physics.pogo as p
+use kit.math.linalg as v
+use std.math
+use std.vec
+use std.mem
+use kit.strata3d.clock
+use kit.strata3d.camera
+use kit.strata3d.clearance
+use kit.strata3d.physics as phys
+use kit.strata3d.world
+
+up let CELL = 0
+up let SOCKET = 1
+up let BOARD = 2
+up let VALVE = 3
+up let GATE = 4
+up let SIGNAL = 5
+up let DONE = 6
+
+up type Station = {
+    cargo: phys.PhysicsWorld, cell: i32 = 0, loose: bool = false,
+    bodies: vec.Vec[w.Body],
+    decks: i64 = 0, rails: i64 = 0, lift: i64 = 0,
+    workshop: i64 = 0, bay: i64 = 0, piers: i64 = 0,
+    mover: p.Controller = p.Controller {},
+    view_motion: camera.Motion = camera.Motion {},
+    time: f64 = 0.0, voyage: f64 = 0.0, stage: i64 = 0,
+    turn: f64 = 0.0, rpm: f64 = 0.0, angle: f64 = 0.0,
+    last_use: bool = false, upper: bool = false, across: bool = false,
+    yaw: f64 = 0.0, pitch: f64 = 0.105,
+}
+
+fn Station.wall(s: *Station,x: f64,y: f64,z: f64,a: f64,b: f64,c: f64) {
+    s.bodies.push(w.box(v.vec3(x,y,z),v.vec3(a,b,c)))
+}
+
+fn Station.rescue(s: *Station) {
+    var pos = v.vec3(0.0,0.0,-26.8)
+    s.pitch = 0.105
+    s.yaw = 0.0
+    if s.across {
+        pos = v.vec3(11.5,5.0,16.0)
+        s.pitch = 0.0
+    } else if s.upper {
+        pos = v.vec3(11.5,5.0,0.0)
+        s.pitch = -0.08
+    } else if s.stage >= BOARD {
+        pos = v.vec3(11.5,s.bodies.ptr[s.lift].hi.y,-5.0)
+        s.pitch = 0.0
+    } else if s.stage == SOCKET {
+        pos = v.vec3(-16.0,1.2,-5.0)
+        s.yaw = 1.5708
+        s.pitch = -0.06
+    }
+    s.mover = p.spawn(pos,p.Tuning {})
+    s.view_motion.cut()
+}
+
+up fn start() -> Station {
+    var s = Station { cargo:phys.PhysicsWorld.new(),bodies:vec.Vec.new[w.Body](&mem.heap) }
+    s.wall(-2.6,-0.72,-28.0,2.6,0.0,-11.0)
+    s.wall(-9.0,-1.0,-11.0,9.0,0.0,1.0)
+    loop i in 0..6 {
+        let x = -9.0-i as f64*0.75
+        s.wall(x-0.75,-0.48,-7.5,x,0.2*(i+1) as f64,-2.5)
+    }
+    s.wall(-25.0,0.0,-11.0,-13.5,1.2,1.0)
+    s.wall(9.0,4.28,-3.0,14.0,5.0,7.0)
+    // Continuous floor over the bridge cassette. The hollow base is built below.
+    s.wall(7.0,4.82,14.0,16.0,5.0,26.0)
+    s.wall(8.0,4.3,26.0,15.0,5.0,37.0)
+    s.decks = s.bodies.len
+    loop i in 0..2 {
+        let a = 2.51*(2.0*i as f64-1.0)
+        s.wall(a-0.065,0.0,-28.0,a+0.065,1.12,-11.0)
+        let x = -9.0+11.6*i as f64
+        s.wall(x,0.0,-11.0,x+6.4,1.12,-10.87)
+        let z = -11.0+11.87*i as f64
+        s.wall(-25.0,1.2,z,-13.5,2.32,z+0.13)
+        let u = 8.08+6.84*i as f64
+        s.wall(u-0.065,5.0,26.0,u+0.065,6.12,37.0)
+        let t = 7.08+8.84*i as f64
+        s.wall(t-0.065,5.0,14.0,t+0.065,6.12,20.9)
+        s.wall(t-0.065,5.0,23.1,t+0.065,6.12,26.0)
+    }
+    s.wall(-9.0,0.0,0.87,9.0,1.12,1.0)
+    s.wall(-25.0,1.2,-11.0,-24.87,2.32,1.0)
+    s.wall(13.87,5.0,-3.0,14.0,6.12,7.0)
+    s.wall(9.0,5.0,-3.0,9.13,6.12,7.0)
+    s.wall(8.0,5.0,36.87,15.0,6.12,37.0)
+    s.rails = s.bodies.len
+    s.wall(-20.1,1.2,-5.7,-19.0,2.12,-4.3)
+    s.wall(7.4,0.0,-7.75,8.6,1.24,-6.75)
+    s.wall(9.0,5.0,3.4,9.95,6.8,4.6)
+    s.wall(13.25,5.0,18.8,14.35,6.25,19.9)
+    s.wall(12.96,5.0,33.2,14.16,6.25,34.4)
+    s.workshop = s.bodies.len
+    loop i in 0..2 {
+        let z = -9.3+i as f64*8.6
+        s.wall(-23.5,1.2,z,-22.6,6.4,z+0.9)
+        s.wall(-16.2,1.2,z,-15.3,6.4,z+0.9)
+    }
+    s.wall(-23.5,1.2,-8.4,-22.6,6.4,-0.7)
+    s.wall(13.2,5.0,35.49,14.02,8.42,36.31)
+    // Guard rails follow the height of each tread. The lift mast is solid too.
+    loop i in 0..6 {
+        let x = -9.0-i as f64*0.75
+        let y = (i+1) as f64*0.2
+        s.wall(x-0.75,y,-7.5,x,y+1.04,-7.39)
+        s.wall(x-0.75,y,-2.61,x,y+1.04,-2.5)
+    }
+    s.wall(14.05,-4.0,-7.72,15.05,10.8,-2.28)
+    // Static parts are also the render instances. Cut the complete swept volume
+    // with running clearance, leaving a back wall and a sill under the carriage.
+    s.bay = s.bodies.len
+    clearance.carve(&s.bodies,v.vec3(7.0,3.9,14.0),v.vec3(16.0,4.82,26.0),
+        v.vec3(9.48,4.08,13.9),v.vec3(13.52,4.84,19.8))
+    s.piers = s.bodies.len
+    clearance.carve(&s.bodies,v.vec3(6.2,-4.1,21.0),v.vec3(9.0,13.1,23.0),
+        v.vec3(6.34,4.91,21.1),v.vec3(9.1,11.1,22.5))
+    clearance.carve(&s.bodies,v.vec3(14.0,-4.1,21.0),v.vec3(16.8,13.1,23.0),
+        v.vec3(13.9,4.91,21.1),v.vec3(16.66,11.1,22.5))
+    s.lift = s.bodies.len
+    s.wall(9.0,-0.5,-7.0,14.0,0.0,-3.0)
+    s.wall(9.6,4.23,14.06,13.4,4.73,19.52)
+    s.wall(9.0,5.05,21.18,11.5,10.85,22.4)
+    s.wall(11.5,5.05,21.18,14.0,10.85,22.4)
+    // Only the lower decks can be reached by a loose cell before lift activation.
+    loop i in 0..(s.lift+1) {
+        let b = s.bodies.ptr[i]
+        s.cargo.add_box(phys.BodyKind.Static,b.lo.add(b.hi).scale(0.5),world.quat_identity(),
+            b.hi.sub(b.lo).scale(0.5),0.0,world.INVALID_ENTITY)
+    }
+    s.cell = s.cargo.add_box(phys.BodyKind.Dynamic,v.vec3(-19.55,2.66,-5.0),world.quat_identity(),
+        v.vec3(0.29,0.49,0.29),1.0,world.INVALID_ENTITY)
+    s.cargo.grab.stiffness = 185.0
+    s.cargo.grab.damping = 23.0
+    s.cargo.grab.max_force = 390.0
+    s.rescue()
+    return s
+}
+
+up fn Station.destroy(s: *Station) { s.bodies.free() s.cargo.destroy() }
+
+up fn Station.battery(s: *Station) -> *phys.RigidBody { return &s.cargo.bodies.ptr[s.cell as i64] }
+
+up fn Station.forward(s: *Station) -> v.Vec3 {
+    let cp = math.cos(s.pitch)
+    return v.vec3(math.sin(s.yaw)*cp,math.sin(s.pitch),math.cos(s.yaw)*cp)
+}
+
+fn Station.hand(s: *Station) -> v.Vec3 {
+    let side = v.vec3(math.cos(s.yaw),0.0,-math.sin(s.yaw))
+    return s.mover.center.add(v.vec3(0.0,0.58,0.0)).add(s.forward().scale(1.55)).add(side.scale(0.67)).add(side.cross(s.forward()).scale(0.39))
+}
+
+up fn Station.toss(s: *Station) {
+    if s.stage != SOCKET { return }
+    s.cargo.release_grab()
+    let b = s.battery()
+    b.linear_vel = s.mover.velocity
+    b.angular_vel = v.vec3(1.0,2.0,0.0)
+    s.cargo.apply_impulse(s.cell,s.forward().scale(11.0).add(v.vec3(0.0,2.25,0.0)))
+    s.stage = CELL
+    s.loose = true
+}
+
+fn Station.dock(s: *Station) {
+    s.cargo.release_grab()
+    let b = s.battery()
+    b.rotation = world.quat_identity()
+    b.position = v.vec3(8.0,1.78,-7.25)
+    s.stage = BOARD
+    s.loose = false
+}
+
+fn Station.move_cell(s: *Station,dt: f64) {
+    if s.stage >= BOARD || (s.stage == CELL && !s.loose) { return }
+    if s.stage == SOCKET { s.cargo.grab.target = s.hand() }
+    s.cargo.step(dt)
+    let b = s.battery()
+    if s.loose && b.position.sub(v.vec3(8.0,1.78,-7.25)).length() < 0.89 { s.dock() return }
+    let stranded = s.loose && b.sleeping && b.position.y > 3.2
+    if stranded || b.position.y < -1.2 || (s.stage == SOCKET && s.mover.center.sub(b.position).length() > 4.0) {
+        // Return a lost cell to its cradle. Never leave an objective under the pier.
+        s.cargo.release_grab()
+        s.stage = CELL
+        s.loose = false
+        b.position = v.vec3(-19.55,2.66,-5.0)
+        b.rotation = world.quat_identity()
+        b.linear_vel = v.Vec3 {}
+        b.angular_vel = v.Vec3 {}
+    }
+}
+
+up fn Station.target(s: *Station) -> v.Vec3 {
+    if s.stage == CELL { return s.battery().position }
+    if s.stage == SOCKET { return v.vec3(8.0,1.35,-7.25) }
+    if s.stage == BOARD { return v.vec3(11.5,0.2,-5.0) }
+    if s.stage == VALVE { return v.vec3(10.1,6.24,4.0) }
+    if s.stage == GATE { return v.vec3(13.8,6.3,19.35) }
+    return v.vec3(13.56,6.35,33.8)
+}
+
+up fn Station.bridge_ready(s: *Station) -> bool {
+    let span = &s.bodies.ptr[s.lift+1]
+    return span.hi.z < 14.0 && span.hi.y >= 4.99999
+}
+
+up fn Station.ready(s: *Station) -> bool {
+    if s.stage == DONE || !s.mover.grounded { return false }
+    if s.stage == BOARD {
+        let id = s.mover.ground
+        if id == null { return false }
+        return id == s.lift
+    }
+    return s.mover.center.sub(s.target()).length() < 2.25
+}
+
+up fn Station.tick(s: *Station,input: p.Input,held: bool) {
+    let dt = clock.STEP
+    s.time += dt
+    if s.ready() && held {
+        if s.stage == VALVE {
+            s.turn = math.min_f64(1.0,s.turn+dt/1.6)
+            if s.turn >= 1.0 { s.stage = GATE }
+        } else if !s.last_use {
+            if s.stage == CELL {
+                s.loose = false
+                if s.cargo.grab_body(s.cell,s.hand()) { s.stage = SOCKET }
+            } else if s.stage == SOCKET { s.dock() } else { s.stage += 1 }
+        }
+    }
+    s.last_use = held
+    let lift = &s.bodies.ptr[s.lift]
+    let bridge = &s.bodies.ptr[s.lift+1]
+    if s.stage >= VALVE { lift.velocity.y = math.clamp_f64((5.0-lift.hi.y)/dt,0.0,2.15) }
+    if s.stage >= GATE {
+        s.rpm = math.min_f64(1.0,s.rpm+dt*0.36)
+        s.angle += dt*s.rpm*1.65
+        // Slide below the deck, then jack up only after the tail clears the sill.
+        bridge.velocity.z = math.clamp_f64((8.5-bridge.lo.z)/dt,-2.6,0.0)
+        if bridge.lo.z <= 8.50001 && bridge.hi.z < 14.0 {
+            bridge.velocity.y = math.clamp_f64((5.0-bridge.hi.y)/dt,0.0,1.2)
+        }
+    }
+    if s.stage == DONE { s.voyage = math.min_f64(26.0,s.voyage+dt) }
+    if s.stage >= SIGNAL {
+        let door = &s.bodies.ptr[s.lift+2]
+        door.velocity.x = math.clamp_f64((8.94-door.hi.x)/dt,-1.15,0.0)
+        s.bodies.ptr[s.lift+3].velocity.x = -door.velocity.x
+    }
+    let bodies = s.bodies.ptr[0..s.bodies.len]
+    s.view_motion.capture(s.mover.center)
+    s.mover.tick(bodies,input,dt)
+    w.advance(bodies,dt)
+    s.move_cell(dt)
+    let pos = s.mover.feet()
+    if s.stage >= VALVE && lift.hi.y > 4.99 { s.upper = true }
+    if s.stage >= GATE && pos.z > 14.6 && pos.y > 4.8 && s.mover.grounded { s.across = true }
+    if pos.y < -3.4 || (s.upper && pos.y < 2.5) { s.rescue() }
+}

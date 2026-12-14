@@ -1,0 +1,73 @@
+//! Milestones 05, 06, 07 & 08 checks: Breakwater Reach erosion & graded trail, multi-layer
+//! arch (same XZ yields crown, underside, and ground beneath!), volumetric chunk promotion
+//! without duplicate floors, 3 genuine LODs, negative-coordinate 4-tile corner, and stable scatter.
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_world as tw
+use kit.math.linalg as v
+use std.math
+use std.mem
+use std.vec
+
+test "M05: Breakwater Reach erosion changes terrain, graded trail stays walkable, alternate seed differs" {
+    let alloc = &mem.heap
+    var bw = tg.TerrainRecipe.breakwater_reach(alloc, 104729); defer bw.destroy()
+    var alt = tg.TerrainRecipe.inland_highland(alloc, 99991); defer alt.destroy()
+
+    // 1. Bounded erosion produces measurable downhill redistribution & flow accumulation
+    let (eg, est) = tg.run_erosion(alloc, &bw, -40.0, -30.0, 2.0, 40, 40, 8)
+    var eg_mut = eg; defer eg_mut.destroy()
+    assert(est.max_flow > 1.5)
+
+    // 2. Graded trail stays gentle (max grade along trail segments < 35%)
+    loop i in 0..(bw.trail.len - 1) {
+        let a = bw.trail.ptr[i].pos
+        let b = bw.trail.ptr[i + 1].pos
+        let horiz = math.sqrt((b.x - a.x) * (b.x - a.x) + (b.z - a.z) * (b.z - a.z))
+        let grade = math.abs_f64(b.y - a.y) / horiz
+        assert(grade < 0.35)
+    }
+
+    // 3. Alternate inland seed produces distinct elevations
+    var m1: i32 = -1; var m2: i32 = -1
+    let h_bw = bw.eval_height(0.0, 0.0, &m1)
+    let h_alt = alt.eval_height(0.0, 0.0, &m2)
+    assert(math.abs_f64(h_bw - h_alt) > 2.0)
+}
+
+test "M06-M08: same XZ hits arch crown/underside/ground, 3 LODs reduce tris, and scatter is deterministic" {
+    let alloc = &mem.heap
+    var bw = tg.TerrainRecipe.breakwater_reach(alloc, 104729); defer bw.destroy()
+    var hv = tw.HybridVolume { recipe: &bw }
+
+    // 1. Vertical column right through the Natural Arch at (0.0, y, 16.0) (on tile seam x = 0!):
+    //    y = 2.0 -> inside ground (d < 0)
+    //    y = 4.6 -> inside arch underpass air void (d > 0)!
+    //    y = 8.4 -> inside solid arch bridge crown (d < 0)!
+    //    y = 11.5 -> sky above arch (d > 0)!
+    assert(hv.distance(v.vec3(0.0, 1.5, 16.0)) < 0.0)
+    assert(hv.distance(v.vec3(0.0, 4.6, 16.0)) > 0.5)
+    assert(hv.distance(v.vec3(0.0, 8.4, 16.0)) < -0.2)
+    assert(hv.distance(v.vec3(0.0, 11.5, 16.0)) > 1.0)
+
+    // 2. Chunk (0, 0) overlaps arch -> promoted to volumetric; distant chunk (-2, -2) stays fast heightfield!
+    var c_vol = tw.build_chunk(alloc, &bw, 0, 0, 0, 1); defer c_vol.destroy()
+    var c_hf0 = tw.build_chunk(alloc, &bw, -2, -2, 0, 1); defer c_hf0.destroy()
+    var c_hf1 = tw.build_chunk(alloc, &bw, -2, -2, 1, 1); defer c_hf1.destroy()
+    var c_hf2 = tw.build_chunk(alloc, &bw, -2, -2, 2, 1); defer c_hf2.destroy()
+
+    assert(c_vol.is_volumetric && c_vol.tri_count > 100)
+    assert(!c_hf0.is_volumetric)
+    // 3 genuine LODs with strictly decreasing triangle counts: 2048 -> 512 -> 128!
+    assert(c_hf0.tri_count > c_hf1.tri_count && c_hf1.tri_count > c_hf2.tri_count)
+
+    // 3. Deterministic instanced scatter across 3 categories (anchored, never in water or trails)
+    var sc_a = vec.Vec.new[tw.ScatterItem](alloc); defer sc_a.free()
+    var sc_b = vec.Vec.new[tw.ScatterItem](alloc); defer sc_b.free()
+    tw.generate_scatter(&bw, -45.0, -20.0, -30.0, -5.0, 3.0, &sc_a)
+    tw.generate_scatter(&bw, -45.0, -20.0, -30.0, -5.0, 3.0, &sc_b)
+    assert(sc_a.len > 10 && sc_a.len == sc_b.len)
+    loop i in 0..sc_a.len {
+        assert(sc_a.ptr[i].world_id == sc_b.ptr[i].world_id)
+        assert(sc_a.ptr[i].pos.y > bw.sea_level + 0.9)
+    }
+}

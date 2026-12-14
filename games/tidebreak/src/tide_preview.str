@@ -1,0 +1,276 @@
+use tide_art
+use tide_world
+use tide_scene
+use tide_hud
+use kit.strata3d.render
+use kit.strata3d.overlay
+use kit.math.linalg as v
+use kit.media.png
+use std.fmt
+use tide as player
+use kit.audio.device as dev
+use tide_game as tide
+use tide_menu
+use tide_check as route
+use kit.window.run
+use kit.strata3d.host
+use std.str as strings
+use std.fs
+use std.mem
+use std.math
+use kit.strata3d.material
+
+fn aligned(b: *material.Instance) -> bool {
+    return b.x[1] == 0.0 && b.x[2] == 0.0 && b.y[0] == 0.0 &&
+        b.y[2] == 0.0 && b.z[0] == 0.0 && b.z[1] == 0.0
+}
+
+fn same_plane(delta: f64,size_diff: f64) -> bool {
+    return math.abs_f64(delta-math.abs_f64(size_diff)*0.5) < 0.00001
+}
+
+// Preview only. For differently coloured boxes with positive overlap on all
+// axes, coincident outward planes compete in the depth buffer. Opposing
+// faces on adjoining solids are fine. Check static pairs once per bake.
+fn check_faces(a: *tide_art.Art,first: i64) {
+    loop i in first..a.boxes.len {
+        let b = &a.boxes.ptr[i]
+        if !aligned(b) { continue }
+        loop j in 0..i {
+            let c = &a.boxes.ptr[j]
+            if !aligned(c) { continue }
+            let x = math.abs_f64(b.x[3] as f64-c.x[3] as f64)
+            if x+0.00001 >= (b.x[0]+c.x[0]) as f64*0.5 { continue }
+            let z = math.abs_f64(b.z[3] as f64-c.z[3] as f64)
+            if z+0.00001 >= (b.z[2]+c.z[2]) as f64*0.5 { continue }
+            let y = math.abs_f64(b.y[3] as f64-c.y[3] as f64)
+            if y+0.00001 >= (b.y[1]+c.y[1]) as f64*0.5 { continue }
+            let p = b.surface.base_color
+            let q = c.surface.base_color
+            if p[0] == q[0] && p[1] == q[1] && p[2] == q[2] &&
+                b.surface.emission_luminance == c.surface.emission_luminance { continue }
+            let conflict = same_plane(x,(b.x[0]-c.x[0]) as f64) ||
+                same_plane(y,(b.y[1]-c.y[1]) as f64) || same_plane(z,(b.z[2]-c.z[2]) as f64)
+            assert(!conflict,"coplanar boxes {} and {} near {},{},{}",i,j,b.x[3],b.y[3],b.z[3])
+        }
+    }
+}
+
+fn shot(r: *render.Renderer,a: *tide_art.Art,s: *tide_world.Station,path: str) -> bool {
+    let first = a.nb
+    if !tide_scene.stage(a,s,r) { return false }
+    check_faces(a,first)
+    var layer = tide_hud.Hud {}
+    defer layer.free()
+    let paused = strings.eq(path,"docs/tide-pause.png")
+    if paused && !layer.menu.show(false,false,true,false) { return false }
+    if (paused || strings.eq(path,"docs/tide-hud.png")) && !tide_hud.draw(&layer,&a.book,r,s,false) { return false }
+    r.finish()
+    if r.failed_gpu { return false }
+    var arena = mem.Arena.pages(16777216)
+    defer arena.destroy()
+    let count = 1280*720
+    let rgb = mem.alloc_array[u8](&arena,count*3)
+    let pixels = r.color.pixels.data_of()
+    loop i in 0..count {
+        rgb[3*i] = (pixels[i] >> 16) as u8
+        rgb[3*i+1] = (pixels[i] >> 8) as u8
+        rgb[3*i+2] = pixels[i] as u8
+    }
+    let bytes = png.encode_rgb(1280,720,rgb[0..(count*3)],&arena) catch { return false }
+    let written = fs.write_file(path,bytes) catch { return false }
+    fmt.println("Saved {}",path)
+    return written == bytes.len
+}
+
+// Compose a close-up without changing the route's controller or view.
+fn detail(r: *render.Renderer,a: *tide_art.Art,s: *tide_world.Station,eye: v.Vec3,yaw: f64,pitch: f64,path: str) {
+    let center = s.mover.center
+    let heading = s.yaw
+    let angle = s.pitch
+    s.mover.center = eye.sub(v.vec3(0.0,0.58,0.0))
+    s.yaw = yaw
+    s.pitch = pitch
+    assert(shot(r,a,s,path))
+    s.mover.center = center
+    s.yaw = heading
+    s.pitch = angle
+}
+
+fn click(h: *host.Host,cx: *run.Context,g: *tide.Game,index: i64) {
+    let items = &g.overlay.menu.session.router.items
+    assert(items.len == 8)
+    let b = items.ptr[index].bounds_px
+    let x = (b.left+b.right) as i64/2
+    let y = (b.top+b.bottom) as i64/2
+    assert(x > 0 && x < h.renderer.client_width as i64 && y > 0 && y < h.renderer.client_height as i64)
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.MouseMoved(x,y) })
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.MouseDown(run.MouseButton.Left,x,y) })
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.MouseUp(run.MouseButton.Left,x,y) })
+    h.frame(cx)
+}
+
+fn menu_test(h: *host.Host,cx: *run.Context,g: *tide.Game) {
+    let m = &g.overlay.menu
+    let t = g.s.time
+    let escape = run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.ESCAPE,0,false) }
+    g.win.want_grab = true
+    h.event(cx,escape)
+    h.frame(cx)
+    assert(m.open && !g.running() && !g.win.want_grab && !cx.exit)
+    let gpu = h.renderer.gpu
+    assert(gpu != null && gpu.ui_batch.spans.len > 0 && gpu.outline_loads == 1)
+    var letters: u32 = 0
+    loop i in 0..gpu.ui_batch.spans.len {
+        let batch = &gpu.ui_batch.spans.ptr[i]
+        if batch.mode == overlay.OUTLINE { letters += batch.count/6 }
+    }
+    assert(letters == 7,"Slug heading and icon, got {} outlines",letters)
+    assert(gpu.signs.len > 0)
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.E,0,false) })
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.MouseDown(run.MouseButton.Left,1000,320) })
+    assert(!g.interact && !g.win.want_grab)
+    click(h,cx,g,3)
+    assert(!g.muted)
+    click(h,cx,g,3)
+    assert(g.muted)
+    click(h,cx,g,2)
+    assert(!h.renderer.vsync)
+    g.win.request_size(1600)
+    h.dirty = true
+    h.frame(cx)
+    assert(m.session.viewport_w_px == h.renderer.client_width)
+    click(h,cx,g,4)
+    assert(m.speed == 2)
+    click(h,cx,g,5)
+    assert(m.alt_key)
+    click(h,cx,g,6)
+    assert(m.pending == tide_menu.Action.Restart && g.s.time == t)
+    h.event(cx,escape)
+    assert(m.open && m.pending == tide_menu.Action.None)
+    h.event(cx,escape)
+    assert(!m.open && g.win.want_grab && !cx.exit)
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.E,0,false) })
+    assert(!g.interact)
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.F,0,false) })
+    assert(g.interact)
+    h.event(cx,escape)
+    h.frame(cx)
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.TAB,0,false) })
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.TAB,0,false) })
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.ENTER,0,false) })
+    assert(h.renderer.vsync && m.open && g.s.time == t)
+    h.event(cx,escape)
+    assert(!m.open)
+    h.event(cx,escape)
+    h.frame(cx)
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.SPACE,0,false) })
+    assert(!m.open && g.block_jump && !g.jump)
+    h.event(cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyUp(run.SPACE,0) })
+    assert(!g.block_jump)
+    h.event(cx,escape)
+    h.frame(cx)
+    click(h,cx,g,7)
+    assert(!cx.exit && m.pending == tide_menu.Action.Quit)
+    click(h,cx,g,7)
+    assert(cx.exit && !h.failed && gpu.outline_loads == 1)
+    fmt.println("Paused UI input, controls, resize, clock, capture and exit passed")
+}
+
+fn present() {
+    var g = tide.Game { s:tide_world.start(),assets:tide_art.create() }
+    defer g.s.destroy()
+    defer g.assets.destroy()
+    defer g.overlay.free()
+    var h = host.Host { game:&g,config:run.WindowConfig { visible:false,width:960,height:540 } }
+    let app = run.App.new(&mem.heap) catch { panic("window init") }
+    defer app.free()
+    defer h.renderer.destroy()
+    var cx = run.Context { app:app,flow:run.ControlFlow.Poll,exit:false,
+        close_on_request:true,exit_when_no_windows:true,frame:0,dt:0.016,time:0.0 }
+    h.ready(&cx)
+    assert(!h.failed && h.renderer.select(render.Backend.Vulkan))
+    // Exercise playback and teardown without sending audible samples during tests.
+    var ctx = dev.Context {}
+    let sound = player.open(&g.sound,&ctx)
+    defer { if sound != null { sound.free() ctx.free() } }
+    g.muted = true
+    loop i in 0..16 {
+        if i == 4 { g.win.request_size(1280) }
+        if i == 6 { h.event(&cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.R,0,false) }) }
+        if i == 9 { h.event(&cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.H,0,false) }) }
+        h.dirty = true
+        h.frame(&cx)
+        assert(h.native && !h.failed && !h.renderer.failed_gpu)
+        let device = h.renderer.gpu
+        assert(device != null)
+        let ui = &device.ui_batch
+        if i < 9 {
+            assert(ui.spans.len > 0 && ui.width == h.renderer.client_width)
+            if i == 0 || i == 4 { assert(ui.upload_bytes > 0) } else { assert(ui.upload_bytes == 0) }
+        } else { assert(ui.spans.len == 0) }
+    }
+    let gpu = h.renderer.gpu
+    assert(gpu != null)
+    assert(gpu.presented == 16 && g.clean)
+    menu_test(&h,&cx,&g)
+    if sound != null {
+        assert(sound.is_started())
+        fmt.println("WASAPI started")
+    } else { fmt.println("No audio endpoint, running silent") }
+    fmt.println("Tidebreak Win32 presentation passed")
+}
+
+up fn main() -> i64 {
+    present()
+    var r = render.Renderer { samples:4 }
+    defer r.destroy()
+    if !r.resize(1280,720) || !r.select(render.Backend.Vulkan) { return 1 }
+    var a = tide_art.create()
+    defer a.destroy()
+    var s = tide_world.start()
+    defer s.destroy()
+    assert(shot(&r,&a,&s,"docs/tidebreak.png"))
+    assert(shot(&r,&a,&s,"docs/tide-hud.png"))
+    assert(shot(&r,&a,&s,"docs/tide-pause.png"))
+    fmt.println("{} boxes, {} tubes",a.nb,a.nt)
+    route.walk(&s,0.0,-5.0,false)
+    route.walk(&s,-18.24,-5.0,false)
+    route.interact(&s,tide_world.CELL)
+    s.yaw = 1.57
+    s.pitch = -0.04
+    route.walk(&s,-14.9,-5.0,false)
+    assert(shot(&r,&a,&s,"docs/tide-cell.png"))
+    route.walk(&s,6.9,-5.0,false)
+    route.walk(&s,7.62,-6.0,false)
+    route.interact(&s,tide_world.SOCKET)
+    route.walk(&s,11.5,-5.0,false)
+    route.interact(&s,tide_world.BOARD)
+    route.rest(&s,320,false)
+    route.walk(&s,12.5,0.4,false)
+    s.pitch = -0.05
+    s.yaw = -0.92
+    assert(shot(&r,&a,&s,"docs/tide-runner.png"))
+    route.walk(&s,11.5,4.0,false)
+    route.rest(&s,210,true)
+    route.rest(&s,85,false)
+    detail(&r,&a,&s,v.vec3(8.67,5.56,9.26),0.59,-0.18,"docs/tide-bridge.png")
+    route.rest(&s,225,false)
+    s.pitch = -0.105
+    s.yaw = 0.0
+    assert(shot(&r,&a,&s,"docs/tide-gate.png"))
+    route.walk(&s,11.5,18.7,true)
+    route.walk(&s,12.59,19.35,false)
+    route.interact(&s,tide_world.GATE)
+    route.rest(&s,126,false)
+    detail(&r,&a,&s,v.vec3(12.83,7.15,16.35),-0.24,0.13,"docs/tide-doors.png")
+    route.rest(&s,174,false)
+    route.walk(&s,13.32,32.35,false)
+    route.interact(&s,tide_world.SIGNAL)
+    route.walk(&s,9.6,36.65,false)
+    route.rest(&s,230,false)
+    s.yaw = -0.47
+    s.pitch = -0.312
+    assert(shot(&r,&a,&s,"docs/tide-channel.png"))
+    return 0
+}

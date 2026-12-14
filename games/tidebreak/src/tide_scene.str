@@ -1,0 +1,533 @@
+//! Tidebreak / North Sound. The works are arranged around a single tidal runner.
+// Everything below the moving parts is a one-time build shared with the sun bake.
+use tide_world as game
+use tide_art as art
+use tide_type
+use kit.math.linalg as v
+use std.math
+use kit.strata3d.render
+use kit.strata3d.clock
+use kit.strata3d.display
+use kit.strata3d.lighting
+
+fn cable(a: *art.Art,p: v.Vec3,q: v.Vec3,drop: f64,d: f64) {
+    var prev = p
+    loop i in 1..17 {
+        let t = i as f64/16.0
+        let r = p.add(q.sub(p).scale(t)).add(v.vec3(0.0,-4.0*t*(1.0-t)*drop,0.0))
+        a.bar(false,art.INK,prev,r,d,d)
+        prev = r
+    }
+}
+
+fn structure(a: *art.Art,s: *game.Station) {
+    loop i in 0..s.decks {
+        let b = s.bodies.ptr[i]
+        let p = b.lo.add(b.hi).scale(0.5)
+        let d = b.hi.sub(b.lo)
+        let y = b.hi.y
+        let stair = i >= 2 && i <= 7
+        a.box(art.INK,p.x,y-d.y*0.5-0.02,p.z,d.x,d.y-0.04,d.z)
+        a.box(0x607682,p.x,y-0.08,p.z,d.x-0.008,0.16,d.z-0.008)
+        if stair {
+            a.box(art.GOLD,b.hi.x-0.065,y+0.002,p.z,0.13,0.008,d.z)
+            loop j in 0..5 { a.box(art.STEEL,b.lo.x+0.1+j as f64*0.11,y+0.002,p.z,0.024,0.008,4.75) }
+            continue
+        }
+        let nx = (d.x/2.0) as i64
+        let nz = (d.z/2.0) as i64
+        loop u in 1..nx { a.box(art.STEEL,b.lo.x+u as f64*d.x/nx as f64,y,p.z,0.023,0.009,d.z) }
+        loop j in 1..nz { a.box(art.STEEL,p.x,y,b.lo.z+j as f64*d.z/nz as f64,d.x,0.01,0.024) }
+        loop j in 0..2 {
+            let m = j as f64*2.0-1.0
+            let x = p.x+(d.x*0.5-0.44)*m
+            a.box(art.GOLD,x,y+0.008,p.z,0.074,0.012,d.z)
+            a.box(art.INK,x+0.19*m,y+0.01,p.z,0.24,0.012,d.z)
+            a.box(art.STEEL,x,y-0.62,p.z,0.45,0.46,d.z-0.16)
+            loop k in 0..nz {
+                let z = b.lo.z+(k as f64+0.5)*d.z/nz as f64
+                a.box(art.ZINC,x+0.19*m,y+0.024,z,0.22,0.02,0.15)
+                a.box(art.MILK,x-m*0.18,y+0.008,z,0.06,0.012,0.44)
+            }
+            loop k in 0..2 {
+                let z = p.z+(d.z*0.5-1.0)*(2.0*k as f64-1.0)
+                a.pillar(art.STEEL,x,(y-5.0)*0.5,z,1.14,y+4.5)
+                a.pillar(art.RUST,x,y-1.05,z,1.28,0.5)
+                a.pillar(art.INK,x,-3.0,z,1.36,1.3)
+            }
+        }
+    }
+    loop i in s.decks..s.rails {
+        let b = s.bodies.ptr[i]
+        let p = b.lo.add(b.hi).scale(0.5)
+        let d = b.hi.sub(b.lo)
+        let y = b.lo.y
+        let n = 1+(d.length()/2.45) as i64
+        loop j in 0..(n+1) {
+            let t = j as f64/n as f64-0.5
+            let x = p.x+(d.x-0.13)*t
+            let z = p.z+(d.z-0.13)*t
+            a.box(art.INK,x,y+0.62,z,0.105,0.84,0.105)
+            a.box(art.ZINC,x,y+0.12,z,0.18,0.24,0.18)
+            a.box(art.GOLD,x,y+0.97,z,0.118,0.16,0.118)
+        }
+        a.box(art.GOLD,p.x,y+1.08,p.z,d.x,0.085,d.z)
+        a.box(art.ZINC,p.x,y+0.56,p.z,d.x-0.075,0.047,d.z-0.075)
+        a.box(art.INK,p.x,y+0.09,p.z,d.x,0.145,d.z)
+    }
+    // The exact pieces left after cutting the carriage and door pockets.
+    loop i in s.bay..s.lift {
+        let b = &s.bodies.ptr[i]
+        let p = b.lo.add(b.hi).scale(0.5)
+        let d = b.hi.sub(b.lo)
+        let c = if i < s.piers { art.INK } else { art.MILK }
+        a.box(c,p.x,p.y,p.z,d.x,d.y,d.z)
+    }
+    a.box(art.STEEL,11.5,4.91,14.04,4.58,0.16,0.12)
+    a.box(art.STEEL,11.5,3.99,13.946,4.58,0.16,0.12)
+    loop i in 0..2 {
+        let x = 9.35+4.3*i as f64
+        a.box(art.RUST,x,4.45,13.94,0.24,0.76,0.16)
+        a.box(art.INK,x,4.45,13.84,0.16,0.68,0.05)
+        loop j in 0..3 { a.box(art.AMBER,x,4.22+j as f64*0.23,13.8,0.084,0.12,0.032) }
+    }
+    // Parallel service conduits, walkway fixtures and expansion joints.
+    loop i in 0..2 {
+        let m = i as f64*2.0-1.0
+        let x = m*3.12
+        a.rod(art.RUST,v.vec3(x,-0.15,-28.0),v.vec3(x,-0.15,-11.0),0.82)
+        loop j in 0..5 {
+            let z = -27.5+4.0*j as f64
+            a.rod(art.STEEL,v.vec3(x,-0.15,z),v.vec3(x,-0.15,z+0.2),0.94)
+            a.box(art.INK,m*2.48,0.74,z,0.21,1.48,0.3)
+            a.box(art.LAMP,m*2.48,1.5,z,0.18,0.09,0.22)
+            a.box(art.INK,m*2.48,1.59,z,0.22,0.09,0.31)
+        }
+        let z = -5.0+m*2.45
+        a.bar(false,art.GOLD,v.vec3(-9.0,1.12,z),v.vec3(-13.5,2.32,z),0.09,0.1)
+        loop j in 0..4 {
+            a.box(art.INK,-9.0-1.5*j as f64,0.53+j as f64*0.4,z,0.11,1.17,0.11)
+        }
+    }
+}
+
+fn disk(a: *art.Art,c: u32,z: f64,d: f64,depth: f64) {
+    a.rod(c,v.vec3(0.0,5.6,z),v.vec3(0.0,5.6,z+depth),d)
+}
+
+fn radial(a: *art.Art,c: u32,t: f64,r: f64,z: f64,w: f64,h: f64,d: f64) {
+    let x = math.cos(t)
+    let y = math.sin(t)
+    a.part(false,c,v.vec3(r*x,5.6+r*y,z),v.vec3(w*y,-w*x,0.0),v.vec3(h*x,h*y,0.0),v.vec3(0.0,0.0,d))
+}
+
+fn runner(a: *art.Art) {
+    a.box(art.STEEL,0.0,-2.0,8.4,15.4,4.0,6.2)
+    a.box(art.RUST,0.0,-0.8,8.4,15.5,0.44,6.3)
+    loop i in 0..2 {
+        let m = 2.0*i as f64-1.0
+        a.box(art.MILK,m*5.4,2.2,8.7,2.2,7.8,3.9)
+        a.box(art.INK,m*5.4,0.8,8.7,2.3,0.32,4.0)
+        a.bar(false,art.STEEL,v.vec3(7.1*m,-0.5,5.6),v.vec3(5.9*m,5.7,7.6),0.82,0.8)
+        a.bar(false,art.ZINC,v.vec3(6.0*m,5.6,8.6),v.vec3(4.2*m,10.4,8.6),1.45,2.5)
+        a.pillar(art.INK,m*5.4,8.65,9.4,0.18,7.0)
+        a.pillar(art.AMBER,m*5.4,12.25,9.4,0.23,0.24)
+    }
+    disk(a,art.STEEL,8.6,12.85,3.2)
+    disk(a,art.INK,7.86,11.9,1.05)
+    disk(a,0x0e202b,7.64,10.2,0.6)
+    loop i in 0..48 {
+        let t = art.TAU*i as f64/48.0
+        radial(a,art.INK,t,6.18,7.9,0.85,1.58,2.5)
+        let c = if i%12 == 0 || i%12 == 1 { art.MILK } else { art.RUST }
+        radial(a,c,t,6.17,6.66,0.818,1.36,0.74)
+        radial(a,art.ZINC,t,5.34,6.87,0.71,0.22,0.7)
+        radial(a,art.INK,t,6.52,6.26,0.14,0.14,0.09)
+        if i%4 == 2 { radial(a,art.INK,t,6.15,6.2,0.38,1.74,0.24) }
+    }
+    disk(a,art.INK,6.22,3.38,1.5)
+    disk(a,art.MILK,6.04,2.95,0.37)
+    disk(a,art.RUST,5.92,2.25,0.21)
+    disk(a,art.INK,5.8,1.6,0.22)
+    a.sign(art.MILK,0.0,5.6,5.76,0.095,"07")
+    loop i in 0..12 { radial(a,art.STEEL,art.TAU*i as f64/12.0,1.3,6.0,0.12,0.12,0.11) }
+}
+
+fn spin(a: *art.Art,s: *game.Station) {
+    loop i in 0..14 {
+        let t = art.TAU*i as f64/14.0+s.angle
+        let p = v.vec3(1.35*math.cos(t),5.6+1.35*math.sin(t),6.7)
+        let q = v.vec3(5.13*math.cos(t+0.48),5.6+5.13*math.sin(t+0.48),7.13)
+        a.bar(false,art.ZINC,p,q,0.69,0.26)
+        let end = q.add(v.vec3(-0.45*math.sin(t),0.45*math.cos(t),0.0))
+        a.bar(false,art.MILK,p.add(q.sub(p).scale(0.42)),end,0.86,0.28)
+    }
+    loop i in 0..24 {
+        let t = art.TAU*i as f64/24.0
+        let c = if i as f64 < s.turn*24.0 { art.MINT } else { art.AMBER }
+        radial(a,c,t,5.14,6.65,1.19,0.094,0.2)
+    }
+}
+
+fn workshop(a: *art.Art,s: *game.Station) {
+    loop i in s.workshop..(s.workshop+5) {
+        let b = s.bodies.ptr[i]
+        let p = b.lo.add(b.hi).scale(0.5)
+        let d = b.hi.sub(b.lo)
+        a.box(art.MILK,p.x,p.y+0.5,p.z,d.x,d.y-1.0,d.z)
+        a.box(art.INK,p.x,1.75,p.z,d.x+0.08,1.1,d.z+0.08)
+        a.box(art.RUST,p.x,2.58,p.z,d.x+0.1,0.45,d.z+0.1)
+    }
+    a.box(art.STEEL,-19.4,6.42,-4.6,11.0,0.51,11.8)
+    a.box(art.RUST,-19.4,6.89,-4.6,11.18,0.66,11.94)
+    a.box(art.MILK,-19.4,7.29,-4.6,11.24,0.14,12.03)
+    a.box(art.INK,-14.46,6.61,-10.62,6.4,1.46,0.23)
+    a.sign(art.MILK,-14.46,6.61,-10.76,0.107,"01 POWER")
+    loop i in 0..6 {
+        let z = -9.2+1.8*i as f64
+        a.box(art.INK,-19.4,6.07,z,10.8,0.28,0.22)
+        a.box(art.LAMP,-19.4,5.92,z,3.3,0.06,0.13)
+        a.box(art.STEEL,-22.5,4.4,z,0.4,2.45,1.55)
+        a.box(art.ZINC,-22.24,4.4,z,0.15,2.24,1.38)
+        loop k in 0..5 { a.box(art.INK,-22.15,4.77+k as f64*0.12,z,0.07,0.055,0.9) }
+    }
+    loop i in 0..3 {
+        let x = -27.5+i as f64*4.6
+        let h = 11.5-i as f64*1.7
+        a.pillar(art.MILK,x,h*0.5-3.0,4.3,4.25,h+4.0)
+        a.pillar(art.RUST,x,h-2.8,4.3,4.28,2.1)
+        a.pillar(art.STEEL,x,h-0.9,4.3,4.48,0.45)
+        a.pillar(art.ZINC,x,h-0.46,4.3,3.7,0.62)
+        a.pillar(art.INK,x,h+0.05,4.3,1.2,0.53)
+        a.rod(art.RUST,v.vec3(x,0.0,2.1),v.vec3(x,h-0.5,2.1),0.31)
+        loop j in 0..4 { a.pillar(art.INK,x,j as f64*2.3,4.3,4.3,0.11) }
+    }
+    a.pillar(art.STEEL,-14.55,10.0,-1.0,0.19,5.4)
+    a.pillar(art.RUST,-14.55,12.95,-1.0,0.08,2.3)
+    a.pillar(art.AMBER,-14.55,14.1,-1.0,0.14,0.23)
+    cable(a,v.vec3(-14.55,12.5,-1.0),v.vec3(-5.4,11.9,9.4),2.75,0.055)
+    cable(a,v.vec3(-14.55,11.9,-1.0),v.vec3(-5.4,11.2,9.4),3.1,0.042)
+    // High-pressure line back to the runner.
+    loop j in 0..2 {
+        let z = 2.2+1.54*j as f64
+        a.rod(art.RUST,v.vec3(-19.0,-0.44,z),v.vec3(-1.5,-0.44,z),1.27)
+        loop i in 0..8 {
+            let x = -18.6+i as f64*2.3
+            a.rod(art.STEEL,v.vec3(x,-0.44,z),v.vec3(x+0.18,-0.44,z),1.48)
+        }
+    }
+}
+
+fn towers(a: *art.Art) {
+    loop i in 0..2 {
+        let x = 7.6+7.8*i as f64
+        // Bands on each facade leave the throat between them open.
+        loop j in 0..2 {
+            let face = 20.98+j as f64*2.04
+            a.box(art.RUST,x,10.8,face,2.88,3.8,0.1)
+            a.box(art.STEEL,x,5.4,face,2.86,1.25,0.08)
+        }
+        a.box(art.INK,x,12.9,22.0,3.01,0.45,2.33)
+        a.pillar(art.LAMP,x,13.27,22.0,0.23,0.4)
+        let z = -7.37+4.74*i as f64
+        a.box(art.RUST,14.55,3.1,z,1.0,15.2,0.7)
+        a.box(art.STEEL,14.55,1.4,z,1.12,3.2,0.85)
+        a.box(art.ZINC,14.0,4.2,z,0.18,10.1,0.5)
+        a.box(art.INK,14.55,9.74,z,1.14,0.28,0.84)
+        a.rod(art.INK,v.vec3(14.35,10.9,z),v.vec3(14.35,12.8,z),0.1)
+        a.pillar(art.AMBER,14.35,12.91,z,0.19,0.25)
+        a.pillar(art.STEEL,13.61,6.8+0.31*i as f64,35.9,1.4-i as f64*0.3,0.34)
+    }
+    a.box(art.INK,11.5,11.65,21.92,5.2,1.44,2.28)
+    a.sign(art.MILK,11.5,11.63,20.74,0.096,"SEA GATE")
+    a.box(art.RUST,11.5,12.52,22.0,5.0,0.37,2.08)
+    a.box(art.INK,14.65,10.66,-5.0,1.36,0.62,6.18)
+    a.box(art.MILK,12.75,10.19,-7.91,5.4,1.12,0.44)
+    a.sign(art.INK,12.75,10.2,-8.16,0.098,"02 LIFT")
+    a.box(art.INK,11.52,9.54,-7.91,0.17,0.27,0.23)
+    a.box(art.STEEL,14.66,10.16,-7.62,0.8,0.45,0.52)
+    loop i in 0..5 {
+        let y = -3.2+i as f64*2.54
+        let k = if i%2 == 1 { 1.0 } else { -1.0 }
+        a.bar(false,art.STEEL,v.vec3(14.74,y,-5.0+2.3*k),v.vec3(14.74,y+2.54,-5.0-2.3*k),0.33,0.33)
+    }
+    cable(a,v.vec3(14.35,12.65,-2.63),v.vec3(15.0,12.86,22.0),4.0,0.074)
+    cable(a,v.vec3(14.35,12.48,-2.63),v.vec3(5.4,11.9,9.4),2.3,0.065)
+    a.pillar(art.STEEL,13.61,5.93,35.9,0.77,1.9)
+    a.pillar(art.INK,13.61,8.03,35.9,1.34,0.18)
+    a.pillar(art.RUST,13.61,8.25,35.9,0.95,0.29)
+    // Hoist over the south quay.
+    a.pillar(art.INK,21.0,0.4,-1.2,4.0,10.0)
+    a.pillar(art.GOLD,21.0,6.7,-1.2,2.7,3.2)
+    a.box(art.INK,21.0,8.2,-1.2,4.8,0.65,3.2)
+    a.box(art.GOLD,21.0,9.2,-1.2,3.5,1.55,2.45)
+    a.box(art.STEEL,20.8,9.45,-2.46,2.6,0.74,0.14)
+    a.box(art.GOLD,21.0,12.9,-1.2,0.42,6.4,0.42)
+    loop i in 0..2 {
+        let y = 10.2+1.12*i as f64
+        a.box(art.GOLD,23.0,y,-1.2,17.0,0.24,0.82)
+        let x = 14.65+16.7*i as f64
+        a.rod(art.INK,v.vec3(x,11.35,-1.2),v.vec3(21.0,16.0,-1.2),0.082)
+    }
+    loop i in 0..16 {
+        let x = 14.5+1.06*i as f64
+        let m = if i%2 == 0 { 0.56 } else { -0.56 }
+        a.bar(false,art.GOLD,v.vec3(x,10.76+m,-1.2),v.vec3(x+1.06,10.76-m,-1.2),0.16,0.26)
+    }
+    a.box(art.INK,29.9,9.78,-1.2,3.0,1.4,1.5)
+}
+
+fn shore(a: *art.Art) {
+    a.box(0,0.0,0.0,0.0,900.0,900.0,900.0)
+    a.box(1,0.0,-3.65,0.0,720.0,0.5,720.0)
+    loop i in 0..10 {
+        let t = art.TAU*i as f64/10.0+0.14
+        let x = math.sin(t)*50.0
+        let z = math.cos(t)*53.0+if i == 0 { 9.0 } else { 0.0 }
+        let y = 14.0+2.8*math.sin(5.0*t)
+        a.pillar(art.MILK,x,(y-4.0)*0.5,z,0.81,y+4.0)
+        a.pillar(art.GOLD,x,-2.2,z,1.62,3.8)
+        a.rod(art.MILK,v.vec3(x,y,z-1.1),v.vec3(x,y,z+1.4),1.26)
+    }
+}
+
+fn weather(a: *art.Art,t: f64) {
+    loop i in 0..10 {
+        let angle = art.TAU*i as f64/10.0+0.14
+        let p = v.vec3(math.sin(angle)*50.0,14.0+2.8*math.sin(5.0*angle),math.cos(angle)*53.0-1.12+if i == 0 { 9.0 } else { 0.0 })
+        loop j in 0..3 {
+            let u = t*0.52+i as f64*2.7+j as f64*art.TAU/3.0
+            let d = v.vec3(math.cos(u),math.sin(u),0.0)
+            a.bar(false,art.MILK,p,p.add(d.scale(4.4)),0.49,0.22)
+            a.bar(false,art.MILK,p.add(d.scale(4.36)),p.add(d.scale(8.4)),0.26,0.16)
+            a.bar(false,art.RUST,p.add(d.scale(8.4)),p.add(d.scale(9.0)),0.26,0.16)
+        }
+    }
+    loop i in 0..12 {
+        let k = i as f64
+        let u = t*0.14+k*0.047-0.45
+        let p = v.vec3(27.0*math.sin(u)-14.0,16.4+math.cos(k*7.8)+1.6*math.sin(u*3.0),31.0*math.cos(u)+4.0*math.sin(2.3*k))
+        loop j in 0..2 {
+            let m = 2.0*j as f64-1.0
+            let tip = p.add(v.vec3(m*0.49,0.23*math.sin(t*4.6+k)+0.11,0.0))
+            a.bar(false,art.INK,p,tip,0.064,0.145)
+            a.bar(false,art.INK,tip,tip.add(v.vec3(m*0.38,-0.1,0.14)),0.044,0.085)
+        }
+    }
+}
+
+// A pilot launch waiting for clearance in the channel east of the signal.
+fn launch(a: *art.Art,s: *game.Station,l: *lighting.Scene) {
+    let t = s.voyage
+    let x = -6.0+3.0*(t-1.0+1.0/(1.0+t))
+    if x > 54.0 { return }
+    let y = -3.35+0.088*math.sin(s.time*1.83)
+    let z = 51.0
+    a.box(art.INK,x,y+0.2,z,10.0,1.7,3.76)
+    a.box(art.RUST,x,y+0.51,z,10.1,0.38,3.82)
+    a.box(art.MILK,x,y+1.06,z,10.25,0.24,3.94)
+    a.box(art.STEEL,x,y+1.24,z,10.3,0.18,4.0)
+    loop i in 0..18 {
+        let k = i as f64/18.0
+        a.box(art.STEEL,x+5.17+k*2.4,y+1.22+k*0.28,z,0.16,0.14,3.5*(1.0-k))
+    }
+    loop i in 0..2 {
+        let m = i as f64*2.0-1.0
+        let p = v.vec3(x+5.0,y+0.63,z+1.7*m)
+        let q = v.vec3(x+7.74,y+0.93,z)
+        // Local Y along the bow edge, local Z across it.
+        let axis = q.sub(p)
+        let side = v.vec3(0.0,1.0,0.0).cross(axis).normalize()
+        a.part(false,art.INK,p.add(q).scale(0.5).sub(v.vec3(0.0,0.37,0.0)),
+            side.scale(0.44),axis,side.cross(axis.normalize()).scale(2.16))
+        a.box(art.ZINC,x,y+1.92,z+1.83*m,9.98,0.06,0.07)
+        loop j in 0..6 {
+            let u = x-4.79+j as f64*1.89
+            a.pillar(art.ZINC,u,y+1.58,z+1.82*m,0.06,0.68)
+            a.rod(art.INK,v.vec3(u,y+0.91,z+1.76*m),v.vec3(u,y+0.91,z+2.09*m),0.91)
+        }
+    }
+    a.box(art.MILK,x+0.3,y+2.04,z,4.75,1.43,2.89)
+    a.box(art.STEEL,x+0.7,y+3.26,z,3.8,1.08,2.7)
+    loop i in 0..4 { a.box(art.MILK,x-1.2+i as f64*1.26,y+3.26,z,0.1,1.12,2.83) }
+    a.box(art.RUST,x+0.67,y+3.96,z,4.68,0.38,3.31)
+    a.pillar(art.INK,x-0.5,y+5.25,z,0.12,2.45)
+    a.box(art.ZINC,x-0.5,y+5.64,z,2.65,0.085,0.12)
+    a.pillar(art.AMBER,x-0.5,y+6.52,z,0.22,0.22)
+    a.pillar(art.GOLD,x-3.41,y+2.76,z,0.98,2.9)
+    a.pillar(art.INK,x-3.41,y+4.2,z,1.04,0.48)
+    a.sign(art.INK,x+0.45,y+2.12,z-1.48,0.078,"PILOT")
+    if t > 0.0 {
+        a.pillar(art.MINT,x+1.86,y+4.32,z,0.27,0.42)
+        l.point(v.vec3(x+1.86,y+4.8,z),3.0,v.vec3(0.5,5.0,4.0))
+
+    }
+}
+
+fn rotate(q: [4]f64,p: v.Vec3) -> v.Vec3 {
+    let axis = v.vec3(q[0],q[1],q[2])
+    let t = axis.cross(p).scale(2.0)
+    return p.add(t.scale(q[3])).add(axis.cross(t))
+}
+
+fn draw_bridge(a: *art.Art,s: *game.Station) {
+    let b = &s.bodies.ptr[s.lift+1]
+    let p = b.lo.add(b.hi).scale(0.5)
+    let d = b.hi.sub(b.lo)
+    let front = b.lo.z
+    let top = b.hi.y
+    let light = if s.bridge_ready() { art.MINT } else { art.AMBER }
+    // Recess the tread bed. Edging, lamps and grip plates finish at collision height.
+    a.box(art.STEEL,p.x,p.y-0.014,p.z,d.x-0.12,d.y-0.028,d.z-0.12)
+    a.box(art.INK,p.x,p.y,front+0.1,d.x,0.42,0.17)
+    a.box(art.RUST,p.x,p.y+0.065,front+0.011,d.x-0.54,0.105,0.022)
+    loop i in 0..8 {
+        let x = p.x+(i as f64-3.5)*0.46
+        a.box(art.GOLD,x,top-0.02,front+0.145,0.29,0.04,0.26)
+        a.box(art.ZINC,x,p.y-0.075,front+0.01,0.28,0.048,0.02)
+    }
+    loop i in 0..2 {
+        let side = i as f64*2.0-1.0
+        let x = p.x+side*(d.x*0.5-0.09)
+        a.box(art.INK,x,p.y,p.z+0.087,0.174,0.436,d.z-0.174)
+        a.box(art.RUST,x+side*0.079,p.y,p.z,0.022,0.16,d.z-0.48)
+        // Sliding beams stay in the sill while the carriage rises on the shoes.
+        let axis = p.x+side*1.34
+        let z = front+0.42
+        a.box(art.INK,axis,4.17,(z+19.6)*0.5,0.28,0.14,19.6-z)
+        loop k in 0..2 {
+            let mount = z+k as f64*(d.z-0.94)
+            a.box(art.ZINC,axis,(b.lo.y+4.22)*0.5,mount,0.21,b.lo.y-4.14,0.33)
+        }
+    }
+    let step = (d.z-0.32)/11.0
+    loop i in 0..11 {
+        let z = front+0.3+(0.5+i as f64)*step
+        a.box(art.ZINC,p.x,top-0.014,z,d.x-0.39,0.028,step-0.042)
+        loop j in 0..2 {
+            let x = p.x+(j as f64*2.0-1.0)*(d.x*0.5-0.09)
+            a.box(light,x,top-0.019,z,0.104,0.038,step-0.145)
+        }
+    }
+}
+
+fn machinery(a: *art.Art,s: *game.Station,l: *lighting.Scene,alpha: f64) {
+    let power = if s.stage >= game.BOARD { art.MINT } else { art.AMBER }
+    let running = if s.stage >= game.GATE { art.MINT } else { art.AMBER }
+    loop i in 0..5 {
+        if i == 2 { continue }
+        let b = s.bodies.ptr[s.rails+i]
+        let p = b.lo.add(b.hi).scale(0.5)
+        let d = b.hi.sub(b.lo)
+        let task = if i >= 3 { i+1 } else { i }
+        let c = if task < s.stage { art.MINT } else if task == s.stage { art.AMBER } else { art.STEEL }
+        a.box(art.INK,p.x,p.y,p.z,d.x,d.y,d.z)
+        a.box(art.GOLD,p.x,b.hi.y-0.36,p.z,d.x+0.04,0.33,d.z+0.04)
+        a.box(c,p.x,b.hi.y-0.09,p.z,d.x+0.045,0.064,d.z+0.045)
+        a.pillar(art.STEEL,p.x,b.hi.y,p.z,0.82,0.12)
+        if i >= 3 { a.pillar(c,p.x,b.hi.y+0.11,p.z,0.51,0.18) }
+        if s.stage == task { l.point(v.vec3(p.x,b.hi.y+0.48,p.z),4.4,v.vec3(7.0,2.7,0.33)) }
+    }
+    let cell = s.battery()
+    let center = cell.position
+    let axis = rotate(cell.rotation,v.vec3(0.0,1.0,0.0))
+    a.rod(power,center.sub(axis.scale(0.42)),center.add(axis.scale(0.42)),0.48)
+    loop i in 0..2 {
+        let p = center.add(axis.scale(-0.41+i as f64*0.82))
+        a.rod(art.INK,p.sub(axis.scale(0.08)),p.add(axis.scale(0.08)),0.66)
+        a.rod(art.GOLD,p.sub(axis.scale(0.031)),p.add(axis.scale(0.031)),0.68)
+    }
+    loop i in 0..4 {
+        let t = i as f64*art.TAU/4.0
+        let p = center.add(rotate(cell.rotation,v.vec3(0.25*math.cos(t),0.0,0.25*math.sin(t))))
+        a.rod(art.STEEL,p.sub(axis.scale(0.41)),p.add(axis.scale(0.41)),0.065)
+    }
+    if s.stage < game.BOARD { l.point(center,3.5,v.vec3(2.8,0.97,0.16)) }
+    let lift = &s.bodies.ptr[s.lift]
+    let y = lift.hi.y-lift.velocity.y*clock.STEP*(1.0-alpha)
+    a.box(art.STEEL,11.5,y-0.25,-5.0,5.0,0.5,4.0)
+    a.box(art.GOLD,11.5,y-0.044,-5.0,4.98,0.1,3.96)
+    a.box(art.INK,11.5,y,-5.0,4.45,0.02,3.52)
+    loop i in 0..16 { a.box(art.ZINC,11.5,y+0.013,-6.59+0.212*i as f64,4.3,0.014,0.16) }
+    loop i in 0..2 {
+        let z = -6.74+i as f64*3.48
+        a.rod(art.INK,v.vec3(13.84,y,z),v.vec3(13.84,10.58,z),0.091)
+        a.box(power,11.5,y+0.025,z,3.8,0.024,0.055)
+    }
+    a.pillar(art.INK,11.5,y*0.5-2.1,-5.0,1.3,4.0+y)
+    a.box(art.STEEL,9.42,5.91,4.0,0.86,1.82,1.16)
+    a.box(art.INK,9.42,5.2,4.0,0.94,0.42,1.24)
+    a.box(art.ZINC,9.42,6.82,4.0,0.92,0.1,1.22)
+    a.box(art.INK,9.42,6.27,3.4,0.73,0.82,0.07)
+    a.sign(art.MILK,9.42,6.32,3.34,0.048,"03")
+    loop i in 0..6 { a.box(art.INK,9.42,5.52+i as f64*0.041,3.4,0.64,0.018,0.076) }
+    a.rod(art.INK,v.vec3(9.83,6.23,4.0),v.vec3(9.94,6.23,4.0),0.76)
+    a.rod(art.ZINC,v.vec3(9.93,6.23,4.0),v.vec3(9.99,6.23,4.0),0.43)
+    let hub = v.vec3(10.0,6.23,4.0)
+    a.rod(running,hub,hub.add(v.vec3(0.14,0.0,0.0)),0.31)
+    loop i in 0..20 {
+        let t = art.TAU*(i as f64/20.0+s.turn*1.5)
+        let u = t+art.TAU/20.0
+        let q = hub.add(v.vec3(0.0,0.56*math.sin(t),0.56*math.cos(t)))
+        a.rod(art.GOLD,q,hub.add(v.vec3(0.0,0.56*math.sin(u),0.56*math.cos(u))),0.086)
+        if i%5 == 0 { a.rod(art.RUST,hub,q,0.071) }
+        if i == 0 { a.rod(art.INK,q,q.add(v.vec3(0.26,0.0,0.0)),0.11) }
+    }
+    draw_bridge(a,s)
+    loop i in 0..2 {
+        let b = s.bodies.ptr[s.lift+2+i]
+        let x = (b.lo.x+b.hi.x)*0.5
+        let y_mid = (b.lo.y+b.hi.y)*0.5
+        a.box(art.RUST,x,y_mid,22.0,b.hi.x-b.lo.x-0.01,b.hi.y-b.lo.y,0.8)
+        loop k in 0..10 { a.box(art.INK,x,5.25+k as f64*0.59,21.57,2.4,0.061,0.11) }
+        a.box(art.MILK,x,8.5,21.47,2.45,0.64,0.18)
+        a.box(art.INK,x,y_mid,21.36,0.44,5.7,0.23)
+        let c = if s.stage >= game.SIGNAL { art.MINT } else { art.AMBER }
+        a.box(c,x,8.0,21.22,0.11,3.42,0.07)
+    }
+    loop i in 0..8 {
+        let x = 9.78+i as f64*0.49
+        a.box(art.GOLD,x,5.01,6.82,0.29,0.022,0.33)
+    }
+    let signal = if s.stage == game.DONE { art.MINT } else { art.STEEL }
+    a.pillar(signal,13.61,7.55,35.9,1.02,0.89)
+    if s.stage == game.DONE {
+        let dir = v.vec3(math.cos(s.time*2.2),-0.22,math.sin(s.time*2.2))
+        let lens = v.vec3(13.61,7.55,35.9)
+        a.rod(art.LAMP,lens,lens.add(dir.scale(0.71)),0.57)
+        l.spot(v.vec3(13.61,7.55,35.9),dir,24.0,v.vec3(32.0,350.0,224.0),0.98,0.91)
+    }
+}
+
+up fn stage(a: *art.Art,s: *game.Station,r: *render.Renderer) -> bool {
+    let eye = r.view_frame.eye(&s.view_motion,s.mover.center).add(v.vec3(0.0,0.58,0.0))
+    let dir = s.forward()
+    r.begin(render.look_at(eye,eye.add(dir),0.78),0x132637)
+    let g = r.gpu
+    if g == null { r.finish() return false }
+    if a.cube < 0 {
+        if !tide_type.prepare(&a.book) { return false }
+        structure(a,s)
+        workshop(a,s)
+        runner(a)
+        towers(a)
+        shore(a)
+        if !a.bake(g) { return false }
+    }
+    g.indirect = false
+    g.curve = display.FILMIC
+    let l = &g.scene
+    l.clear()
+    l.seconds = s.time as f32
+    l.coast = 1.0+s.rpm as f32+s.voyage as f32
+    l.exposure = 0.86
+    l.directional(v.vec3(-1.25,1.0,-0.82),v.vec3(5.7,4.39,3.2))
+    l.point(v.vec3(-19.5,4.68,-5.0),7.0,v.vec3(21.0,24.0,23.0))
+    l.point(v.vec3(0.0,7.6,4.9),8.0,v.vec3(3.0,1.5,0.7))
+    a.begin_frame()
+    spin(a,s)
+    weather(a,s.time)
+    launch(a,s,l)
+    machinery(a,s,l,r.view_frame.alpha)
+    return a.submit(g)
+}

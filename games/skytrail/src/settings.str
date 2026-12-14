@@ -1,0 +1,150 @@
+use kit.strata3d.render
+use kit.strata3d.canvas
+use kit.strata3d.controls
+use kit.strata3d.hud
+
+up let OPTIONS: i32 = 1
+up let PLAY: i32 = 2
+up let DONE: i32 = 3
+up let CPU: i32 = 4
+up let GPU: i32 = 5
+up let LOW: i32 = 6
+up let INVERT: i32 = 9
+up let MARKER: i32 = 10
+up let FLIGHT_TAB: i32 = 11
+up let WINDOW_TAB: i32 = 12
+
+up type Panel = {
+    open: bool = false,
+    resume: bool = false,
+    window_tab: bool = false,
+    grab: bool = true,
+    hover: i32 = 0,
+    sensitivity: i32 = 1,
+    invert: bool = false,
+    marker: bool = true,
+}
+
+type Rect = { x: i32, y: i32, w: i32, h: i32 }
+
+// Drawing and hit testing share one set of framebuffer coordinates.
+fn box(width: i32, id: i32) -> Rect {
+    let l = width / 2 - 195
+    if id == OPTIONS { return Rect { x: width - 114, y: 10, w: 98, h: 27 } }
+    if id == PLAY { return Rect { x: width / 2 - 115, y: 385, w: 230, h: 33 } }
+    if id == FLIGHT_TAB || id == WINDOW_TAB {
+        return Rect { x: l+179+(id-FLIGHT_TAB)*96, y: 85, w: 93, h: 29 }
+    }
+    if id == DONE { return Rect { x: l + 247, y: 331, w: 121, h: 32 } }
+    if id == CPU || id == GPU { return Rect { x: l + 179 + (id-CPU)*96, y: 137, w: 93, h: 31 } }
+    if id >= LOW && id < INVERT { return Rect { x: l + 179 + (id-LOW)*64, y: 186, w: 61, h: 31 } }
+    return Rect { x: l + 319, y: 237 + (id-INVERT)*40, w: 49, h: 23 }
+}
+
+up fn Panel.hit(s: *Panel, width: i32, x: i32, y: i32, playing: bool) -> i32 {
+    let first = if s.open { DONE } else { OPTIONS }
+    let last = if s.open { WINDOW_TAB } else { if playing { OPTIONS } else { PLAY } }
+    var id = first
+    loop id <= last {
+        let b = box(width, id)
+        if x >= b.x && x < b.x+b.w && y >= b.y && y < b.y+b.h { return id }
+        id += 1
+    }
+    return 0
+}
+
+fn fill(p: *canvas.Canvas, b: Rect, color: u32) {
+    p.fill_rect(b.x, b.y, b.x+b.w, b.y+b.h, color)
+}
+
+fn choice(p: *canvas.Canvas, s: *Panel, id: i32, label: str, selected: bool) {
+    let b = box(p.width, id)
+    var ink: u32 = 0xffefd7
+    var base: u32 = 0x373353
+    if s.hover == id { base = 0x595179 }
+    if selected {
+        ink = 0x221e39
+        base = if id == DONE { 0xffb05b as u32 } else { 0x80e1d5 as u32 }
+        if s.hover == id { base = 0xffe2a4 }
+    }
+    fill(p, b, base)
+    let scale = if id == DONE { 2 as i32 } else { 1 as i32 }
+    let x = b.x + (b.w - scale * (label.len as i32 * 6 - 1)) / 2
+    hud.text(p, x, b.y + (b.h - 7*scale)/2, scale, label, ink)
+}
+
+fn toggle(p: *canvas.Canvas, s: *Panel, id: i32, on: bool) {
+    let b = box(p.width, id)
+    fill(p, b, if on { 0x80e1d5 as u32 } else { 0x494462 as u32 })
+    let x = if on { b.x + 29 } else { b.x + 3 }
+    var knob = if on { 0x182439 as u32 } else { 0xc6bad4 as u32 }
+    if id == s.hover { knob = 0xffb65b }
+    p.fill_rect(x,b.y+3,x+17,b.y+20,knob)
+}
+
+up fn Panel.draw(s: *Panel, r: *render.Renderer, win: *controls.Window) {
+    let p = &r.canvas
+    if !s.open {
+        let b = box(p.width, OPTIONS)
+        fill(p,b,if s.hover == OPTIONS { 0x534466 as u32 } else { 0x211e3a as u32 })
+        var i: i32 = 0
+        loop i < 3 {
+            let y = b.y + 8 + i*5
+            let x = b.x + 12 + (i%2)*6
+            p.fill_rect(b.x+8,y,b.x+25,y+1,0xffce88)
+            p.fill_rect(x,y-1,x+3,y+2,0xffce88)
+            i += 1
+        }
+        hud.text(p,b.x+34,b.y+10,1,"SETTINGS",0xffefd1)
+        if r.failed_gpu { hud.text(p,16,43,1,"VULKAN UNAVAILABLE / USING SOFTWARE",0xffe68c) }
+        return
+    }
+    p.dim()
+    let l = p.width / 2 - 195
+    p.fill_rect(l+5,76,l+395,387,0x110f24)
+    p.fill_rect(l,70,l+390,381,0x201e38)
+    p.fill_rect(l,70,l+390,74,0xff9b54)
+    hud.text(p,l+21,92,3,"SETTINGS",0xffedd1)
+    choice(p,s,FLIGHT_TAB,"FLIGHT",!s.window_tab)
+    choice(p,s,WINDOW_TAB,"WINDOW",s.window_tab)
+    p.fill_rect(l+21,124,l+369,125,0x413d5e)
+    if s.window_tab {
+        hud.text(p,l+21,146,2,"MODE",0xf0e6f7)
+        choice(p,s,CPU,"WINDOWED",!win.fullscreen)
+        choice(p,s,GPU,"FULLSCREEN",win.fullscreen)
+        hud.text(p,l+21,195,2,"WINDOW SIZE",0xf0e6f7)
+        choice(p,s,LOW,"960X540",!win.fullscreen && win.size == 960)
+        choice(p,s,LOW+1,"1280X720",!win.fullscreen && win.size == 1280)
+        choice(p,s,LOW+2,"1600X900",!win.fullscreen && win.size == 1600)
+        hud.text(p,l+21,242,2,"VULKAN VSYNC",0xf0e6f7)
+        toggle(p,s,INVERT,r.vsync)
+        hud.text(p,l+21,282,2,"MOUSE GRAB",0xf0e6f7)
+        toggle(p,s,MARKER,s.grab)
+        p.fill_rect(l+21,315,l+369,316,0x413d5e)
+        hud.text(p,l+21,337,1,"F11 TO TOGGLE FULLSCREEN",0xcfbfdf)
+        hud.text(p,l+21,351,1,"LEFT ALT TO RELEASE MOUSE",0xa59abf)
+        choice(p,s,DONE,"DONE",true)
+        return
+    }
+    hud.text(p,l+21,146,2,"RENDERER",0xf0e6f7)
+    let gpu = r.backend() == render.Backend.Vulkan
+    choice(p,s,CPU,"SOFTWARE",!gpu)
+    choice(p,s,GPU,"VULKAN",gpu)
+    hud.text(p,l+21,195,2,"MOUSE SPEED",0xf0e6f7)
+    choice(p,s,LOW,"LOW",s.sensitivity == 0)
+    choice(p,s,LOW+1,"MED",s.sensitivity == 1)
+    choice(p,s,LOW+2,"HIGH",s.sensitivity == 2)
+    hud.text(p,l+21,242,2,"INVERT MOUSE",0xf0e6f7)
+    toggle(p,s,INVERT,s.invert)
+    hud.text(p,l+21,282,2,"FLIGHT MARKER",0xf0e6f7)
+    toggle(p,s,MARKER,s.marker)
+    p.fill_rect(l+21,315,l+369,316,0x413d5e)
+    if r.failed_gpu {
+        hud.text(p,l+21,337,1,"VULKAN UNAVAILABLE",0xff9b67)
+        hud.text(p,l+21,351,1,"USING SOFTWARE",0xffd697)
+    } else {
+        hud.text(p,l+21,337,1,if s.grab { "MOUSE TO STEER" } else { "DRAG TO STEER" },0xcfbfdf)
+        hud.text(p,l+21,351,1,"F1 OR ESC TO CLOSE",0xa59abf)
+    }
+    choice(p,s,DONE,"DONE",true)
+}

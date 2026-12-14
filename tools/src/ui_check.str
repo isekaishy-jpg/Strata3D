@@ -1,0 +1,247 @@
+//! Exercise the actual post-tonemap pass, including glyph transfers, without opening a window.
+use kit.strata3d.render
+use kit.math.linalg as v
+use std.vec
+use kit.strata3d.outlines
+use kit.text.slug
+use kit.text.slug_gdi
+use kit.text.font
+use kit.text.label
+use kit.vector.path
+use kit.strata3d.overlay
+use kit.strata3d.texture
+use kit.strata3d.ui_pixels
+use kit.ui.draw as ui
+use kit.ui.controls as ctl
+use kit.text.atlas
+use kit.text.glyph
+use std.mem
+use std.fmt
+
+fn close(a: u32,b: u32) -> bool {
+    let x = a & 255
+    let y = b & 255
+    return x <= y+2 && y <= x+2
+}
+
+// Tightly packed atlas with no gutters. Colored transparent texels must
+// neither tint the fade nor affect registration of the nearest copy.
+fn filtering(r: *render.Renderer,cpu: *render.Renderer,p: *atlas.Atlas,list: *ui.DrawList) {
+    let g = r.gpu
+    assert(g != null)
+    var data = [255 as u8;512]
+    loop y in 0..8 {
+        loop x in 0..16 {
+            let i = (16*y+x)*4
+            if x >= 8 {
+                let t = (((x+y)%2)*255) as u8
+                data[i] = t
+                data[i+1] = t
+                data[i+2] = t
+            } else {
+                data[i+1] = 0
+                if y == 2 && x == 2 { data[i+2] = 0 }
+                if y == 2 && x == 3 {
+                    data[i] = 0
+                    data[i+1] = 255
+                    data[i+2] = 0
+                    data[i+3] = 0
+                }
+            }
+        }
+    }
+    var tex = texture.Pixels { width:16,height:8,rgba:data[0..512] }
+    let soft = ui.ImageSpec { id:1 as ui.ImageId,width:16,height:8 }
+    let hard = ui.ImageSpec { id:2 as ui.ImageId,width:16,height:8 }
+    assert(g.ui_image(soft.id,&tex) && data[141] == 255)
+    assert(g.ui_image_filtered(hard.id,&tex,overlay.Filter.Nearest))
+    var images = [ui_pixels.Image { id:soft.id,pixels:tex },
+        ui_pixels.Image { id:hard.id,pixels:tex,filter:overlay.Filter.Nearest }]
+    let white = ui.color(0xffffff,255)
+    let fade = ui.tex_rect(2,2,2,1)
+    loop frame in 0..4 {
+        let scale = if frame == 3 { 2.0 } else { 1.0+0.25*frame as f64 }
+        r.begin(render.Camera {},0)
+        assert(list.begin(128,96,scale) && p.begin_frame())
+        list.push_solid(ctl.rect(0,0,128,96),ui.color(0,255))
+        assert(list.push_image(ctl.rect(0,0,16,8),soft,fade,white))
+        assert(list.push_image(ctl.rect(20,0,1,1),soft,ui.tex_rect(8,0,8,8),white))
+        assert(list.push_image(ctl.rect(24,0,8,8),soft,ui.tex_rect(2,2,1,1),ui.color(0x8800ff,128)))
+        assert(list.push_image(ctl.rect(0,8,16,8),hard,fade,white))
+        list.push_clip(ctl.rect(5,16,6,8))
+        assert(list.push_image(ctl.rect(0,16,16,8),soft,fade,white))
+        list.pop_clip()
+        assert(ui_pixels.render(cpu.color.pixels,list,p,images[0..2]))
+        assert(g.overlay_list(list,p))
+        assert(g.ui_batch.spans.len == 4 && g.ui_batch.upload_bytes == 0)
+        p.end_frame()
+        r.finish()
+        assert(!r.failed_gpu)
+        let px = r.color.pixels.data_of()
+        let ref = cpu.color.pixels.data_of()
+        loop i in 0..12288 {
+            let a = px[i]
+            let b = ref[i]
+            assert(close(a,b) && close(a >> 8,b >> 8) && close(a >> 16,b >> 16))
+        }
+        let w = (16.0*scale) as i64
+        let mid = w/2
+        let checker = px[(20.0*scale) as i64]
+        assert(close(checker,128) && close(checker >> 8,128) && close(checker >> 16,128))
+        assert(close(px[(24.0*scale) as i64] >> 16,68))
+        assert(px[0] == 0xff0000 && px[w-1] == 0)
+        assert(px[mid] > 0 && px[mid] < 0xff0000)
+        loop x in 0..w {
+            assert((px[x] & 0xffff) == 0)
+            assert(px[mid*128+x] == (if x < mid { 0xff0000 } else { 0 }))
+        }
+        assert(px[w*128] == 0 && close(px[w*128+mid] >> 16,px[mid] >> 16))
+        fmt.println("UI filtering at {}% matches software",(100.0*scale) as i64)
+    }
+}
+
+fn curves(r: *render.Renderer,cpu: *render.Renderer,p: *atlas.Atlas,list: *ui.DrawList) {
+    let g = r.gpu
+    assert(g != null)
+    var book = outlines.Book.new(99)
+    defer book.free()
+    var shape = path.Path.new(&mem.heap)
+    defer shape.free()
+    var o = slug.GlyphOutline.new(&mem.heap)
+    defer o.free()
+    assert(shape.circle(16.0,16.0,13.0))
+    slug.GlyphOutline.from_path(&shape,path.Affine.identity(),41,&o)
+    assert(book.add(&o,0.0,0.0,32.0,32.0))
+    var ctx = label.Context.new(&mem.heap)
+    defer ctx.free()
+    assert(ctx.init())
+    let face = ctx.face(font.Spec { family:"Segoe UI",size:96.0 },1.0)
+    assert(face != null)
+    var images = [ui_pixels.Image { id:0 as ui.ImageId,pixels:texture.Pixels { width:0,height:0,rgba:"" } }]
+    loop i in 0..4 {
+        if i == 1 {
+            let glyph_id = face.glyph_index(ctx.dc,'O' as u32)
+            assert(glyph_id != null)
+            assert(slug_gdi.extract_glyph(ctx.dc,face,glyph_id,42,&o,&mem.heap))
+            assert(book.add(&o,0.0,-0.9,1.0,1.0))
+        }
+        r.begin(render.Camera {},0)
+        assert(list.begin(128,96,1.0) && p.begin_frame())
+        list.push_solid(ctl.rect(0,0,128,96),ui.color(0,255))
+        let w = 36+i as i32*6
+        assert(outlines.draw(list,41,ui.px_rect(0,0,w,w),ui.color(0xffffff,255)))
+        if i > 0 { assert(outlines.draw(list,42,ui.px_rect(56,0,128,72),ui.color(0xffffff,255))) }
+        list.push_solid(ctl.rect(0,70,128,26),ui.color(0x101010,255))
+        list.push_clip(ctl.rect(12,70,40,26))
+        assert(outlines.draw(list,41,ui.px_rect(0,64,32,96),ui.color(0xff0000,128)))
+        list.pop_clip()
+        assert(ui_pixels.render_shapes(cpu.color.pixels,list,p,images[0..0],&book))
+        assert(g.overlay_shapes(list,p,&book))
+        assert(g.ui_batch.spans.len == 4)
+        p.end_frame()
+        r.finish()
+        assert(!r.failed_gpu && g.outline_loads == (if i == 0 { 1 } else { 2 }))
+        let px = r.color.pixels.data_of()
+        let ref = cpu.color.pixels.data_of()
+        var bad: i64 = 0
+        var aa: i64 = 0
+        loop j in 0..12288 {
+            if !close(px[j],ref[j]) || !close(px[j] >> 8,ref[j] >> 8) || !close(px[j] >> 16,ref[j] >> 16) { bad += 1 }
+            if j < 64*128 && px[j] > 0 && px[j] < 0xffffff { aa += 1 }
+        }
+        fmt.println("Slug pass {} / {} AA pixels / {} outside tolerance",i,aa,bad)
+        assert(aa > 40 && bad == 0 && px[11+80*128] == 0x101010 && px[16+80*128] > 0x800000)
+    }
+
+    // Transparent world quads are depth tested against opaque geometry.
+    let disc = book.find(41 as ui.ImageId)
+    assert(disc != null)
+    var verts = vec.Vec.new[overlay.WorldVertex](&mem.heap)
+    defer verts.free()
+    overlay.world_shape(&verts,disc,v.vec3(-1.0,1.0,2.0),v.vec3(0.0625,0.0,0.0),v.vec3(0.0,-0.0625,0.0),0xffffffff)
+    loop frame in 0..2 {
+        r.begin(render.Camera {},0)
+        if frame == 1 {
+            r.triangle(v.vec3(-1.0,-1.0,1.0),v.vec3(1.0,-1.0,1.0),v.vec3(0.0,1.0,1.0),0x00ff00)
+        }
+        assert(g.world_outlines(&book,verts.ptr[0..verts.len]))
+        r.finish()
+        let px = r.color.pixels.data_of()
+        assert(!r.failed_gpu && g.outline_loads == 2)
+        if frame == 0 { assert(px[48*128+64] == 0xffffff) } else { assert(px[48*128+64] == 0x00ff00) }
+    }
+    fmt.println("World outline depth and atlas reuse passed")
+}
+
+up fn main() -> i64 {
+    var r = render.Renderer { samples:4 }
+    defer r.destroy()
+    assert(r.resize(128,96) && r.select(render.Backend.Vulkan))
+    let g = r.gpu
+    if g == null { return 1 }
+    var cpu = render.Renderer {}
+    defer cpu.destroy()
+    assert(cpu.resize(128,96))
+    var p = atlas.Atlas.new(&mem.heap)
+    defer p.free()
+    assert(p.init(32,32,1))
+    var list = ui.DrawList.new(&mem.heap)
+    defer list.free()
+    var rgba = [255 as u8;36]
+    rgba[0] = 0
+    var pixels = texture.Pixels { width:3,height:3,rgba:rgba[0..36] }
+    let id = 0 as ui.ImageId
+    assert(g.ui_image(id,&pixels))
+    var images = [ui_pixels.Image { id:id,pixels:pixels }]
+    let borders = ui.Borders { left:1,top:1,right:1,bottom:1 }
+    let panel = ui.NineSlice { image:ui.ImageSpec { id:id,width:3,height:3 },
+        src:ui.tex_rect(0,0,3,3),src_borders:borders,dst_borders:borders }
+    var mask_data: [6]u8 = [255,128,0,0,255,128]
+    var mask = glyph.Mask { data:&mask_data[0],width:3,height:2,stride:3 }
+    var reg = atlas.Region {}
+    loop frame in 0..4 {
+        r.begin(render.Camera {},0)
+        assert(list.begin(128,96,1.0) && p.begin_frame())
+        list.push_solid(ctl.rect(0,0,128,96),ui.color(0,255))
+        assert(list.push_nine_slice(ctl.rect(8,8,30,30),panel,ui.color(0xff0000,255)))
+        list.push_solid(ctl.rect(21,10,1,12),ui.color(0x0000ff,128))
+        let index: i32 = if frame >= 2 { 2 } else { 1 }
+        if frame == 3 { p.invalidate_uploads() }
+        assert(p.put(1,index,&mask,&reg))
+        var quads = [
+            atlas.Quad { page:reg.page,generation:reg.generation,left:50,top:20,right:53,bottom:22,
+                rgb:0xffffff,u0:reg.u0,v0:reg.v0,u1:reg.u1,v1:reg.v1 },
+            atlas.Quad { page:null,generation:0,left:60,top:22,right:68,bottom:25,rgb:0x55dbaa },
+        ]
+        list.push_clip(ctl.rect(51,0,12,80))
+        list.push_text_quads(0,0,quads[0..2])
+        list.pop_clip()
+        assert(ui_pixels.render(cpu.color.pixels,&list,&p,images[0..1]))
+        assert(g.overlay_list(&list,&p))
+        assert(g.ui_batch.spans.len == 5)
+        let bytes = g.ui_batch.upload_bytes
+        if frame == 0 || frame == 3 { assert(bytes == 1024) }
+        if frame == 1 { assert(bytes == 0) }
+        if frame == 2 { assert(bytes > 0 && bytes < 1024) }
+        p.end_frame()
+        r.finish()
+        assert(!r.failed_gpu)
+        let px = r.color.pixels.data_of()
+        let reference = cpu.color.pixels.data_of()
+        loop i in 0..12288 { assert(px[i] == reference[i]) }
+        fmt.println("frame {} / {} upload bytes / {} batches",frame,bytes,g.ui_batch.spans.len)
+        assert(px[8*128+8] == 0 && px[10*128+10] == 0xff0000)
+        assert(px[11*128+21] == 0x7f0080)
+        assert(px[20*128+50] == 0 && px[20*128+51] == 0x808080 && px[20*128+52] == 0)
+        assert(px[21*128+51] == 0xffffff && px[21*128+52] == 0x808080)
+        assert(px[23*128+62] == 0x55dbaa && px[23*128+63] == 0)
+    }
+    assert(p.begin_frame())
+    list.text_quads.ptr[0].generation += 1
+    assert(!g.overlay_list(&list,&p) && g.ui_batch.spans.len == 0)
+    p.end_frame()
+    filtering(&r,&cpu,&p,&list)
+    curves(&r,&cpu,&p,&list)
+    fmt.println("UI texture, opacity, clip, upload and generation checks passed")
+    return 0
+}

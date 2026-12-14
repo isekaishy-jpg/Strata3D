@@ -1,0 +1,236 @@
+//! skytrail game checks, split out of src/checks.str when the games moved to games/ (run by build.ps1 test).
+use kit.strata3d.render
+use kit.strata3d.geometry
+use kit.strata3d.clearance
+use kit.strata3d.meshopt
+use kit.strata3d.simplify
+use kit.strata3d.lod
+use kit.strata3d.asset
+use kit.strata3d.atlas
+use kit.strata3d.cache
+use kit.strata3d.gltf
+use kit.strata3d.spline
+use kit.strata3d.uv
+use std.fs
+use std.math
+use std.mem
+use std.vec
+use kit.strata3d.solid
+use kit.strata3d.model
+use kit.strata3d.sdf
+use kit.strata3d.material
+use kit.strata3d.texture
+use kit.strata3d.texasset
+use kit.strata3d.world
+use kit.strata3d.sceneio
+use kit.strata3d.spatial
+use kit.strata3d.physics
+use kit.physics.world as pworld
+use kit.physics.pogo
+use kit.media.png
+use kit.strata3d.lighting
+use kit.math.linalg as v
+use kit.strata3d.clock
+use kit.strata3d.camera as cam_motion
+use kit.strata3d.host
+use kit.window.run
+use flight
+use game
+
+// Compile-time GPU ABI layout invariants (CPU <-> GLSL std430 / vertex input).
+assert(sizeof(geometry.Vertex) == 48)
+assert(offsetof(geometry.Vertex, position) == 0)
+assert(offsetof(geometry.Vertex, normal) == 12)
+assert(offsetof(geometry.Vertex, tangent) == 24)
+assert(offsetof(geometry.Vertex, uv) == 40)
+assert(sizeof(material.Surface) == 80)
+assert(sizeof(material.Instance) == 128)
+assert(sizeof(lighting.Light) == 48)
+assert(offsetof(lighting.Scene, lights) == 48)
+assert(sizeof(lighting.Scene) == 48 + 128 * 48)
+
+test "all eight gates are reachable with keyboard controls" {
+    var g = flight.Flight {}
+    g.toggle()
+    loop i in 0..2400 {
+        if g.finished() { break }
+        let diff = flight.gate(g.passed).sub(g.pos)
+        let x = if diff.x > 0.0 { 1.0 } else { -1.0 }
+        let y = if diff.y > 0.0 { 1.0 } else { -1.0 }
+        g.tick(x, y)
+    }
+    assert(g.finished())
+    assert(g.score == 8)
+    assert(!g.active)
+    g.toggle()
+    assert(g.active && g.passed == 0 && g.score == 0 && g.pos.z == 0.0)
+}
+
+test "a miss advances the course once and a pause freezes simulation" {
+    var g = flight.Flight {}
+    g.toggle()
+    loop i in 0..150 { g.tick(1.0, 0.0) }
+    assert(g.score == 0 && g.passed == 1)
+    let z = g.pos.z
+    g.toggle()
+    g.tick(0.0, 1.0)
+    assert(g.pos.z == z)
+}
+
+test "hidden Win32 host draws, resizes, pauses on lost focus and quits" {
+    var sky = game.Skytrail {}
+    var h = host.Host { game: &sky, config: run.WindowConfig { visible: false } }
+    defer h.renderer.destroy()
+    let app = run.App.new(&mem.heap) catch { panic("window setup failed") }
+    defer app.free()
+    var cx = run.Context { app: app, flow: run.ControlFlow.Poll, exit: false,
+        close_on_request: true, exit_when_no_windows: true, frame: 0, dt: 0.05, time: 0.0 }
+    h.ready(&cx)
+    assert(!h.failed && h.id != 0)
+    h.frame(&cx)
+    assert(h.renderer.color.pixels.row(0)[0] != 0)
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.Resized(960, 540) })
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.KeyDown(run.SPACE, 0, false) })
+    h.frame(&cx)
+    assert(h.renderer.color.pixels.width == 800)
+    assert(sky.flight.pos.z == 0.0)
+    h.frame(&cx)
+    assert(sky.flight.pos.z > 0.0)
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.Focused(false) })
+    assert(!sky.flight.active)
+    h.event(&cx, run.Event { window: h.id, mods: 0, kind: run.EventKind.KeyDown(run.ESCAPE, 0, false) })
+    assert(cx.exit)
+}
+
+test "pointer mapping rejects margins and scales to pixels after resize" {
+    var sky = game.Skytrail {}
+    var h = host.Host { game: &sky, config: run.WindowConfig { visible: false } }
+    defer h.renderer.destroy()
+    assert(h.renderer.resize(800,450))
+    h.view = host.viewport(1600,1000,800,450)
+    assert(h.point(0,49).y == -1)
+    assert(h.point(0,50).y == 0)
+    assert(h.point(1599,949).x == 799 && h.point(1599,949).y == 449)
+    assert(h.point(500,950).y == -1)
+    h.view = host.viewport(1800,900,800,450)
+    assert(h.point(99,200).x == -1)
+    assert(h.point(1700,200).x == -1)
+    assert(h.point(900,450).x == 400 && h.point(900,450).y == 225)
+}
+
+fn pointer(kind: run.EventKind) -> run.Event {
+    return run.Event { window: 1, mods: 0, kind: kind }
+}
+
+test "clicking options is modal, and lost focus cancels automatic resume" {
+    var sky = game.Skytrail {}
+    var r = render.Renderer {}
+    assert(r.resize(800,450))
+    defer r.destroy()
+    let options = pointer(run.EventKind.MouseDown(run.MouseButton.Left,730,21))
+    let done = pointer(run.EventKind.MouseDown(run.MouseButton.Left,515,350))
+    let esc = pointer(run.EventKind.KeyDown(run.ESCAPE,0,false))
+    assert(sky.event(options,&r) && sky.panel.open)
+    assert(sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,540,200)),&r))
+    assert(sky.panel.sensitivity == 2)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,540,245)),&r)
+    assert(sky.panel.invert)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,540,285)),&r)
+    assert(!sky.panel.marker)
+    assert(sky.event(done,&r) && !sky.panel.open && !sky.running())
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,400,401)),&r)
+    assert(sky.running())
+    sky.event(options,&r)
+    assert(!sky.running())
+    assert(sky.event(esc,&r) && sky.running())
+    sky.event(options,&r)
+    sky.event(pointer(run.EventKind.Focused(false)),&r)
+    sky.event(done,&r)
+    assert(!sky.running())
+    assert(!sky.event(esc,&r))
+}
+
+test "scaled drag steers, inversion reverses climb, capture loss releases controls" {
+    var sky = game.Skytrail {}
+    sky.panel.grab = false
+    var h = host.Host { game: &sky, config: run.WindowConfig { visible: false } }
+    defer h.renderer.destroy()
+    let app = run.App.new(&mem.heap) catch { panic("window setup failed") }
+    defer app.free()
+    var cx = run.Context { app: app, flow: run.ControlFlow.Poll, exit: false,
+        close_on_request: true, exit_when_no_windows: true, frame: 0, dt: 0.05, time: 0.0 }
+    h.ready(&cx)
+    h.event(&cx,pointer(run.EventKind.Resized(1600,900)))
+    h.event(&cx,pointer(run.EventKind.MouseDown(run.MouseButton.Left,1470,43)))
+    assert(sky.panel.open)
+    h.event(&cx,pointer(run.EventKind.KeyDown(run.ESCAPE,0,false)))
+    assert(!cx.exit && !sky.panel.open)
+    h.event(&cx,pointer(run.EventKind.MouseDown(run.MouseButton.Left,800,802)))
+    assert(sky.running())
+    h.event(&cx,pointer(run.EventKind.MouseDown(run.MouseButton.Left,800,450)))
+    h.event(&cx,pointer(run.EventKind.MouseMoved(930,320)))
+    assert(sky.dragging && sky.mx == 465 && sky.my == 160)
+    sky.update(app)
+    assert(sky.flight.vx > 0.0 && sky.flight.vy > 0.0)
+    sky.panel.invert = true
+    sky.update(app)
+    assert(sky.flight.vy < 0.0)
+    h.event(&cx,pointer(run.EventKind.MouseCaptureLost))
+    assert(!sky.dragging)
+    h.event(&cx,pointer(run.EventKind.MouseDown(run.MouseButton.Left,800,450)))
+    h.event(&cx,pointer(run.EventKind.MouseUp(run.MouseButton.Left,800,450)))
+    assert(!sky.dragging)
+}
+
+test "raw steering, left alt release, click recapture and focus safety" {
+    let app = run.App.new(&mem.heap) catch { panic("window setup failed") }
+    defer app.free()
+    var sky = game.Skytrail {}
+    var r = render.Renderer {}
+    defer r.destroy()
+    assert(r.resize(800,450))
+    sky.event(pointer(run.EventKind.KeyDown(run.SPACE,0,false)),&r)
+    assert(sky.win.want_grab)
+    // Simulate the host acknowledging capture without clipping the test user's pointer.
+    sky.win.grabbed = true
+    sky.event(pointer(run.EventKind.RawMouseMotion(55,-55)),&r)
+    sky.update(app)
+    assert(sky.flight.vx > 0.0 && sky.flight.vy > 0.0)
+    sky.event(pointer(run.EventKind.KeyDown(run.RALT,0,false)),&r)
+    assert(sky.win.want_grab)
+    sky.event(pointer(run.EventKind.KeyDown(run.LALT,0,false)),&r)
+    assert(!sky.win.want_grab && sky.running())
+    sky.win.grabbed = false
+    sky.event(pointer(run.EventKind.KeyUp(run.LALT,0)),&r)
+    sky.event(pointer(run.EventKind.RawMouseMotion(80,90)),&r)
+    assert(!sky.win.want_grab && sky.motion_x == 0.0 && sky.motion_y == 0.0)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,400,225)),&r)
+    assert(sky.win.want_grab)
+    sky.options()
+    assert(!sky.win.want_grab && !sky.running())
+    sky.options()
+    assert(sky.win.want_grab && sky.running())
+    sky.event(pointer(run.EventKind.Focused(false)),&r)
+    assert(!sky.win.want_grab && !sky.running())
+}
+
+test "window page keeps independent display and control settings" {
+    var sky = game.Skytrail {}
+    var r = render.Renderer {}
+    defer r.destroy()
+    assert(r.resize(800,450))
+    sky.options()
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,500,96)),&r)
+    assert(sky.panel.window_tab)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,500,150)),&r)
+    assert(sky.win.fullscreen)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,470,200)),&r)
+    assert(sky.win.size_pending && sky.win.size == 1280 && !sky.win.fullscreen)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,545,245)),&r)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,545,285)),&r)
+    assert(!r.vsync && !sky.panel.grab)
+    assert(!sky.panel.invert && sky.panel.marker)
+    sky.options()
+    sky.event(pointer(run.EventKind.KeyDown(run.SPACE,0,false)),&r)
+    assert(!sky.win.want_grab)
+}

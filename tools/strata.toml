@@ -1,0 +1,5 @@
+[package]
+name = "tools"
+version = "0.1.0"
+entry = "src/terrain_lab.str"
+kind = "gui"

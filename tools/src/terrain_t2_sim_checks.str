@@ -1,0 +1,429 @@
+//! Terrain 2 — Sections 1, 4, 5 & 6 checks:
+//! - Raycast empty-space rejection (no fake sky edits)
+//! - Stale revision rejection & transactional rollback on injected rebuild failure
+//! - Flatten & PaintMaterial brushes + height<->volume undo + divergent edit + .sterr reload
+//! - Decoupled LOD0 CollisionNeighborhood immune to 200m free-camera visual LOD shifts
+//! - Real kit.nav multi-layer over/under arch routing + tunnel block/reopen
+//! - Bounded 512m ChunkStreamer soak across 14+ chunk boundaries & hysteresis oscillation
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_world as tw
+use kit.strata3d.terrain_sim as ts
+use kit.math.linalg as v
+use kit.physics.pogo
+use kit.physics.world as pw
+use kit.nav.types as nt
+use kit.nav.mesh as nm
+use kit.nav.query as nq
+use kit.nav.plan as np
+use std.hash
+use std.math
+use std.mem
+use std.vec
+
+test "T2-S1/S5: raycast empty sky leaves world unchanged; stale rev & injected rebuild failure roll back atomically" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    defer w.destroy()
+    w.build_region(-1, 0, -1, 0, v.Vec3 {}, true)
+
+    var tm = w.build_collision_mesh(alloc); defer tm.free()
+    let rev0 = w.world_rev
+
+    // 1. Raycast straight up into empty sky -> MUST miss!
+    let sky_hit = ts.raycast_trimesh(&tm, v.vec3(0.0, 20.0, 0.0), v.vec3(0.0, 1.0, 0.0), 50.0)
+    assert(!sky_hit.hit)
+    assert(w.world_rev == rev0)
+
+    // 2. Raycast downward onto terrain -> MUST hit actual triangle!
+    let gnd_hit = ts.raycast_trimesh(&tm, v.vec3(-6.0, 18.0, -6.0), v.vec3(0.0, -1.0, 0.0), 40.0)
+    assert(gnd_hit.hit)
+    assert(gnd_hit.dist > 5.0 && gnd_hit.dist < 30.0)
+
+    // 3. Stale revision request -> rejected without modifying world!
+    let stale_res = w.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.SubtractSphere, p0: gnd_hit.pos, radius: 2.0,
+    }, null, rev0 + 99, -1)
+    assert(!stale_res.applied)
+    assert(stale_res.reason == ts.EditReason.StaleRevision)
+    assert(w.world_rev == rev0)
+    assert(w.undo_stack.len == 0)
+
+    // 4. Injected rebuild failure mid-transaction on 4-tile seam edit -> atomic rollback + recipe op popped!
+    let ops_before = w.recipe.vol_ops.ops.len
+    var tris_before = [0 as i64; 4]
+    loop i in 0..4 { tris_before[i] = w.chunks.ptr[i].tri_count }
+    let fail_res = w.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.SubtractSphere, p0: v.vec3(0.0, 2.0, 0.0), radius: 2.5,
+    }, null, rev0, 1)
+    assert(!fail_res.applied)
+    assert(fail_res.rolled_back)
+    assert(fail_res.reason == ts.EditReason.RebuildFailed)
+    assert(w.world_rev == rev0)
+    assert(w.undo_stack.len == 0)
+    assert(w.recipe.vol_ops.ops.len == ops_before)
+    loop i in 0..4 {
+        assert(w.chunks.ptr[i].tri_count == tris_before[i])
+    }
+}
+
+test "T2-S5: Flatten, PaintMaterial, height->volume promotion, undo/redo, divergent edit & .sterr reload" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.inland_highland(alloc, 123))
+    defer w.destroy()
+    w.build_region(0, 1, 0, 0, v.Vec3 {}, true)
+
+    // Chunk (0,0) starts as heightfield, chunk (1,0) is unaffected neighbor
+    let c0_idx = w.find_chunk(0, 0)
+    let c1_idx = w.find_chunk(1, 0)
+    assert(!w.chunks.ptr[c0_idx].is_volumetric)
+    let c1_tris_orig = w.chunks.ptr[c1_idx].tri_count
+    let c1_rev_orig = w.chunks.ptr[c1_idx].revision
+
+    // 1. PaintMaterial brush on (10, 10)
+    let p_res = w.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.PaintMaterial, p0: v.vec3(10.0, 10.0, 10.0), radius: 5.0, mat: tg.MAT_RUST_STEEL,
+    }, null, 0, -1)
+    assert(p_res.applied)
+    assert(w.chunks.ptr[c0_idx].mat_meshes[tg.MAT_RUST_STEEL as i64].valid())
+    assert(w.chunks.ptr[c1_idx].revision == c1_rev_orig) // unaffected chunk untouched!
+    assert(w.chunks.ptr[c1_idx].tri_count == c1_tris_orig)
+
+    // 2. Flatten brush on (16, 16)
+    let f_res = w.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.Flatten, p0: v.vec3(16.0, 14.0, 16.0), radius: 4.0, mat: tg.MAT_PATH,
+    }, null, 0, -1)
+    assert(f_res.applied)
+    var sm: i32 = -1
+    assert(math.abs_f64(w.recipe.eval_height(16.0, 16.0, &sm) - 14.0) < 0.05)
+
+    // 3. SubtractSphere promotes heightfield chunk (0,0) -> volumetric!
+    let s_res = w.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.SubtractSphere, p0: v.vec3(16.0, 13.0, 16.0), radius: 2.5, mat: tg.MAT_BORED_ROCK,
+    }, null, 0, -1)
+    assert(s_res.applied)
+    assert(w.chunks.ptr[c0_idx].is_volumetric)
+
+    // 4. Undo demotes back to heightfield!
+    assert(w.undo(null))
+    assert(!w.chunks.ptr[c0_idx].is_volumetric)
+    assert(w.redo_stack.len == 1)
+
+    // 5. Divergent edit clears redo stack!
+    let d_res = w.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.PaintMaterial, p0: v.vec3(12.0, 10.0, 12.0), radius: 3.0, mat: tg.MAT_SCREE,
+    }, null, 0, -1)
+    assert(d_res.applied)
+    assert(w.redo_stack.len == 0)
+
+    // 6. Save & reload .sterr preserves exact chunks and multi-material submeshes!
+    var blob = ts.save_cache(alloc, &w); defer blob.free()
+    var loaded = ts.load_cache(alloc, blob.ptr[0..blob.len]) catch { assert(false); return }
+    defer loaded.destroy()
+    assert(loaded.chunks.len == w.chunks.len)
+    assert(loaded.world_rev == w.world_rev)
+    // Exact round trip: every vertex attribute, index, triangle material, stitch mask and the
+    // per-material sub-meshes rebuilt from stored materials (no recipe evaluation on load)
+    loop ci in 0..w.chunks.len {
+        let a = &w.chunks.ptr[ci]
+        let b = &loaded.chunks.ptr[ci]
+        assert(a.cx == b.cx && a.cz == b.cz && a.lod == b.lod && a.is_volumetric == b.is_volumetric)
+        assert(a.stitch.coarser_nx == b.stitch.coarser_nx && a.stitch.coarser_px == b.stitch.coarser_px)
+        assert(a.stitch.coarser_nz == b.stitch.coarser_nz && a.stitch.coarser_pz == b.stitch.coarser_pz)
+        assert(a.mesh.vertices.len == b.mesh.vertices.len && a.mesh.indices.len == b.mesh.indices.len)
+        loop vi in 0..a.mesh.vertices.len {
+            let va = a.mesh.vertices.ptr[vi]
+            let vb = b.mesh.vertices.ptr[vi]
+            loop k in 0..3 { assert(va.position[k] == vb.position[k] && va.normal[k] == vb.normal[k]) }
+            loop k in 0..4 { assert(va.tangent[k] == vb.tangent[k]) }
+            assert(va.uv[0] == vb.uv[0] && va.uv[1] == vb.uv[1])
+        }
+        loop ii in 0..a.mesh.indices.len { assert(a.mesh.indices.ptr[ii] == b.mesh.indices.ptr[ii]) }
+        loop t in 0..a.tri_mats.len { assert(a.tri_mats.ptr[t] == b.tri_mats.ptr[t]) }
+        assert(a.active_mat_count == b.active_mat_count && a.dominant_mat == b.dominant_mat)
+        loop m in 0..8 {
+            assert(a.mat_meshes[m].indices.len == b.mat_meshes[m].indices.len)
+            assert(a.mat_meshes[m].vertices.len == b.mat_meshes[m].vertices.len)
+        }
+    }
+
+    // Any flipped byte, a truncation, or an old-version file is rejected
+    var flipped = false
+    blob.ptr[blob.len / 2] = blob.ptr[blob.len / 2] ^ 0x40
+    var bad = ts.load_cache(alloc, blob.ptr[0..blob.len]) catch |e| {
+        flipped = e == ts.CacheErr.ChecksumMismatch
+        ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    }
+    bad.destroy()
+    assert(flipped)
+    blob.ptr[blob.len / 2] = blob.ptr[blob.len / 2] ^ 0x40
+    var short = false
+    var bad2 = ts.load_cache(alloc, blob.ptr[0..20]) catch |e| {
+        short = e == ts.CacheErr.Truncated
+        ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    }
+    bad2.destroy()
+    assert(short)
+    blob.ptr[4] = 1
+    var old_ver = false
+    var bad3 = ts.load_cache(alloc, blob.ptr[0..blob.len]) catch |e| {
+        old_ver = e == ts.CacheErr.UnsupportedVersion
+        ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    }
+    bad3.destroy()
+    assert(old_ver)
+}
+
+test "T2-S4: decoupled LOD0 CollisionNeighborhood stays 100% invariant when free camera moves 200m away" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729))
+    defer w.destroy()
+
+    let player_xz = v.vec3(-34.0, 10.0, -20.0)
+    var cn = ts.CollisionNeighborhood.new(alloc, 1); defer cn.destroy()
+    assert(cn.sync(&w, player_xz))
+    let builds_after_init = cn.rebuild_count
+
+    // Spawn real Pogo controller on decoupled LOD0 CollisionNeighborhood
+    let hit0 = cn.trimesh.down(v.vec3(player_xz.x, 30.0, player_xz.z), 40.0, 1)
+    assert(hit0 != null)
+    let floor_y0 = 30.0 - hit0.fraction * 40.0
+    var ctrl = pogo.Controller { tuning: pogo.Tuning {}, center: v.vec3(player_xz.x, floor_y0 + 1.2, player_xz.z) }
+    var empty_bodies = [pw.box(v.vec3(1000.0, 1000.0, 1000.0), v.vec3(1001.0, 1001.0, 1001.0))]
+    loop _ in 0..90 {
+        ctrl.tick_scene(empty_bodies[0..0], null, &cn.trimesh, pogo.Input {}, 1.0 / 120.0)
+    }
+    assert(ctrl.grounded)
+    let parked_y = ctrl.center.y
+
+    // Now fly a visual camera 200m away and stream visual chunks around the distant camera!
+    var streamer = ts.ChunkStreamer { max_builds_per_frame: 8 }
+    loop _ in 0..8 {
+        _ = streamer.step(&w, v.vec3(180.0, 40.0, 180.0), null)
+    }
+    // Visual chunks moved far away (around +180,+180), yet CollisionNeighborhood around player is UNCHANGED!
+    assert(!cn.sync(&w, ctrl.center))
+    assert(cn.rebuild_count == builds_after_init)
+
+    // Tick player 60 more frames -> ZERO floor height drift!
+    loop _ in 0..60 {
+        ctrl.tick_scene(empty_bodies[0..0], null, &cn.trimesh, pogo.Input {}, 1.0 / 120.0)
+    }
+    assert(ctrl.grounded)
+    assert(math.abs_f64(ctrl.center.y - parked_y) < 0.001)
+
+    // Stepping 1 chunk (+32m in X) must incrementally reuse >=6 of 9 existing LOD0 chunks!
+    let built_before = cn.built_chunks
+    let reused_before = cn.reused_chunks
+    assert(cn.sync(&w, ctrl.center.add(v.vec3(32.0, 0.0, 0.0))))
+    assert(cn.reused_chunks - reused_before >= 6)
+    assert(cn.built_chunks - built_before <= 3)
+}
+
+test "T2-S4: real kit.nav routes over AND under arch at overlapping XZ, and reroutes/restores on tunnel block" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    defer w.destroy()
+    w.build_region(-1, 0, -1, 0, v.Vec3 {}, true)
+
+    var ncfg = nt.BuildConfig.pedestrian()
+    ncfg.cell_size = 0.5
+    ncfg.tile_cells = 32
+    var nav = w.build_navmesh(alloc, ncfg) catch { assert(false); return }
+    defer nav.destroy()
+    let flt = nt.QueryFilter.default_for(nt.ProfileId.Pedestrian)
+
+    // Query navmesh over arch crown vs under arch at same XZ (0, 4) -> both walkable surfaces exist!
+    let over_p = nq.find_nearest(&nav, v.vec3(0.0, 7.2, 4.0), 3.0, 2.5, flt)
+    let under_p = nq.find_nearest(&nav, v.vec3(0.0, 1.8, 4.0), 3.0, 2.5, flt)
+    assert(over_p.status == nt.NavStatus.Ok)
+    assert(under_p.status == nt.NavStatus.Ok)
+    assert(over_p.point.y - under_p.point.y > 2.5)
+
+    // Route through the underpass from z = 1.0 to z = 7.0
+    let p_a = nq.find_nearest(&nav, v.vec3(0.0, 1.8, 1.0), 3.0, 2.0, flt)
+    let p_b = nq.find_nearest(&nav, v.vec3(0.0, 1.8, 7.0), 3.0, 2.0, flt)
+    assert(p_a.status == nt.NavStatus.Ok && p_b.status == nt.NavStatus.Ok)
+    var scratch = np.PlannerScratch.new(alloc); defer scratch.destroy()
+    var cor = [np.PlanStep {}; 128]
+    let pr_open = np.plan_path(&scratch, &nav, p_a.poly, p_b.poly, flt, cor[0..128])
+    assert(pr_open.status == nt.NavStatus.Ok)
+
+    // Block the underpass with a solid AddSphere edit and rebuild navmesh
+    let blk = w.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.AddSphere, p0: v.vec3(0.0, 2.6, 4.0), radius: 2.8, mat: tg.MAT_CLIFF,
+    }, null, 0, -1)
+    assert(blk.applied)
+    var nav_blk = w.build_navmesh(alloc, ncfg) catch { assert(false); return }
+    defer nav_blk.destroy()
+    let under_blk = nq.find_nearest(&nav_blk, v.vec3(0.0, 1.8, 4.0), 1.5, 1.2, flt)
+    assert(under_blk.status != nt.NavStatus.Ok || under_blk.point.y > 3.5)
+
+    // Undo block -> underpass walkable surface is restored!
+    assert(w.undo(null))
+    var nav_res = w.build_navmesh(alloc, ncfg) catch { assert(false); return }
+    defer nav_res.destroy()
+    let under_res = nq.find_nearest(&nav_res, v.vec3(0.0, 1.8, 4.0), 3.0, 2.5, flt)
+    assert(under_res.status == nt.NavStatus.Ok && under_res.point.y < 3.5)
+}
+
+test "T2-S6: bounded 512m ChunkStreamer soak across 14+ boundaries, reverse & LOD oscillation stays <= 25 chunks" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729))
+    defer w.destroy()
+    var st = ts.ChunkStreamer { max_resident: 25, max_builds_per_frame: 3 }
+
+    // 1. Traverse 440m (-220 -> +220, 14 chunk boundaries!) and back
+    var x = -220.0
+    loop x <= 220.0 {
+        assert(st.step(&w, v.vec3(x, 12.0, 0.0), null))
+        assert(w.chunks.len <= st.max_resident)
+        x += 16.0
+    }
+    loop x >= -220.0 {
+        assert(st.step(&w, v.vec3(x, 12.0, 32.0), null))
+        assert(w.chunks.len <= st.max_resident)
+        x -= 16.0
+    }
+
+    // 2. Oscillate across an LOD boundary (85m +/- 3m hysteresis band) -> zero thrash!
+    var builds_before_osc = st.total_builds
+    loop _ in 0..20 {
+        _ = st.step(&w, v.vec3(0.0, 12.0, 0.0), null)
+    }
+    builds_before_osc = st.total_builds
+    loop k in 0..10 {
+        let ox = if (k % 2) == 0 { 2.0 } else { -2.0 }
+        assert(st.step(&w, v.vec3(ox, 12.0, 0.0), null))
+    }
+    assert(st.total_builds == builds_before_osc)
+
+    // 3. Settle to 0 pending builds
+    loop _ in 0..20 {
+        assert(st.step(&w, v.vec3(0.0, 12.0, 0.0), null))
+        if st.pending_builds == 0 { break }
+    }
+    assert(st.pending_builds == 0)
+    assert(st.high_water_chunks <= 25)
+    assert(st.total_evictions > 20)
+}
+
+test "Kit check: TriMesh.raycast (BVH) matches the brute-force oracle on real terrain, and xxhash64 matches the reference" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w.destroy()
+    w.build_region(-1, 0, -1, 0, v.vec3(0.0, 0.0, 0.0), true)
+    var tm = w.build_collision_mesh(alloc); defer tm.free()
+    var rng: u64 = 88172645463325252
+    var hits: i64 = 0
+    loop _ in 0..2000 {
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        let ox = ((rng & 0xffff) as f64) / 65535.0 * 64.0 - 32.0
+        let oz = (((rng >> 16) & 0xffff) as f64) / 65535.0 * 64.0 - 32.0
+        let dx = (((rng >> 32) & 0xff) as f64) / 255.0 - 0.5
+        let dz = (((rng >> 40) & 0xff) as f64) / 255.0 - 0.5
+        let dy = -0.2 - (((rng >> 48) & 0xff) as f64) / 255.0
+        let o = v.vec3(ox, 25.0, oz)
+        let d = v.vec3(dx, dy, dz)
+        let fast = tm.raycast(o, d, 80.0, 0xffffffff)
+        let slow = tm.raycast_linear(o, d, 80.0, 0xffffffff)
+        assert((fast == null) == (slow == null))
+        if fast != null && slow != null {
+            hits += 1
+            assert(math.abs_f64(fast.fraction - slow.fraction) < 1e-12)
+        }
+    }
+    assert(hits > 1000)
+    // XXH64 reference vectors (empty input, and "a"), seed 0
+    assert(hash.xxhash64("", 0) == 0xEF46DB3751D8E999)
+    assert(hash.xxhash64("a", 0) == 0xD24EC4F1A98C6E5B)
+}
+
+fn same_nav_tiles(a: *nm.NavMesh, b: *nm.NavMesh) -> bool {
+    var na: i64 = 0
+    loop i in 0..a.tiles.len { if a.tiles.ptr[i].active && a.tiles.ptr[i].polys.len > 0 { na += 1 } }
+    var nb: i64 = 0
+    loop i in 0..b.tiles.len { if b.tiles.ptr[i].active && b.tiles.ptr[i].polys.len > 0 { nb += 1 } }
+    if na != nb { return false }
+    loop i in 0..a.tiles.len {
+        let ta = &a.tiles.ptr[i]
+        if !ta.active || ta.polys.len == 0 { continue }
+        let j = b.find_tile(ta.tx, ta.tz)
+        if j < 0 { return false }
+        let tb = &b.tiles.ptr[j]
+        if ta.polys.len != tb.polys.len { return false }
+        loop p in 0..ta.polys.len {
+            let pa = &ta.polys.ptr[p]
+            let pb = &tb.polys.ptr[p]
+            if pa.vert_count != pb.vert_count || pa.area != pb.area { return false }
+            loop k in 0..(pa.vert_count as i64) {
+                if pa.verts[k].x != pb.verts[k].x || pa.verts[k].y != pb.verts[k].y || pa.verts[k].z != pb.verts[k].z { return false }
+            }
+        }
+    }
+    return true
+}
+
+test "TerrainNav: incremental nav after a carve and its undo equals a full rebuild, touching few tiles" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w.destroy()
+    w.build_region(-2, 1, -2, 1, v.vec3(0.0, 0.0, 0.0), true)
+    var ncfg = nt.BuildConfig.pedestrian()
+    ncfg.cell_size = 0.5
+    ncfg.tile_cells = 32
+
+    var tn = ts.TerrainNav.new(alloc, ncfg) catch { assert(false); return }
+    defer tn.destroy()
+    assert(tn.sync(&w).status == nt.NavStatus.Ok)
+    assert(tn.last_changed_chunks == 16)
+    let all_tiles = tn.last_rebuilt_tiles
+    var full0 = w.build_navmesh(alloc, ncfg) catch { assert(false); return }
+    defer full0.destroy()
+    assert(same_nav_tiles(&tn.world.mesh, &full0))
+
+    // A second sync with nothing changed does nothing
+    assert(tn.sync(&w).status == nt.NavStatus.Ok)
+    assert(tn.last_changed_chunks == 0 && tn.last_rebuilt_tiles == 0)
+
+    // Carve on the west shelf: only the chunks and tiles it reaches are rebuilt
+    var m: i32 = -1
+    let hy = w.recipe.eval_height(-40.0, -40.0, &m)
+    assert(w.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-40.0, hy, -40.0), radius: 3.0, mat: tg.MAT_BORED_ROCK }, null) > 0)
+    assert(tn.sync(&w).status == nt.NavStatus.Ok)
+    assert(tn.last_changed_chunks >= 1 && tn.last_changed_chunks < 16)
+    assert(tn.last_rebuilt_tiles > 0 && tn.last_rebuilt_tiles < all_tiles / 2)
+    var full1 = w.build_navmesh(alloc, ncfg) catch { assert(false); return }
+    defer full1.destroy()
+    assert(same_nav_tiles(&tn.world.mesh, &full1))
+
+    assert(w.undo(null))
+    assert(tn.sync(&w).status == nt.NavStatus.Ok)
+    assert(same_nav_tiles(&tn.world.mesh, &full0))
+}
+
+test "TerrainNav: a failed sync publishes nothing, reports the error, and the next sync recovers to a full rebuild" {
+    let alloc = &mem.heap
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.breakwater_reach(alloc, 104729)); defer w.destroy()
+    w.build_region(-2, 1, -2, 1, v.vec3(0.0, 0.0, 0.0), true)
+    var ncfg = nt.BuildConfig.pedestrian()
+    ncfg.cell_size = 0.5
+    ncfg.tile_cells = 32
+    var tn = ts.TerrainNav.new(alloc, ncfg) catch { assert(false); return }
+    defer tn.destroy()
+    assert(tn.sync(&w).status == nt.NavStatus.Ok)
+    let version0 = tn.world.mesh.version
+
+    var m: i32 = -1
+    let hy = w.recipe.eval_height(-24.0, -2.0, &m)
+    assert(w.apply_edit(ts.TerrainEdit { kind: ts.EditKind.SubtractSphere, p0: v.vec3(-24.0, hy, -2.0), radius: 3.0, mat: tg.MAT_BORED_ROCK }, null) > 0)
+    var bad = ncfg
+    bad.max_spans_per_tile = 10
+    let failed = tn.sync_with_cfg(&w, bad)
+    assert(failed.status == nt.NavStatus.LimitExceeded)
+    assert(tn.world.mesh.version == version0) // nothing published
+
+    // No chunk changes since: the pending tiles are still retried and the result is exact
+    let ok_sync = tn.sync(&w)
+    assert(ok_sync.status == nt.NavStatus.Ok && ok_sync.rebuilt_tiles > 0)
+    var full = w.build_navmesh(alloc, ncfg) catch { assert(false); return }
+    defer full.destroy()
+    assert(same_nav_tiles(&tn.world.mesh, &full))
+}

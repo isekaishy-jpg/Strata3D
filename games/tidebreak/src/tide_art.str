@@ -1,0 +1,213 @@
+//! Two instanced unit meshes, a coastline mesh and one baked sun map.
+use kit.strata3d.material
+use kit.strata3d.geometry
+use kit.strata3d.vulkan
+use kit.strata3d.texture
+use kit.math.linalg as v
+use std.math
+use std.vec
+use std.mem
+use tide_shadow
+use kit.strata3d.outlines
+use kit.strata3d.overlay
+use kit.ui.draw as ui
+
+up let TAU = 6.283185307179586
+up let INK: u32 = 0x172c39
+up let STEEL: u32 = 0x355263
+up let ZINC: u32 = 0x7f9398
+up let MILK: u32 = 0xece5ce
+up let RUST: u32 = 0xd9441e
+up let GOLD: u32 = 0xffa22c
+up let AMBER: u32 = 0x04ff8428
+up let MINT: u32 = 0x0350ffcf
+up let LAMP: u32 = 0x03fff4cd
+
+fn prism(n: i64) -> geometry.Mesh {
+    var m = geometry.Mesh.new()
+    let updir = v.vec3(0.0,1.0,0.0)
+    let side = v.vec3(1.0,0.0,0.0)
+    let rad = if n == 4 { 0.7071067811865476 } else { 0.5 }
+    loop i in 0..n {
+        let a = (i as f64+0.5)*TAU/n as f64
+        let b = a+TAU/n as f64
+        let d = v.vec3(math.cos(a),0.0,math.sin(a))
+        let e = v.vec3(math.cos(b),0.0,math.sin(b))
+        let l = d.scale(rad).add(updir.scale(-0.5))
+        let r = e.scale(rad).add(updir.scale(-0.5))
+        let flat = d.add(e).normalize()
+        let u = if n == 4 { flat } else { d }
+        let w = if n == 4 { flat } else { e }
+        let k = m.add(l,u,updir,0.0,0.0)
+        m.add(l.add(updir),u,updir,0.0,1.0)
+        m.add(r.add(updir),w,updir,1.0,1.0)
+        m.add(r,w,updir,1.0,0.0)
+        m.face(k,k+1,k+2)
+        m.face(k,k+2,k+3)
+        loop h in 0..2 {
+            let y = h as f64
+            let norm = updir.scale(2.0*y-1.0)
+            let t = m.add(l.add(updir.scale(y)),norm,side,0.0,0.0)
+            m.add(r.add(updir.scale(y)),norm,side,1.0,0.0)
+            m.add(norm.scale(0.5),norm,side,0.5,0.5)
+            if h == 0 { m.face(t,t+1,t+2) } else { m.face(t+2,t+1,t) }
+        }
+    }
+    return m
+}
+
+fn cliffPoint(i: i64,j: i64) -> v.Vec3 {
+    let t = i as f64*TAU/320.0
+    let k = j as f64
+    let noise = math.sin(t*51.0+k*6.1)*0.72+math.sin(t*119.0+k*0.8)*0.45
+    let r = 65.0+7.2*k+6.0*math.sin(7.0*t)+noise*1.84
+    let h = 12.0+7.5*math.sin(t*6.0)+3.4*math.cos(t*15.0)+1.85*math.sin(t*27.0)
+    let y = if j == 0 || j == 7 { -6.0 } else { (h+noise*2.5)*k*0.21-4.4 }
+    return v.vec3(math.sin(t)*r,y,math.cos(t)*r)
+}
+
+fn facet(m: *geometry.Mesh,p: v.Vec3,q: v.Vec3,r: v.Vec3) {
+    let t = q.sub(p).normalize()
+    let n = r.sub(p).cross(t).normalize()
+    let i = m.add(p,n,t,0.0,0.0)
+    m.add(q,n,t,1.0,0.0)
+    m.add(r,n,t,0.0,1.0)
+    m.face(i,i+2,i+1)
+}
+
+fn coast() -> geometry.Mesh {
+    var m = geometry.Mesh.new()
+    loop i in 0..320 {
+        loop j in 0..7 {
+            let p = cliffPoint(i,j)
+            let q = cliffPoint(i+1,j)
+            let r = cliffPoint(i,j+1)
+            let s = cliffPoint(i+1,j+1)
+            facet(&m,p,q,r)
+            facet(&m,q,s,r)
+        }
+    }
+    return m
+}
+
+up type Art = {
+    book: outlines.Book = outlines.Book.new(7002),
+    lettering: vec.Vec[overlay.WorldVertex] = vec.Vec.new[overlay.WorldVertex](&mem.heap),
+    fixed_letters: i64 = 0,
+    boxes: vec.Vec[material.Instance], tubes: vec.Vec[material.Instance],
+    nb: i64 = 0, nt: i64 = 0, ridge: i64 = -1, cube: i64 = -1, pipe: i64 = -1, maps: u32 = 0,
+}
+
+up fn create() -> Art {
+    return Art { boxes:vec.Vec.new[material.Instance](&mem.heap),tubes:vec.Vec.new[material.Instance](&mem.heap) }
+}
+
+up fn Art.destroy(a: *Art) { a.boxes.free() a.tubes.free() a.lettering.free() a.book.free() }
+
+fn channel(n: u32) -> f32 {
+    let t = (n & 255) as f32/255.0
+    return t*t
+}
+
+up fn Art.part(a: *Art,round: bool,c: u32,p: v.Vec3,r: v.Vec3,u: v.Vec3,f: v.Vec3) {
+    let col = [channel(c >> 16),channel(c >> 8),channel(c)]
+    var s = material.Surface { base_color:col,specular_roughness:0.55,emission_color:col,
+        emission_luminance:(c >> 24) as f32,maps:a.maps }
+    if c == INK || c == STEEL || c == ZINC { s.base_metalness = 0.38 s.specular_roughness = 0.39 }
+    if c == 0 { s.flags = material.UNLIT }
+    if c == 1 { s.flags = material.UNLIT | material.NO_BOUNCE }
+    let item = material.Instance { surface:s,
+        x:[r.x as f32,u.x as f32,f.x as f32,p.x as f32],
+        y:[r.y as f32,u.y as f32,f.y as f32,p.y as f32],
+        z:[r.z as f32,u.z as f32,f.z as f32,p.z as f32] }
+    if round { a.tubes.push(item) } else { a.boxes.push(item) }
+}
+
+up fn Art.box(a: *Art,c: u32,x: f64,y: f64,z: f64,w: f64,h: f64,d: f64) {
+    a.part(false,c,v.vec3(x,y,z),v.vec3(w,0.0,0.0),v.vec3(0.0,h,0.0),v.vec3(0.0,0.0,d))
+}
+
+up fn Art.bar(a: *Art,round: bool,c: u32,p: v.Vec3,q: v.Vec3,w: f64,d: f64) {
+    let u = q.sub(p)
+    let y = u.normalize()
+    var ref = v.vec3(0.0,0.0,1.0)
+    if y.z > 0.97 || y.z < -0.97 { ref = v.vec3(0.0,1.0,0.0) }
+    let x = y.cross(ref).normalize()
+    a.part(round,c,p.add(q).scale(0.5),x.scale(w),u,x.cross(y).scale(d))
+}
+
+up fn Art.rod(a: *Art,c: u32,p: v.Vec3,q: v.Vec3,w: f64) { a.bar(true,c,p,q,w,w) }
+
+up fn Art.pillar(a: *Art,c: u32,x: f64,y: f64,z: f64,w: f64,h: f64) {
+    a.rod(c,v.vec3(x,y-h*0.5,z),v.vec3(x,y+h*0.5,z),w)
+}
+
+up fn Art.sign(a: *Art,c: u32,x: f64,y: f64,z: f64,size: f64,s: str) {
+    // All existing nameplates face south. Center the run by advance,
+    // retaining the sign designer's old cap height and width budget.
+    var units = 0.0
+    loop i in 0..s.len {
+        let glyph = a.book.find((7200 as u64+s[i] as u64) as ui.ImageId)
+        units += if glyph == null { 0.4 } else { glyph.info.advance_x as f64+0.035 }
+    }
+    let em = size*10.0
+    let width = math.min_f64(em,size*s.len as f64*6.0/units)
+    var pen = x-width*units*0.5
+    loop i in 0..s.len {
+        let glyph = a.book.find((7200 as u64+s[i] as u64) as ui.ImageId)
+        if glyph == null { pen += 0.4*width continue }
+        overlay.world_shape(&a.lettering,glyph,v.vec3(pen,y-em*0.35,z),
+            v.vec3(width,0.0,0.0),v.vec3(0.0,-em,0.0),c | 0xff000000)
+        pen += (glyph.info.advance_x as f64+0.035)*width
+    }
+}
+
+up fn Art.bake(a: *Art,g: *vulkan.Gpu) -> bool {
+    var cliff = coast()
+    defer cliff.destroy()
+    let ridge = g.upload(&cliff)
+    if ridge == null { return false }
+    a.ridge = ridge
+    var cube = prism(4)
+    var pipe = prism(24)
+    defer cube.destroy()
+    defer pipe.destroy()
+    let b = g.upload(&cube)
+    if b == null { return false }
+    let t = g.upload(&pipe)
+    if t == null { return false }
+    var arena = mem.Arena.pages(17000000)
+    defer arena.destroy()
+    let buf = mem.alloc_array[u8](&arena,16777216)
+    loop i in 0..16777216 { buf[i] = 0 }
+    var tex = texture.Pixels { width:2048,height:2048,rgba:buf[0..16777216] }
+    a.nb = a.boxes.len
+    a.nt = a.tubes.len
+    a.fixed_letters = a.lettering.len
+    tide_shadow.bake(tex.rgba,&cube,a.boxes.ptr[0..a.nb])
+    tide_shadow.bake(tex.rgba,&pipe,a.tubes.ptr[0..a.nt])
+    let id = g.upload_texture(&tex,false)
+    if id == null { return false }
+    let set = g.texture_set(texture.Maps { orm:id })
+    if set == null { return false }
+    a.maps = set
+    a.cube = b
+    a.pipe = t
+    loop i in 0..a.nb { a.boxes.ptr[i].surface.maps = a.maps }
+    loop i in 0..a.nt { a.tubes.ptr[i].surface.maps = a.maps }
+    return true
+}
+
+// Keep submitted instances inspectable until the following frame starts.
+up fn Art.begin_frame(a: *Art) {
+    a.lettering.len = a.fixed_letters
+    a.boxes.len = a.nb
+    a.tubes.len = a.nt
+}
+
+up fn Art.submit(a: *Art,g: *vulkan.Gpu) -> bool {
+    var ridge = [material.Instance { surface:material.Surface { base_color:[0.065,0.117,0.14],specular_roughness:0.95,maps:a.maps } }]
+    let sent = g.enqueue(a.ridge,ridge[0..1]) && g.enqueue(a.cube,a.boxes.ptr[0..a.boxes.len]) && g.enqueue(a.pipe,a.tubes.ptr[0..a.tubes.len])
+    let signs = g.world_outlines(&a.book,a.lettering.ptr[0..a.lettering.len])
+    return sent && signs
+}

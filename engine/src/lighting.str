@@ -1,0 +1,89 @@
+// Linear RGB, world-space positions. Directions point toward a distant light
+// or out of a spot emitter. Layout matches the std430 block in lights.glsl.
+use kit.math.linalg as v
+
+up let MAX_LIGHTS: i64 = 128
+up let SLICES: u32 = 24
+up let INDIRECT: u32 = 1
+up let CLUSTERED: u32 = 2
+up let HEATMAP: u32 = 4
+
+up type Light = {
+    source: [4]f32 = [0.0;4], // direction or position, radius zero for distant lights
+    rgb: [4]f32 = [0.0;4],    // intensity and inner cosine
+    cone: [4]f32 = [0.0,0.0,0.0,-1.0],
+}
+
+up type Scene = {
+    viewport: [4]u32 = [0;4],
+    count: u32 = 0,
+    distant: u32 = 0,
+    flags: u32 = 0,
+    tile: u32 = 16,
+    ambient: f32 = 1.0,
+    exposure: f32 = 1.0,
+    seconds: f32 = 0.0,
+    coast: f32 = 0.0, // 0 off, 1..2 coastal sky and turbine speed, above 2 adds voyage seconds
+    lights: [128]Light = [Light {};128],
+}
+
+fn row(d: v.Vec3, w: f64) -> [4]f32 {
+    return [d.x as f32,d.y as f32,d.z as f32,w as f32]
+}
+
+up fn Scene.clear(s: *Scene) {
+    s.count = 0
+    s.distant = 0
+    s.ambient = 1.0
+    s.seconds = 0.0
+    s.coast = 0.0
+    s.exposure = 1.0
+}
+
+fn Scene.add(s: *Scene, light: Light) -> bool {
+    if s.count as i64 >= MAX_LIGHTS { return false }
+    // Keep the directional prefix contiguous even with mixed submission order.
+    if light.source[3] == 0.0 {
+        if s.distant < s.count { s.lights[s.count] = s.lights[s.distant] }
+        s.lights[s.distant] = light
+        s.distant += 1
+    } else { s.lights[s.count] = light }
+    s.count += 1
+    return true
+}
+
+up fn Scene.directional(s: *Scene, toward: v.Vec3, energy: v.Vec3) -> bool {
+    if toward.length() < 1e-8 { return false }
+    return s.add(Light { source:row(toward.normalize(),0.0), rgb:row(energy,0.0) })
+}
+
+up fn Scene.point(s: *Scene, position: v.Vec3, radius: f64, energy: v.Vec3) -> bool {
+    if radius <= 0.0 { return false }
+    return s.add(Light { source:row(position,radius), rgb:row(energy,0.0) })
+}
+
+up fn Scene.spot(s: *Scene, position: v.Vec3, direction: v.Vec3, radius: f64,
+                 energy: v.Vec3, inner_cos: f64, outer_cos: f64) -> bool {
+    if radius <= 0.0 || direction.length() < 1e-8 || outer_cos < 0.0 || inner_cos > 1.0 || inner_cos <= outer_cos { return false }
+    return s.add(Light { source:row(position,radius), rgb:row(energy,inner_cos),
+        cone:row(direction.normalize(),outer_cos) })
+}
+
+up fn Scene.studio(s: *Scene) {
+    s.clear()
+    s.directional(v.vec3(-0.55,0.88,-0.62),v.vec3(4.0,3.6,3.1))
+    s.directional(v.vec3(0.74,0.3,0.65),v.vec3(1.8,2.8,4.0))
+}
+
+// Bound cluster storage to 16 MiB per render target. Larger windows use
+// wider tiles, keeping the storage range below the Vulkan 1.0 minimum limit.
+up fn tile_size(width: u32,height: u32) -> u32 {
+    var tile: u32 = 16
+    loop ((width+tile-1)/tile) as u64 * ((height+tile-1)/tile) as u64 * 384 > 16777216 { tile *= 2 }
+    return tile
+}
+
+up fn storage_size(width: u32,height: u32) -> u64 {
+    let t = tile_size(width,height)
+    return sizeof(Scene) as u64 + ((width+t-1)/t) as u64 * ((height+t-1)/t) as u64 * SLICES as u64 * 16
+}

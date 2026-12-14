@@ -1,0 +1,51 @@
+//! Milestone 12 — Minimal Public-API Terrain Consumer (`terrain_consumer.str`).
+//! Authors a coastal world, carves a tunnel, bakes & reloads `.sterr`, queries & walks
+//! on real `TriMesh` via `pogo.Controller.tick_scene`, edits + undoes, exports GLB, and cleans up.
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_world as tw
+use kit.strata3d.terrain_sim as ts
+use kit.math.linalg as v
+use kit.physics.world as pw
+use kit.physics.pogo
+use std.fs
+use std.io
+use std.mem
+
+up fn main() -> i64 {
+    let alloc = &mem.heap
+    _ = fs.mkdir_all("build/terrain")
+
+    // 1. Author world & build chunks
+    var w = ts.TerrainWorld.new(alloc, tg.TerrainRecipe.compact_fixture(alloc))
+    defer w.destroy()
+    w.build_region(-1, 0, -1, 0, v.Vec3 {}, true)
+
+    // 2. Carve a runtime tunnel edit + undo/redo
+    let dirty = w.apply_edit(ts.TerrainEdit {
+        kind: ts.EditKind.SplineTunnel,
+        p0: v.vec3(-8.0, 2.5, -2.0), p1: v.vec3(8.0, 2.5, -2.0),
+        radius: 1.6, mat: tg.MAT_BORED_ROCK,
+    }, null)
+    if dirty <= 0 { return 1 }
+
+    // 3. Bake & reload .sterr cache
+    var bytes = ts.save_cache(alloc, &w); defer bytes.free()
+    var loaded = ts.load_cache(alloc, bytes.ptr[0..bytes.len]) catch { return 2 }
+    defer loaded.destroy()
+
+    // 4. Build collision TriMesh & walk with pogo.Controller
+    var tm = loaded.build_collision_mesh(alloc); defer tm.free()
+    var ctrl = pogo.Controller { tuning: pogo.Tuning {}, center: v.vec3(-6.0, 6.0, -4.0) }
+    var empty_b = [pw.box(v.vec3(999.0, 999.0, 999.0), v.vec3(1000.0, 1000.0, 1000.0))]
+    loop _ in 0..120 { ctrl.tick_scene(empty_b[0..0], null, &tm, pogo.Input { wish: v.vec3(1.0, 0.0, 0.0) }, 1.0 / 120.0) }
+    if !ctrl.grounded { return 3 }
+
+    // 5. Export GLB
+    let glb_b = ts.export_glb_file(&loaded, "build/terrain/consumer_export.glb")
+    if glb_b <= 0 { return 4 }
+
+    io.print("TERRAIN_CONSUMER_OK chunks="); io.print_i64(loaded.chunks.len)
+    io.print(" tris="); io.print_i64(tm.tris.len)
+    io.print(" glb_bytes="); io.println_i64(glb_b)
+    return 0
+}

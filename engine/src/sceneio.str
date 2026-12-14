@@ -1,0 +1,457 @@
+//! Versioned binary scene serialization (.s3s) for Strata3D.
+//! Persists asset references, entity hierarchies, local transforms, material overrides
+//! (without runtime GPU handles), cameras, and lights with CRC-32 integrity checks,
+//! cycle/reference validation, and human-readable error diagnostics.
+
+use kit.strata3d.material
+use kit.strata3d.meshopt
+use kit.strata3d.world
+use kit.math.linalg as v
+use std.bin
+use std.fs
+use std.hash
+use std.mem
+use std.vec
+
+up let MAGIC: u32 = 0x53533353 // "S3SS"
+up let VERSION: u32 = 1
+let HEADER_BYTES: i64 = 28
+
+up type SceneErr =
+    | BadMagic
+    | UnsupportedVersion
+    | Truncated
+    | CorruptedChecksum
+    | InvalidCount
+    | InvalidParent
+    | HierarchyCycle
+    | InvalidAssetRef
+    | InvalidValue
+    | IoFailed
+
+up fn describe_error(e: SceneErr) -> str {
+    return match e {
+        SceneErr.BadMagic => "invalid scene magic (expected S3SS)",
+        SceneErr.UnsupportedVersion => "unsupported scene format version",
+        SceneErr.Truncated => "scene file is truncated or has trailing bytes",
+        SceneErr.CorruptedChecksum => "scene payload failed CRC-32 integrity check",
+        SceneErr.InvalidCount => "scene header or record count exceeds limits",
+        SceneErr.InvalidParent => "entity references a non-existent parent index",
+        SceneErr.HierarchyCycle => "entity parent hierarchy contains a cycle",
+        SceneErr.InvalidAssetRef => "mesh component references an unknown asset_id",
+        SceneErr.InvalidValue => "scene contains NaN, Inf, or out-of-range parameters",
+        SceneErr.IoFailed => "failed to read or write scene file on disk",
+    }
+}
+
+up type AssetRef = {
+    asset_id: u32 = 0,
+    path: vec.Vec[u8],
+}
+
+up fn AssetRef.new(asset_id: u32, path: str) -> AssetRef {
+    var pv = vec.Vec.new[u8](&mem.heap)
+    if path.len > 0 {
+        pv.reserve(path.len)
+        loop i in 0..path.len { pv.push(path[i]) }
+    }
+    return AssetRef { asset_id: asset_id, path: pv }
+}
+
+up fn AssetRef.path_str(a: *AssetRef) -> str {
+    if a.path.len == 0 { return "" }
+    return a.path.ptr[0..a.path.len]
+}
+
+up fn AssetRef.destroy(a: *AssetRef) {
+    a.path.free()
+}
+
+up type SceneDocument = {
+    assets: vec.Vec[AssetRef],
+    world: world.World,
+}
+
+up fn SceneDocument.new() -> SceneDocument {
+    return SceneDocument {
+        assets: vec.Vec.new[AssetRef](&mem.heap),
+        world: world.World.new(),
+    }
+}
+
+up fn SceneDocument.destroy(doc: *SceneDocument) {
+    loop i in 0..doc.assets.len { doc.assets.ptr[i].destroy() }
+    doc.assets.free()
+    doc.world.destroy()
+}
+
+type F32Bits = union { f: f32, u: u32 }
+type F64Bits = union { f: f64, u: u64 }
+
+fn write_f32(w: *bin.Writer, x: f32) {
+    let b = F32Bits { f: x }
+    w.write_u32_le(b.u)
+}
+
+fn write_f64(w: *bin.Writer, x: f64) {
+    let b = F64Bits { f: x }
+    w.write_u64_le(b.u)
+}
+
+fn read_f32(r: *bin.Reader) -> f32 ! SceneErr {
+    let u = r.read_u32_le() catch { return err(SceneErr.Truncated) }
+    if (u & 0x7f800000) == 0x7f800000 { return err(SceneErr.InvalidValue) }
+    let b = F32Bits { u: u }
+    return ok(b.f)
+}
+
+fn read_f64(r: *bin.Reader) -> f64 ! SceneErr {
+    let u = r.read_u64_le() catch { return err(SceneErr.Truncated) }
+    if (u & 0x7ff0000000000000) == 0x7ff0000000000000 { return err(SceneErr.InvalidValue) }
+    let b = F64Bits { u: u }
+    return ok(b.f)
+}
+
+fn write_surface(w: *bin.Writer, s: material.Surface) {
+    // Persist scalar PBR fields only; never persist runtime GPU handles (`maps`, `flags`).
+    loop i in 0..3 { write_f32(w, s.base_color[i]) }
+    write_f32(w, s.base_metalness)
+    write_f32(w, s.base_weight)
+    write_f32(w, s.base_diffuse_roughness)
+    write_f32(w, s.specular_roughness)
+    write_f32(w, s.specular_ior)
+    loop i in 0..3 { write_f32(w, s.specular_color[i]) }
+    write_f32(w, s.specular_weight)
+    loop i in 0..3 { write_f32(w, s.emission_color[i]) }
+    write_f32(w, s.emission_luminance)
+    write_f32(w, s.geometry_opacity)
+    write_f32(w, s.alpha_cutoff)
+}
+
+fn read_surface(r: *bin.Reader) -> material.Surface ! SceneErr {
+    var s = material.Surface {}
+    loop i in 0..3 { s.base_color[i] = try read_f32(r) }
+    s.base_metalness = try read_f32(r)
+    s.base_weight = try read_f32(r)
+    s.base_diffuse_roughness = try read_f32(r)
+    s.specular_roughness = try read_f32(r)
+    s.specular_ior = try read_f32(r)
+    loop i in 0..3 { s.specular_color[i] = try read_f32(r) }
+    s.specular_weight = try read_f32(r)
+    loop i in 0..3 { s.emission_color[i] = try read_f32(r) }
+    s.emission_luminance = try read_f32(r)
+    s.geometry_opacity = try read_f32(r)
+    s.alpha_cutoff = try read_f32(r)
+    return ok(s)
+}
+
+fn write_bounds(w: *bin.Writer, b: meshopt.Bounds) {
+    write_f64(w, b.lo.x)
+    write_f64(w, b.lo.y)
+    write_f64(w, b.lo.z)
+    write_f64(w, b.hi.x)
+    write_f64(w, b.hi.y)
+    write_f64(w, b.hi.z)
+    write_f64(w, b.sphere.center.x)
+    write_f64(w, b.sphere.center.y)
+    write_f64(w, b.sphere.center.z)
+    write_f64(w, b.sphere.radius)
+}
+
+fn read_bounds(r: *bin.Reader) -> meshopt.Bounds ! SceneErr {
+    let lx = try read_f64(r)
+    let ly = try read_f64(r)
+    let lz = try read_f64(r)
+    let hx = try read_f64(r)
+    let hy = try read_f64(r)
+    let hz = try read_f64(r)
+    let sx = try read_f64(r)
+    let sy = try read_f64(r)
+    let sz = try read_f64(r)
+    let sr = try read_f64(r)
+    if lx > hx || ly > hy || lz > hz || sr < 0.0 { return err(SceneErr.InvalidValue) }
+    let lo = v.vec3(lx, ly, lz)
+    let hi = v.vec3(hx, hy, hz)
+    return ok(meshopt.Bounds {
+        lo: lo,
+        hi: hi,
+        center: lo.add(hi).scale(0.5),
+        extents: hi.sub(lo).scale(0.5),
+        sphere: meshopt.Sphere { center: v.vec3(sx, sy, sz), radius: sr },
+    })
+}
+
+/// Deterministically encodes a `world.World` and its `AssetRef` table into `.s3s` bytes.
+up fn encode(w: *world.World, assets: []AssetRef) -> vec.Vec[u8] {
+    // Map live entity slot indices to dense 0..N-1 indices
+    var slot_to_dense = vec.Vec.new[i32](&mem.heap)
+    defer slot_to_dense.free()
+    var dense_to_slot = vec.Vec.new[i32](&mem.heap)
+    defer dense_to_slot.free()
+    slot_to_dense.reserve(w.slots.len)
+    loop i in 0..w.slots.len {
+        if w.slots.ptr[i].alive {
+            slot_to_dense.push(dense_to_slot.len as i32)
+            dense_to_slot.push(i as i32)
+        } else {
+            slot_to_dense.push(-1)
+        }
+    }
+
+    var payload = bin.Writer.new(&mem.heap, 1024)
+    defer payload.free()
+
+    // 1. Asset references
+    loop i in 0..assets.len {
+        payload.write_u32_le(assets[i].asset_id)
+        payload.write_u32_le(assets[i].path.len as u32)
+        if assets[i].path.len > 0 {
+            payload.write_bytes(assets[i].path.ptr[0..assets[i].path.len])
+        }
+    }
+
+    // 2. Live entities
+    loop di in 0..dense_to_slot.len {
+        let s = &w.slots.ptr[dense_to_slot.ptr[di] as i64]
+        let p_dense: i32 = if s.parent >= 0 && (s.parent as i64) < slot_to_dense.len {
+            slot_to_dense.ptr[s.parent as i64]
+        } else {
+            -1
+        }
+        payload.write_u32_le(p_dense as u32)
+        var mask: u8 = 0 as u8
+        if s.active { mask = mask | (1 as u8) }
+        if s.visible { mask = mask | (2 as u8) }
+        if s.has_mesh { mask = mask | (4 as u8) }
+        if s.has_light { mask = mask | (8 as u8) }
+        if s.has_camera { mask = mask | (16 as u8) }
+        payload.write_u8(mask)
+        payload.write_u8(s.name_len)
+        if s.name_len > 0 {
+            payload.write_bytes(s.name[0..(s.name_len as i64)])
+        }
+
+        // Local TRS
+        write_f64(&payload, s.local.position.x)
+        write_f64(&payload, s.local.position.y)
+        write_f64(&payload, s.local.position.z)
+        loop k in 0..4 { write_f64(&payload, s.local.rotation[k]) }
+        write_f64(&payload, s.local.scale.x)
+        write_f64(&payload, s.local.scale.y)
+        write_f64(&payload, s.local.scale.z)
+
+        if s.has_mesh {
+            payload.write_u32_le(s.mesh.asset_id)
+            payload.write_u32_le(s.mesh.part_index as u32)
+            payload.write_u8(if s.mesh.has_override { 1 as u8 } else { 0 as u8 })
+            if s.mesh.has_override { write_surface(&payload, s.mesh.material_override) }
+            write_bounds(&payload, s.mesh.local_bounds)
+        }
+        if s.has_light {
+            payload.write_u8(s.light.kind as u8)
+            write_f64(&payload, s.light.color.x)
+            write_f64(&payload, s.light.color.y)
+            write_f64(&payload, s.light.color.z)
+            write_f64(&payload, s.light.intensity)
+            write_f64(&payload, s.light.radius)
+            write_f64(&payload, s.light.inner_cos)
+            write_f64(&payload, s.light.outer_cos)
+        }
+        if s.has_camera {
+            write_f64(&payload, s.camera.focal)
+            write_f64(&payload, s.camera.near)
+            write_f64(&payload, s.camera.far)
+            payload.write_u8(if s.camera.primary { 1 as u8 } else { 0 as u8 })
+        }
+    }
+
+    let pbytes = payload.bytes()
+    let crc = hash.crc32_bytes(pbytes)
+
+    var out = bin.Writer.new(&mem.heap, HEADER_BYTES + pbytes.len)
+    out.write_u32_le(MAGIC)
+    out.write_u32_le(VERSION)
+    out.write_u32_le(crc)
+    out.write_u32_le(assets.len as u32)
+    out.write_u32_le(dense_to_slot.len as u32)
+    out.write_u64_le(pbytes.len as u64)
+    out.write_bytes(pbytes)
+    return out.buf
+}
+
+fn asset_id_exists(assets: []AssetRef, id: u32) -> bool {
+    loop i in 0..assets.len {
+        if assets[i].asset_id == id { return true }
+    }
+    return false
+}
+
+/// Decodes and strictly validates a `.s3s` binary scene buffer.
+/// Detects truncated/corrupted data, invalid parent/asset references, and hierarchy cycles.
+up fn decode(data: []u8) -> SceneDocument ! SceneErr {
+    if data.len < HEADER_BYTES { return err(SceneErr.Truncated) }
+    var hr = bin.Reader.new(data)
+    let magic = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
+    if magic != MAGIC { return err(SceneErr.BadMagic) }
+    let ver = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
+    if ver != VERSION { return err(SceneErr.UnsupportedVersion) }
+    let crc = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
+    let asset_count = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
+    let entity_count = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
+    let pbytes_len = hr.read_u64_le() catch { return err(SceneErr.Truncated) }
+
+    if asset_count > 16384 || entity_count > 131072 { return err(SceneErr.InvalidCount) }
+    if pbytes_len != (data.len - HEADER_BYTES) as u64 { return err(SceneErr.Truncated) }
+    let actual_crc = hash.crc32_bytes(data[HEADER_BYTES..data.len])
+    if actual_crc != crc { return err(SceneErr.CorruptedChecksum) }
+
+    var r = bin.Reader.new(data[HEADER_BYTES..data.len])
+    var doc = SceneDocument.new()
+    errdefer doc.destroy()
+
+    // 1. Asset refs
+    doc.assets.reserve(asset_count as i64)
+    loop _ in 0..(asset_count as i64) {
+        let aid = r.read_u32_le() catch { return err(SceneErr.Truncated) }
+        let plen = r.read_u32_le() catch { return err(SceneErr.Truncated) }
+        if plen > 4096 || (plen as i64) > r.remaining() { return err(SceneErr.InvalidCount) }
+        var pv = vec.Vec.new[u8](&mem.heap)
+        errdefer pv.free()
+        if plen > 0 {
+            let pb = r.read_bytes(plen as i64) catch { return err(SceneErr.Truncated) }
+            pv.reserve(plen as i64)
+            loop k in 0..(plen as i64) { pv.push(pb[k]) }
+        }
+        doc.assets.push(AssetRef { asset_id: aid, path: pv })
+    }
+
+    // 2. Entities (defer parenting until all entities exist, then validate cycles)
+    var parents = vec.Vec.new[i32](&mem.heap)
+    defer parents.free()
+    var handles = vec.Vec.new[world.Entity](&mem.heap)
+    defer handles.free()
+    parents.reserve(entity_count as i64)
+    handles.reserve(entity_count as i64)
+
+    loop _ in 0..(entity_count as i64) {
+        let p_dense = (r.read_u32_le() catch { return err(SceneErr.Truncated) }) as i32
+        if p_dense < -1 || p_dense >= (entity_count as i32) { return err(SceneErr.InvalidParent) }
+        let mask = r.read_u8() catch { return err(SceneErr.Truncated) }
+        let nlen = r.read_u8() catch { return err(SceneErr.Truncated) }
+        if nlen > 32 { return err(SceneErr.InvalidCount) }
+        var name_buf: [32]u8 = [0; 32]
+        if nlen > 0 {
+            let nb = r.read_bytes(nlen as i64) catch { return err(SceneErr.Truncated) }
+            loop k in 0..(nlen as i64) { name_buf[k] = nb[k] }
+        }
+
+        let px = try read_f64(&r)
+        let py = try read_f64(&r)
+        let pz = try read_f64(&r)
+        var q: [4]f64 = [0.0, 0.0, 0.0, 1.0]
+        loop k in 0..4 { q[k] = try read_f64(&r) }
+        let sx = try read_f64(&r)
+        let sy = try read_f64(&r)
+        let sz = try read_f64(&r)
+
+        let e = doc.world.spawn(if nlen > 0 { name_buf[0..(nlen as i64)] } else { "" })
+        handles.push(e)
+        parents.push(p_dense)
+
+        _ = doc.world.set_active(e, (mask & (1 as u8)) != 0)
+        _ = doc.world.set_visible(e, (mask & (2 as u8)) != 0)
+        _ = doc.world.set_transform(e, world.Transform {
+            position: v.vec3(px, py, pz),
+            rotation: world.quat_normalize(q),
+            scale: v.vec3(sx, sy, sz),
+        })
+
+        if (mask & (4 as u8)) != 0 {
+            let aid = r.read_u32_le() catch { return err(SceneErr.Truncated) }
+            if doc.assets.len > 0 && !asset_id_exists(doc.assets.ptr[0..doc.assets.len], aid) {
+                return err(SceneErr.InvalidAssetRef)
+            }
+            let pidx = (r.read_u32_le() catch { return err(SceneErr.Truncated) }) as i32
+            let hov = r.read_u8() catch { return err(SceneErr.Truncated) }
+            if hov > 1 { return err(SceneErr.InvalidValue) }
+            var surf = material.Surface {}
+            if hov != 0 { surf = try read_surface(&r) }
+            let lb = try read_bounds(&r)
+            _ = doc.world.set_mesh(e, world.MeshComponent {
+                asset_id: aid,
+                part_index: pidx,
+                has_override: hov != 0,
+                material_override: surf,
+                local_bounds: lb,
+            })
+        }
+
+        if (mask & (8 as u8)) != 0 {
+            let kb = r.read_u8() catch { return err(SceneErr.Truncated) }
+            let kind = world.LightKind.from(kb)
+            if kind == null { return err(SceneErr.InvalidValue) }
+            let cr = try read_f64(&r)
+            let cg = try read_f64(&r)
+            let cb = try read_f64(&r)
+            let inten = try read_f64(&r)
+            let rad = try read_f64(&r)
+            let ic = try read_f64(&r)
+            let oc = try read_f64(&r)
+            if inten < 0.0 || rad < 0.0 { return err(SceneErr.InvalidValue) }
+            _ = doc.world.set_light(e, world.LightComponent {
+                kind: kind,
+                color: v.vec3(cr, cg, cb),
+                intensity: inten,
+                radius: rad,
+                inner_cos: ic,
+                outer_cos: oc,
+            })
+        }
+
+        if (mask & (16 as u8)) != 0 {
+            let focal = try read_f64(&r)
+            let near = try read_f64(&r)
+            let far = try read_f64(&r)
+            let prim = r.read_u8() catch { return err(SceneErr.Truncated) }
+            if focal <= 0.0 || near <= 0.0 || far <= near || prim > 1 {
+                return err(SceneErr.InvalidValue)
+            }
+            _ = doc.world.set_camera(e, world.CameraComponent {
+                focal: focal,
+                near: near,
+                far: far,
+                primary: prim != 0,
+            })
+        }
+    }
+
+    if r.remaining() != 0 { return err(SceneErr.Truncated) }
+
+    // 3. Apply parent links and detect hierarchy cycles
+    loop i in 0..handles.len {
+        let pi = parents.ptr[i]
+        if pi >= 0 {
+            if !doc.world.set_parent(handles.ptr[i], handles.ptr[pi as i64]) {
+                return err(SceneErr.HierarchyCycle)
+            }
+        }
+    }
+
+    _ = doc.world.update_transforms()
+    return ok(doc)
+}
+
+up fn save(path: str, w: *world.World, assets: []AssetRef) -> i64 ! SceneErr {
+    var bytes = encode(w, assets)
+    defer bytes.free()
+    let written = fs.write_file(path, bytes.ptr[0..bytes.len]) catch { return err(SceneErr.IoFailed) }
+    if written != bytes.len { return err(SceneErr.IoFailed) }
+    return ok(bytes.len)
+}
+
+up fn load(path: str) -> SceneDocument ! SceneErr {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let data = fs.read_file(path, &arena) catch { return err(SceneErr.IoFailed) }
+    return decode(data)
+}

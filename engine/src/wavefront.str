@@ -1,0 +1,84 @@
+// Assembled geometry in object space. Each movable material group is an object.
+use model
+use material
+use std.fs
+use std.mem
+use std.fmt
+
+fn rgb(out: *fmt.StringBuilder, key: str, value: [3]f32, scale: f64) {
+    out.push_str(key)
+    loop k in 0..3 {
+        out.push_str(" ")
+        out.push_f64(value[k] as f64*scale,6)
+    }
+    out.push_str("\n")
+}
+
+fn write(dir: str, name: str, body: str) -> bool {
+    var path = fmt.StringBuilder.new(&mem.heap)
+    defer path.free()
+    path.push_str(dir)
+    path.push_str(name)
+    let n = fs.write_file(path.as_str(),body) catch { return false }
+    return n == body.len
+}
+
+up fn save(asset: *model.Model, palette: []material.Surface, dir: str) -> bool {
+    if asset.parts.len == 0 { return false }
+    var obj = fmt.StringBuilder.new(&mem.heap)
+    defer obj.free()
+    var mtl = fmt.StringBuilder.new(&mem.heap)
+    defer mtl.free()
+    obj.push_str("mtllib asset.mtl\n")
+    loop i in 0..palette.len {
+        let s = palette[i]
+        mtl.push_str("newmtl mat_")
+        mtl.push_i64(i)
+        mtl.push_str("\n")
+        rgb(&mtl,"Kd",s.base_color,1.0)
+        rgb(&mtl,"Ke",s.emission_color,s.emission_luminance as f64)
+        mtl.push_str("Pm ")
+        mtl.push_f64(s.base_metalness as f64,4)
+        mtl.push_str("\nPr ")
+        mtl.push_f64(s.specular_roughness as f64,4)
+        mtl.push_str("\n\n")
+    }
+    var base: i64 = 1
+    loop i in 0..asset.parts.len {
+        let part = &asset.parts.ptr[i]
+        let mesh = &part.mesh
+        if part.slot < 0 || part.slot >= palette.len || !mesh.valid() { return false }
+        obj.push_str("o layer_")
+        obj.push_i64(part.layer)
+        obj.push_str("_part_")
+        obj.push_i64(i)
+        obj.push_str("\nusemtl mat_")
+        obj.push_i64(part.slot)
+        obj.push_str("\n")
+        loop j in 0..mesh.vertices.len {
+            let vert = mesh.vertices.ptr[j]
+            rgb(&obj,"v",vert.position,1.0)
+            rgb(&obj,"vn",vert.normal,1.0)
+            obj.push_str("vt ")
+            obj.push_f64(vert.uv[0] as f64,6)
+            obj.push_str(" ")
+            obj.push_f64(vert.uv[1] as f64,6)
+            obj.push_str("\n")
+        }
+        loop j in 0..(mesh.indices.len/3) {
+            obj.push_str("f")
+            loop k in 0..3 {
+                let id = base+mesh.indices.ptr[3*j+k] as i64
+                obj.push_str(" ")
+                obj.push_i64(id)
+                obj.push_str("/")
+                obj.push_i64(id)
+                obj.push_str("/")
+                obj.push_i64(id)
+            }
+            obj.push_str("\n")
+        }
+        base += mesh.vertices.len
+    }
+    return write(dir,"/asset.mtl",mtl.as_str()) && write(dir,"/asset.obj",obj.as_str())
+}

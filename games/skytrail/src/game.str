@@ -1,0 +1,214 @@
+use kit.window.run
+use kit.strata3d.render
+use kit.strata3d.controls
+use flight
+use settings
+use scene
+use kit.strata3d.hud
+use course_hud
+
+up type Skytrail = {
+    win: controls.Window = controls.Window {},
+    motion_x: f64 = 0.0,
+    motion_y: f64 = 0.0,
+    flight: flight.Flight = flight.Flight {},
+    panel: settings.Panel = settings.Panel {},
+    dragging: bool = false,
+    anchor_x: i32 = 0,
+    anchor_y: i32 = 0,
+    mx: i32 = 0,
+    my: i32 = 0,
+}
+
+up fn Skytrail.window(self: *Skytrail) -> *controls.Window { return &self.win }
+
+up fn Skytrail.running(self: *Skytrail) -> bool { return self.flight.active && !self.panel.open }
+
+fn Skytrail.cancel_drag(self: *Skytrail) {
+    self.motion_x = 0.0
+    self.motion_y = 0.0
+    self.dragging = false
+    self.panel.hover = 0
+}
+
+fn Skytrail.toggle(self: *Skytrail) {
+    self.cancel_drag()
+    self.flight.toggle()
+    self.win.want_grab = self.flight.active && self.panel.grab
+}
+
+up fn Skytrail.options(self: *Skytrail) {
+    self.cancel_drag()
+    if self.panel.open {
+        self.panel.open = false
+        self.flight.active = self.panel.resume
+        self.win.want_grab = self.panel.resume && self.panel.grab
+    } else {
+        self.win.release()
+        self.panel.resume = self.flight.active
+        self.panel.open = true
+        self.flight.active = false
+    }
+}
+
+fn Skytrail.click(self: *Skytrail, r: *render.Renderer, x: i32, y: i32) {
+    if x < 0 || y < 0 { return }
+    let id = self.panel.hit(r.color.pixels.width, x, y, self.flight.active)
+    self.panel.hover = id
+    if id == settings.OPTIONS || id == settings.DONE { self.options() return }
+    if self.panel.open {
+        if id == settings.FLIGHT_TAB || id == settings.WINDOW_TAB {
+            self.panel.window_tab = id == settings.WINDOW_TAB
+            return
+        }
+        if self.panel.window_tab {
+            if id == settings.CPU { self.win.fullscreen = false }
+            if id == settings.GPU { self.win.fullscreen = true }
+            if id >= settings.LOW && id < settings.INVERT {
+                self.win.request_size(960 + (id-settings.LOW)*320)
+            }
+            if id == settings.INVERT { r.vsync = !r.vsync }
+            if id == settings.MARKER { self.panel.grab = !self.panel.grab }
+            return
+        }
+        if id == settings.CPU { r.select(render.Backend.Software) }
+        if id == settings.GPU { r.select(render.Backend.Vulkan) }
+        if id >= settings.LOW && id < settings.INVERT { self.panel.sensitivity = id - settings.LOW }
+        if id == settings.INVERT { self.panel.invert = !self.panel.invert }
+        if id == settings.MARKER { self.panel.marker = !self.panel.marker }
+        return
+    }
+    if id == settings.PLAY { self.toggle() return }
+    if self.flight.active {
+        if self.panel.grab && !self.win.grab_failed {
+            self.cancel_drag()
+            self.win.want_grab = true
+            return
+        }
+        self.dragging = true
+        self.anchor_x = x
+        self.anchor_y = y
+        self.mx = x
+        self.my = y
+    }
+}
+
+up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> bool {
+    match ev.kind {
+        run.EventKind.KeyDown(key, scan, repeat) => {
+            if repeat { return false }
+            if key == run.LALT {
+                self.win.release()
+                self.cancel_drag()
+                return true
+            }
+            if key == run.F11 { self.win.fullscreen = !self.win.fullscreen return true }
+            if key == run.F1 || (key == run.ESCAPE && self.panel.open) { self.options() return true }
+            if self.panel.open { return true }
+            if key == run.SPACE { self.toggle() return true }
+            if key == run.R { self.win.release() self.cancel_drag() self.flight = flight.Flight {} return true }
+        }
+        run.EventKind.RawMouseMotion(dx,dy) => {
+            if self.win.grabbed && self.win.want_grab && self.running() {
+                self.motion_x += dx as f64
+                self.motion_y -= dy as f64
+            }
+        }
+        run.EventKind.MouseMoved(x,y) => {
+            if self.win.grabbed { return false }
+            self.mx = x as i32
+            self.my = y as i32
+            if self.dragging { return false }
+            let prev = self.panel.hover
+            self.panel.hover = self.panel.hit(r.color.pixels.width, self.mx, self.my, self.flight.active)
+            return prev != self.panel.hover
+        }
+        run.EventKind.MouseDown(button,x,y) => {
+            if self.win.grabbed { return false }
+            if run.button_index(button) == 0 {
+                self.click(r,x as i32,y as i32)
+                return true
+            }
+        }
+        run.EventKind.MouseUp(button,x,y) => {
+            if run.button_index(button) == 0 && self.dragging { self.cancel_drag() return true }
+        }
+        run.EventKind.Focused(focus) => {
+            if !focus {
+                self.win.release()
+                self.cancel_drag()
+                self.flight.active = false
+                self.panel.resume = false
+            }
+            return true
+        }
+        run.EventKind.Minimized(on) => {
+            if on {
+                self.win.release()
+                self.cancel_drag()
+                self.flight.active = false
+                self.panel.resume = false
+            }
+            return true
+        }
+        run.EventKind.MouseLeft => { self.panel.hover = 0 return true }
+        run.EventKind.MouseCaptureLost => { self.win.release() self.cancel_drag() return true }
+        run.EventKind.Resized(w,h) => { self.cancel_drag() return true }
+        _ => {}
+    }
+    return false
+}
+
+fn axis(distance: i32, speed: i32) -> f64 {
+    let limit = if speed == 0 { 115.0 } else { if speed == 1 { 75.0 } else { 42.0 } }
+    let value = distance as f64 / limit
+    if value > 1.0 { return 1.0 }
+    if value < -1.0 { return -1.0 }
+    return value
+}
+
+up fn Skytrail.update(self: *Skytrail, app: *run.App) {
+    var x = 0.0
+    var y = 0.0
+    if app.key_down(run.A) || app.key_down(run.ARROW_LEFT) { x -= 1.0 }
+    if app.key_down(run.D) || app.key_down(run.ARROW_RIGHT) { x += 1.0 }
+    if app.key_down(run.W) || app.key_down(run.ARROW_UP) { y += 1.0 }
+    if app.key_down(run.S) || app.key_down(run.ARROW_DOWN) { y -= 1.0 }
+    if self.dragging && self.mx >= 0 && self.my >= 0 {
+        x = axis(self.mx-self.anchor_x, self.panel.sensitivity)
+        y = axis(self.anchor_y-self.my, self.panel.sensitivity)
+        if self.panel.invert { y = -y }
+    }
+    if self.win.grabbed && self.win.want_grab {
+        // Integrate raw counts between updates, then relax toward neutral at 120 Hz.
+        let sensitivity = if self.panel.sensitivity == 0 { 0.45 } else { if self.panel.sensitivity == 1 { 0.8 } else { 1.3 } }
+        let dx = self.motion_x * sensitivity
+        let dy = self.motion_y * sensitivity
+        if x == 0.0 { x = axis(dx as i32,1) }
+        if y == 0.0 {
+            y = axis(dy as i32,1)
+            if self.panel.invert { y = -y }
+        }
+        self.motion_x *= 0.91
+        self.motion_y *= 0.91
+    }
+    self.flight.tick(x, y)
+    if self.flight.finished() { self.win.release() self.cancel_drag() }
+}
+
+up fn Skytrail.draw(self: *Skytrail, renderer: *render.Renderer) {
+    scene.draw(renderer, &self.flight, self.panel.marker)
+    let p = &renderer.canvas
+    if !self.panel.open { course_hud.draw(p, &self.flight, self.panel.hover == settings.PLAY) }
+    if self.dragging {
+        let x = self.anchor_x
+        let y = self.anchor_y
+        p.fill_rect(x-5,y-1,x+6,y+2,0x80e1d5)
+        p.fill_rect(x-1,y-5,x+2,y+6,0x80e1d5)
+    }
+    self.panel.draw(renderer, &self.win)
+    if self.running() && self.panel.grab {
+        let hint = if self.win.grabbed { "LEFT ALT TO RELEASE" } else { if self.win.grab_failed { "DRAG TO STEER" } else { "CLICK TO GRAB" } }
+        hud.text(p,17,p.height-22,1,hint,0xffefcd)
+    }
+}

@@ -1,0 +1,58 @@
+//! A Slug catalog maps ordinary UI image IDs to scalable outlines.
+//! Reserve distinct IDs for bitmap images. The catalog key identifies its
+//! content across devices. Change it when replacing a different catalog.
+use kit.text.slug
+use kit.text.font
+use std.str as strings
+use kit.ui.draw as ui
+use std.mem
+use std.vec
+
+up type Shape = {
+    info: slug.GlyphInfo,
+    font_index: i32 = -1,
+    left: f32, top: f32, width: f32, height: f32,
+}
+
+up type Book = {
+    key: u64,
+    // Optional preloaded display face. Its family name is borrowed.
+    display_face: font.Spec = font.Spec {},
+    data: slug.Atlas,
+    shapes: vec.Vec[Shape],
+}
+
+up fn Book.new(key: u64) -> Book {
+    return Book { key:key,data:slug.Atlas.new(&mem.heap),shapes:vec.Vec.new[Shape](&mem.heap) }
+}
+
+up fn Book.free(b: *Book) { b.shapes.free() b.data.free() }
+
+up fn Book.find(b: *Book,id: ui.ImageId) -> ?*Shape {
+    loop i in 0..b.shapes.len {
+        if b.shapes.ptr[i].info.glyph_id == id as u64 { return &b.shapes.ptr[i] }
+    }
+    return null
+}
+
+// The view box includes the caller's desired padding and baseline.
+up fn Book.add(b: *Book,o: *slug.GlyphOutline,x: f32,y: f32,w: f32,h: f32) -> bool {
+    if w <= 0.0 || h <= 0.0 || o.curves.len == 0 || b.find(o.glyph_id as ui.ImageId) != null { return false }
+    let item = b.data.pack_glyph(o)
+    if item == null { return false }
+    b.shapes.push(Shape { info:item.*,left:x,top:y,width:w,height:h })
+    return true
+}
+
+up fn Book.letter(b: *Book,f: *font.Face,index: i32) -> ?*Shape {
+    if f.weight != b.display_face.weight || f.italic != b.display_face.italic ||
+        !strings.eq(f.family_name(),b.display_face.family) { return null }
+    loop i in 0..b.shapes.len {
+        if b.shapes.ptr[i].font_index == index { return &b.shapes.ptr[i] }
+    }
+    return null
+}
+
+up fn draw(d: *ui.DrawList,id: u64,r: ui.PxRect,c: ui.Color) -> bool {
+    return d.push_image_px(r,ui.ImageSpec { id:id as ui.ImageId,width:1,height:1 },ui.tex_rect(0,0,1,1),c)
+}

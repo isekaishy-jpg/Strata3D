@@ -1,0 +1,1790 @@
+// Windowed frames go straight to swapchain images. Headless tests use a readback target.
+use kit.vk.api as vk
+use kit.vk.loader
+use kit.vk.dispatch as load
+use std.mem
+use vkprocs
+use shaders
+use geometry
+use visibility
+use display
+use sampling
+use texture
+use timing
+use lighting as lights
+use material
+use std.vec
+use surface
+use kit.ui.draw as ui
+use kit.text.atlas
+use overlay
+use outlines
+use kit.text.slug
+
+up type Vertex = { x: f32, y: f32, z: f32, w: f32, ink: u32 }
+
+type Buffer = {
+    handle: vk.VkBuffer = null,
+    memory: vk.VkDeviceMemory = null,
+    mapped: ?*u8 = null,
+    size: u64 = 0,
+    // Set when the buffer's memory is a range of a shared mesh block (see `Gpu.mesh_buffer`):
+    // releasing it returns the range instead of freeing `memory`.
+    block: i32 = -1,
+    offset: u64 = 0,
+    span: u64 = 0,
+}
+
+// Device-local memory shared by many mesh buffers. Allocating and freeing driver memory costs
+// hundreds of microseconds per call (and drivers cap the number of live allocations), so mesh
+// buffers take ranges of large blocks instead.
+type MemRange = { offset: u64 = 0, size: u64 = 0 }
+
+type MemBlock = {
+    memory: vk.VkDeviceMemory = null,
+    size: u64 = 0,
+    type_index: u32 = 0,
+    free: vec.Vec[MemRange], // sorted by offset, never adjacent (merged on release)
+}
+
+let MESH_BLOCK_BYTES: u64 = 33554432
+
+fn align_up_u64(x: u64, a: u64) -> u64 {
+    if a <= 1 { return x }
+    return (x + a - 1) / a * a
+}
+
+// First fit: the lowest free range that holds `size` bytes at `align`. -1 when none does.
+fn MemBlock.take(b: *MemBlock, size: u64, align: u64) -> i64 {
+    loop i in 0..b.free.len {
+        let r = b.free.ptr[i]
+        let start = align_up_u64(r.offset, align)
+        let r_end = r.offset + r.size
+        if start + size > r_end { continue }
+        let end = start + size
+        let left = start - r.offset
+        let right = r_end - end
+        if left > 0 && right > 0 {
+            b.free.ptr[i] = MemRange { offset: r.offset, size: left }
+            b.free.push(MemRange {})
+            var k = b.free.len - 1
+            loop k > i + 1 { b.free.ptr[k] = b.free.ptr[k - 1]; k -= 1 }
+            b.free.ptr[i + 1] = MemRange { offset: end, size: right }
+        } else if left > 0 {
+            b.free.ptr[i] = MemRange { offset: r.offset, size: left }
+        } else if right > 0 {
+            b.free.ptr[i] = MemRange { offset: end, size: right }
+        } else {
+            loop k in i..(b.free.len - 1) { b.free.ptr[k] = b.free.ptr[k + 1] }
+            b.free.len -= 1
+        }
+        return start as i64
+    }
+    return -1
+}
+
+// Returns `[offset, offset + size)` to the free list, merging with free neighbours.
+fn MemBlock.give(b: *MemBlock, offset: u64, size: u64) {
+    var at: i64 = 0
+    loop at < b.free.len && b.free.ptr[at].offset < offset { at += 1 }
+    b.free.push(MemRange {})
+    var k = b.free.len - 1
+    loop k > at { b.free.ptr[k] = b.free.ptr[k - 1]; k -= 1 }
+    b.free.ptr[at] = MemRange { offset: offset, size: size }
+    // merge with the next range, then with the previous one
+    if at + 1 < b.free.len && b.free.ptr[at].offset + b.free.ptr[at].size == b.free.ptr[at + 1].offset {
+        b.free.ptr[at].size += b.free.ptr[at + 1].size
+        loop j in (at + 1)..(b.free.len - 1) { b.free.ptr[j] = b.free.ptr[j + 1] }
+        b.free.len -= 1
+    }
+    if at > 0 && b.free.ptr[at - 1].offset + b.free.ptr[at - 1].size == b.free.ptr[at].offset {
+        b.free.ptr[at - 1].size += b.free.ptr[at].size
+        loop j in at..(b.free.len - 1) { b.free.ptr[j] = b.free.ptr[j + 1] }
+        b.free.len -= 1
+    }
+}
+
+type Image = {
+    handle: vk.VkImage = null,
+    memory: vk.VkDeviceMemory = null,
+    view: vk.VkImageView = null,
+}
+
+// Reuse CPU-written storage only after its submission fence signals.
+type Frame = {
+    queries: timing.Queries = timing.Queries {},
+    pool: vk.VkCommandPool = null,
+    cmd: vk.VkCommandBuffer = null,
+    fence: vk.VkFence = null,
+    available: vk.VkSemaphore = null,
+    stream: Buffer = Buffer {},
+}
+
+// A presentation semaphore belongs to the acquired image. Reacquiring that
+// image guarantees the previous presentation has consumed its semaphore.
+type Lighting = {
+    grid: Buffer = Buffer {},
+    fallback: Image = Image {},
+    fallback_pool: vk.VkDescriptorPool = null,
+    fallback_set: vk.VkDescriptorSet = null,
+    radiance: Image = Image {},
+    depth: Image = Image {},
+    pool: vk.VkDescriptorPool = null,
+    descriptor: vk.VkDescriptorSet = null,
+    framebuffer: vk.VkFramebuffer = null,
+}
+
+type Target = {
+    lighting: Lighting = Lighting {},
+    hdr: Image = Image {},
+    output: display.Output = display.Output {},
+    view: vk.VkImageView = null,
+    depth: Image = Image {},
+    multisample: Image = Image {},
+    framebuffer: vk.VkFramebuffer = null,
+    ready: vk.VkSemaphore = null,
+}
+
+type Resident = { storage: Buffer, index_offset: u64, index_count: u32 }
+type PendingCopy = { dst: vk.VkBuffer, src_offset: u64, size: u64 }
+type Texture = { image: Image = Image {}, srgb: bool, levels: u32 }
+type Draw = { id: i64, first: u32, count: u32, maps: u32 }
+
+type UiSlot = {
+    filter: overlay.Filter = overlay.Filter.Nearest,
+    mode: u32, key: u64, generation: i64 = 0, w: u32, h: u32,
+    image: Image = Image {}, binding: display.Output = display.Output {},
+}
+type Tables = {
+    curves: Image = Image {}, bands: Image = Image {},
+    curve_set: display.Output = display.Output {}, band_set: display.Output = display.Output {},
+    key: u64 = 0, generation: u64 = 0,
+}
+type UiCopy = { slot: i64, offset: i64, token: atlas.Upload }
+
+up type Gpu = {
+    ui_slots: vec.Vec[UiSlot], ui_copies: vec.Vec[UiCopy], ui_bytes: vec.Vec[u8],
+    ui_batch: overlay.Batch,
+    signs: vec.Vec[overlay.WorldVertex],
+    tables: Tables = Tables {}, outline_loads: i64 = 0,
+    compositor: display.Pass = display.Pass {},
+    curve: u32 = display.REINHARD,
+    scene: lights.Scene = lights.Scene {},
+    clustered: bool = true,
+    heatmap: bool = false,
+    compute: bool = false,
+    indirect: bool = false,
+    light: visibility.Pass = visibility.Pass {},
+    lighting: Lighting = Lighting {},
+    hdr: Image = Image {},
+    output: display.Output = display.Output {},
+    meshes: vec.Vec[Resident],
+    mesh_blocks: vec.Vec[MemBlock],
+    // Mesh upload batching (see `begin_uploads`): bytes and copies wait here until one flush
+    upload_depth: i64 = 0,
+    upload_bytes: vec.Vec[u8],
+    upload_copies: vec.Vec[PendingCopy],
+    upload_retired: vec.Vec[Buffer],
+    upload_staging: Buffer = Buffer {},
+    upload_pool: vk.VkCommandPool = null,
+    upload_cmd: vk.VkCommandBuffer = null,
+    textures: vec.Vec[Texture],
+    map_sets: vec.Vec[sampling.Set],
+    sampling_layout: sampling.Layout = sampling.Layout {},
+    instances: vec.Vec[material.Instance],
+    draws: vec.Vec[Draw],
+    camera: material.Camera = material.Camera {},
+    lit: vk.VkPipeline = null,
+    device: loader.Device,
+    physical: vk.VkPhysicalDevice,
+    family: u32,
+    surface_handle: vk.VkSurfaceKHR,
+    samples: u32 = 1,
+    format: i32 = vk.VK_FORMAT_B8G8R8A8_UNORM,
+    chain: vk.VkSwapchainKHR = null,
+    targets: ?*Target = null,
+    images: u32 = 0,
+    profile: timing.Profile = timing.Profile {},
+    queries: timing.Queries = timing.Queries {},
+    frames: [2]Frame = [Frame {}; 2],
+    next: i64 = 0,
+    stale: bool = true,
+    sync: bool = true,
+    mode: i32 = vk.VK_PRESENT_MODE_FIFO_KHR,
+    presented: i64 = 0,
+    acquire_image: ?vk.PFN_vkAcquireNextImageKHR = null,
+    queue_present: ?vk.PFN_vkQueuePresentKHR = null,
+    entry: loader.Entry,
+    instance: loader.Instance,
+    destroyInstance: vk.PFN_vkDestroyInstance,
+    d: *u8,
+    destroyDevice: vk.PFN_vkDestroyDevice,
+    f: vkprocs.Procs,
+    memory: vk.VkPhysicalDeviceMemoryProperties,
+    queue: vk.VkQueue = null,
+    pool: vk.VkCommandPool = null,
+    cmd: vk.VkCommandBuffer = null,
+    pass: vk.VkRenderPass = null,
+    pipeline: vk.VkPipeline = null,
+    layout: vk.VkPipelineLayout = null,
+    framebuffer: vk.VkFramebuffer = null,
+    color: Image = Image {},
+    depth: Image = Image {},
+    multisample: Image = Image {},
+    vertices: Buffer = Buffer {},
+    readback: Buffer = Buffer {},
+    width: u32 = 0,
+    height: u32 = 0,
+}
+
+fn Gpu.release_buffer(g: *Gpu, b: *Buffer) {
+    if b.block >= 0 {
+        if b.handle != null { g.f.destroyBuffer(g.d, b.handle, null) }
+        g.mesh_blocks.ptr[b.block as i64].give(b.offset, b.span)
+        b.* = Buffer {}
+        return
+    }
+    if b.mapped != null { g.f.unmapMemory(g.d, b.memory) }
+    if b.handle != null { g.f.destroyBuffer(g.d, b.handle, null) }
+    if b.memory != null { g.f.freeMemory(g.d, b.memory, null) }
+    b.* = Buffer {}
+}
+
+fn Gpu.release_image(g: *Gpu, im: *Image) {
+    if im.view != null { g.f.destroyImageView(g.d, im.view, null) }
+    if im.handle != null { g.f.destroyImage(g.d, im.handle, null) }
+    if im.memory != null { g.f.freeMemory(g.d, im.memory, null) }
+    im.* = Image {}
+}
+
+fn Gpu.drop_light(g: *Gpu, t: *Lighting) {
+    if t.framebuffer != null { g.f.destroyFramebuffer(g.d,t.framebuffer,null) }
+    if t.pool != null { g.f.destroyDescriptorPool(g.d,t.pool,null) }
+    if t.fallback_pool != null { g.f.destroyDescriptorPool(g.d,t.fallback_pool,null) }
+    g.release_image(&t.fallback)
+    g.release_buffer(&t.grid)
+    g.release_image(&t.radiance)
+    g.release_image(&t.depth)
+    t.* = Lighting {}
+}
+
+fn Gpu.release_target(g: *Gpu) {
+    g.drop_light(&g.lighting)
+    g.output.destroy(g.d,&g.f)
+    if g.framebuffer != null { g.f.destroyFramebuffer(g.d, g.framebuffer, null) }
+    g.framebuffer = null
+    g.release_image(&g.hdr)
+    g.release_image(&g.color)
+    g.release_image(&g.depth)
+    g.release_image(&g.multisample)
+    g.release_buffer(&g.readback)
+    g.width = 0
+    g.height = 0
+}
+
+fn Gpu.drop_chain(g: *Gpu) {
+    let targets = g.targets
+    if targets != null {
+        loop i in 0..(g.images as i64) {
+            let t = &targets[i]
+            g.drop_light(&t.lighting)
+            t.output.destroy(g.d,&g.f)
+            if t.framebuffer != null { g.f.destroyFramebuffer(g.d, t.framebuffer, null) }
+            if t.ready != null { g.f.destroySemaphore(g.d, t.ready, null) }
+            if t.view != null { g.f.destroyImageView(g.d, t.view, null) }
+            g.release_image(&t.hdr)
+            g.release_image(&t.depth)
+            g.release_image(&t.multisample)
+        }
+        mem.heap_free(targets as *u8)
+        g.targets = null
+    }
+    if g.chain != null {
+        let drop = load.vkDestroySwapchainKHR(&g.device)
+        if drop != null { drop(g.d, g.chain, null) }
+        g.chain = null
+    }
+    g.images = 0
+}
+
+fn Gpu.drop_ui(g: *Gpu,slot: *UiSlot) {
+    slot.binding.destroy(g.d,&g.f)
+    g.release_image(&slot.image)
+}
+
+fn Gpu.release_tables(g: *Gpu,t: *Tables) {
+    t.curve_set.destroy(g.d,&g.f)
+    t.band_set.destroy(g.d,&g.f)
+    g.release_image(&t.curves)
+    g.release_image(&t.bands)
+}
+
+up fn Gpu.destroy(g: *Gpu) {
+    g.f.deviceWaitIdle(g.d)
+    loop i in 0..2 {
+        let frame = &g.frames[i]
+        frame.queries.destroy(g.d,&g.f)
+        if frame.pool != null { g.f.destroyCommandPool(g.d, frame.pool, null) }
+        if frame.fence != null { g.f.destroyFence(g.d, frame.fence, null) }
+        if frame.available != null { g.f.destroySemaphore(g.d, frame.available, null) }
+        g.release_buffer(&frame.stream)
+    }
+    g.drop_chain()
+    g.queries.destroy(g.d,&g.f)
+    if g.pool != null { g.f.destroyCommandPool(g.d, g.pool, null) }
+    g.release_target()
+    g.release_buffer(&g.vertices)
+    loop i in 0..g.meshes.len { g.release_buffer(&g.meshes.ptr[i].storage) }
+    loop i in 0..g.upload_retired.len { g.release_buffer(&g.upload_retired.ptr[i]) }
+    loop i in 0..g.mesh_blocks.len {
+        g.f.freeMemory(g.d, g.mesh_blocks.ptr[i].memory, null)
+        g.mesh_blocks.ptr[i].free.free()
+    }
+    g.mesh_blocks.free()
+    g.release_buffer(&g.upload_staging)
+    if g.upload_pool != null { g.f.destroyCommandPool(g.d, g.upload_pool, null) }
+    g.upload_bytes.free()
+    g.upload_copies.free()
+    g.upload_retired.free()
+    loop i in 0..g.map_sets.len { g.f.destroyDescriptorPool(g.d,g.map_sets.ptr[i].pool,null) }
+    g.map_sets.free()
+    loop i in 0..g.textures.len { g.release_image(&g.textures.ptr[i].image) }
+    g.textures.free()
+    g.meshes.free()
+    g.instances.free()
+    g.draws.free()
+    loop i in 0..g.ui_slots.len { g.drop_ui(&g.ui_slots.ptr[i]) }
+    g.release_tables(&g.tables)
+    g.ui_slots.free()
+    g.ui_copies.free()
+    g.ui_bytes.free()
+    g.ui_batch.free()
+    g.signs.free()
+    g.compositor.destroy(g.d,&g.f)
+    g.light.destroy(g.d,&g.f)
+    g.sampling_layout.destroy(g.d,&g.f)
+    if g.lit != null { g.f.destroyPipeline(g.d, g.lit, null) }
+    if g.pipeline != null { g.f.destroyPipeline(g.d, g.pipeline, null) }
+    if g.layout != null { g.f.destroyPipelineLayout(g.d, g.layout, null) }
+    if g.pass != null { g.f.destroyRenderPass(g.d, g.pass, null) }
+    g.destroyDevice(g.d, null)
+    surface.destroy(&g.instance, g.surface_handle)
+    g.destroyInstance(g.instance.handle, null)
+    g.entry.close()
+    mem.heap_free(g as *u8)
+}
+
+fn Gpu.allocate(g: *Gpu, req: *vk.VkMemoryRequirements, flags: u32, out: *vk.VkDeviceMemory) -> bool {
+    loop i in 0..(g.memory.memoryTypeCount as i64) {
+        let props = g.memory.memoryTypes[i].propertyFlags
+        if ((req.memoryTypeBits >> i) & 1) != 0 && (props & flags) == flags {
+            var info = vk.VkMemoryAllocateInfo { allocationSize: req.size, memoryTypeIndex: i as u32 }
+            return g.f.allocateMemory(g.d, &info, null, out) == vk.VK_SUCCESS
+        }
+    }
+    return false
+}
+
+fn Gpu.buffer(g: *Gpu, b: *Buffer, bytes: u64, usage: u32) -> bool {
+    var info = vk.VkBufferCreateInfo { size: bytes, usage: usage }
+    if g.f.createBuffer(g.d, &info, null, &b.handle) != 0 { return false }
+    var req = vk.VkMemoryRequirements {}
+    g.f.getBufferMemoryRequirements(g.d, b.handle, &req)
+    if !g.allocate(&req, vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &b.memory) { return false }
+    if g.f.bindBufferMemory(g.d, b.handle, b.memory, 0) != 0 { return false }
+    b.size = bytes
+    return g.f.mapMemory(g.d, b.memory, 0, bytes, 0, &b.mapped) == 0
+}
+
+fn Gpu.image_levels(g: *Gpu, im: *Image, format: i32, usage: u32, aspect: u32, samples: u32,
+                     width: u32, height: u32, levels: u32) -> bool {
+    var info = vk.VkImageCreateInfo {
+        imageType: vk.VK_IMAGE_TYPE_2D, format: format, usage: usage,
+        extent: vk.VkExtent3D { width: width, height: height, depth: 1 },
+        mipLevels: levels, arrayLayers: 1,
+        samples: samples,
+    }
+    if g.f.createImage(g.d, &info, null, &im.handle) != 0 { return false }
+    var req = vk.VkMemoryRequirements {}
+    g.f.getImageMemoryRequirements(g.d, im.handle, &req)
+    if !g.allocate(&req, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &im.memory) { return false }
+    if g.f.bindImageMemory(g.d, im.handle, im.memory, 0) != 0 { return false }
+    var view = vk.VkImageViewCreateInfo {
+        image: im.handle, viewType: vk.VK_IMAGE_VIEW_TYPE_2D, format: format,
+        subresourceRange: vk.VkImageSubresourceRange { aspectMask: aspect, levelCount: levels, layerCount: 1 },
+    }
+    return g.f.createImageView(g.d, &view, null, &im.view) == 0
+}
+
+fn Gpu.image_samples(g: *Gpu, im: *Image, format: i32, usage: u32, aspect: u32, samples: u32, width: u32, height: u32) -> bool {
+    return g.image_levels(im,format,usage,aspect,samples,width,height,1)
+}
+
+fn Gpu.image(g: *Gpu, im: *Image, format: i32, usage: u32, aspect: u32) -> bool {
+    let samples = if (usage & vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 { vk.VK_SAMPLE_COUNT_1_BIT } else { g.samples }
+    return g.image_samples(im,format,usage,aspect,samples,g.width,g.height)
+}
+
+fn Gpu.choose_samples(g: *Gpu, requested: u32) -> u32 {
+    if g.format == vk.VK_FORMAT_UNDEFINED || requested < 2 { return 1 }
+    let query = load.vkGetPhysicalDeviceImageFormatProperties(&g.instance)
+    let properties = load.vkGetPhysicalDeviceProperties(&g.instance)
+    if query == null || properties == null { return 1 }
+    var props = vk.VkPhysicalDeviceProperties {}
+    properties(g.physical,&props)
+    var color = vk.VkImageFormatProperties {}
+    var depth = vk.VkImageFormatProperties {}
+    if query(g.physical,display.FORMAT,vk.VK_IMAGE_TYPE_2D,vk.VK_IMAGE_TILING_OPTIMAL,
+        vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,0,&color) != 0 { return 1 }
+    if query(g.physical,vk.VK_FORMAT_D32_SFLOAT,vk.VK_IMAGE_TYPE_2D,vk.VK_IMAGE_TILING_OPTIMAL,
+        vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,0,&depth) != 0 { return 1 }
+    let mask = color.sampleCounts & depth.sampleCounts & props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts
+    if requested >= 4 && (mask & 4) != 0 { return 4 }
+    if (mask & 2) != 0 { return 2 }
+    return 1
+}
+
+fn Gpu.framebuffer_for(g: *Gpu, target: vk.VkImageView, depth: vk.VkImageView, ms: *Image,
+                       hdr: *Image, output: *display.Output, out: *vk.VkFramebuffer) -> bool {
+    if !g.image_samples(hdr,display.FORMAT,vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT,
+        vk.VK_IMAGE_ASPECT_COLOR_BIT,1,g.width,g.height) { return false }
+    if !g.compositor.attach(g.d,&g.f,output,hdr.view,target,g.width,g.height) { return false }
+    var views: [3]vk.VkImageView = [hdr.view,depth,null]
+    var info = vk.VkFramebufferCreateInfo { renderPass: g.pass, attachmentCount: 2,
+        pAttachments: &views[0], width: g.width, height: g.height, layers: 1 }
+    if g.samples > 1 {
+        if !g.image(ms,display.FORMAT,vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,vk.VK_IMAGE_ASPECT_COLOR_BIT) { return false }
+        views[0] = ms.view
+        views[2] = hdr.view
+        info.attachmentCount = 3
+    }
+    return g.f.createFramebuffer(g.d,&info,null,out) == 0
+}
+
+up fn Gpu.resize(g: *Gpu, w: u32, h: u32) -> bool {
+    if g.surface_handle != null { g.stale = true return true }
+    if w == g.width && h == g.height && g.framebuffer != null { return true }
+    g.release_target()
+    g.width = w
+    g.height = h
+    if !g.buffer(&g.readback, w as u64 * h as u64 * 4, vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT) { return false }
+    if !g.image(&g.color, g.format,
+        vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT, vk.VK_IMAGE_ASPECT_COLOR_BIT) { return false }
+    if !g.image(&g.depth, vk.VK_FORMAT_D32_SFLOAT, vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        vk.VK_IMAGE_ASPECT_DEPTH_BIT) { return false }
+    return g.framebuffer_for(g.color.view,g.depth.view,&g.multisample,&g.hdr,&g.output,&g.framebuffer)
+}
+
+fn Gpu.render_pass(g: *Gpu) -> bool {
+    let discard = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE
+    var attachments: [3]vk.VkAttachmentDescription = [
+        vk.VkAttachmentDescription {
+            format: display.FORMAT, samples: g.samples,
+            loadOp: vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: discard,
+            finalLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        },
+        vk.VkAttachmentDescription {
+            format: vk.VK_FORMAT_D32_SFLOAT, samples: g.samples,
+            loadOp: vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp: discard,
+            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: discard,
+            finalLayout: vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        },
+        vk.VkAttachmentDescription {
+            format: display.FORMAT, samples: vk.VK_SAMPLE_COUNT_1_BIT,
+            loadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, storeOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: discard,
+            finalLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        },
+    ]
+    var color = vk.VkAttachmentReference { attachment: 0, layout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
+    var depth = vk.VkAttachmentReference { attachment: 1, layout: vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
+    var subpass = vk.VkSubpassDescription {
+        colorAttachmentCount: 1, pColorAttachments: &color, pDepthStencilAttachment: &depth,
+    }
+    let writes = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | vk.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+    let access = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+    var deps: [2]vk.VkSubpassDependency = [
+        vk.VkSubpassDependency { srcSubpass: vk.VK_SUBPASS_EXTERNAL, dstSubpass: 0,
+            srcStageMask: writes | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, dstStageMask: writes,
+            srcAccessMask: access | vk.VK_ACCESS_SHADER_READ_BIT, dstAccessMask: access },
+        vk.VkSubpassDependency { srcSubpass: 0, dstSubpass: vk.VK_SUBPASS_EXTERNAL,
+            srcStageMask: vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, srcAccessMask: vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            dstStageMask: vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, dstAccessMask: vk.VK_ACCESS_SHADER_READ_BIT },
+    ]
+    var rp = vk.VkRenderPassCreateInfo { attachmentCount: 2, pAttachments: &attachments[0],
+        subpassCount: 1, pSubpasses: &subpass, dependencyCount: 2, pDependencies: &deps[0] }
+    var resolve = vk.VkAttachmentReference { attachment: 2, layout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
+    if g.samples > 1 {
+        // Only the resolved image is consumed after the pass.
+        attachments[0].storeOp = discard
+        attachments[0].finalLayout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        subpass.pResolveAttachments = &resolve
+        rp.attachmentCount = 3
+    }
+    return g.f.createRenderPass(g.d, &rp, null, &g.pass) == 0
+}
+
+fn Gpu.make_pipeline(g: *Gpu) -> bool {
+    if !g.render_pass() { return false }
+    var constants = vk.VkPushConstantRange { stageFlags: vk.VK_SHADER_STAGE_VERTEX_BIT, size: 4 }
+    var layout = vk.VkPipelineLayoutCreateInfo { pushConstantRangeCount: 1, pPushConstantRanges: &constants }
+    if g.f.createPipelineLayout(g.d, &layout, null, &g.layout) != 0 { return false }
+    var vert: vk.VkShaderModule = null
+    var frag: vk.VkShaderModule = null
+    var vs = vk.VkShaderModuleCreateInfo { codeSize: shaders.vert.len as u64 * 4, pCode: &shaders.vert[0] }
+    var fs = vk.VkShaderModuleCreateInfo { codeSize: shaders.frag.len as u64 * 4, pCode: &shaders.frag[0] }
+    if g.f.createShaderModule(g.d, &vs, null, &vert) != 0 { return false }
+    defer g.f.destroyShaderModule(g.d, vert, null)
+    if g.f.createShaderModule(g.d, &fs, null, &frag) != 0 { return false }
+    defer g.f.destroyShaderModule(g.d, frag, null)
+    var stages: [2]vk.VkPipelineShaderStageCreateInfo = [
+        vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_VERTEX_BIT, module: vert, pName: "main\0".ptr },
+        vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_FRAGMENT_BIT, module: frag, pName: "main\0".ptr },
+    ]
+    var binding = vk.VkVertexInputBindingDescription { stride: sizeof(Vertex) as u32 }
+    var attrs: [2]vk.VkVertexInputAttributeDescription = [
+        vk.VkVertexInputAttributeDescription { location: 0, format: vk.VK_FORMAT_R32G32B32A32_SFLOAT },
+        vk.VkVertexInputAttributeDescription { location: 1, format: vk.VK_FORMAT_R32_UINT, offset: offsetof(Vertex, ink) as u32 },
+    ]
+    var input = vk.VkPipelineVertexInputStateCreateInfo { vertexBindingDescriptionCount: 1,
+        pVertexBindingDescriptions: &binding, vertexAttributeDescriptionCount: 2, pVertexAttributeDescriptions: &attrs[0] }
+    var assembly = vk.VkPipelineInputAssemblyStateCreateInfo { topology: vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST }
+    var viewport = vk.VkPipelineViewportStateCreateInfo { viewportCount: 1, scissorCount: 1 }
+    var raster = vk.VkPipelineRasterizationStateCreateInfo { lineWidth: 1.0 }
+    var samples = vk.VkPipelineMultisampleStateCreateInfo { rasterizationSamples: g.samples }
+    var depth = vk.VkPipelineDepthStencilStateCreateInfo {
+        depthTestEnable: 1, depthWriteEnable: 1, depthCompareOp: vk.VK_COMPARE_OP_GREATER,
+    }
+    var mask = vk.VkPipelineColorBlendAttachmentState { colorWriteMask: 15 }
+    var blend = vk.VkPipelineColorBlendStateCreateInfo { attachmentCount: 1, pAttachments: &mask }
+    var states: [2]vk.VkDynamicState = [vk.VK_DYNAMIC_STATE_VIEWPORT, vk.VK_DYNAMIC_STATE_SCISSOR]
+    var dynamic = vk.VkPipelineDynamicStateCreateInfo { dynamicStateCount: 2, pDynamicStates: &states[0] }
+    var info = vk.VkGraphicsPipelineCreateInfo {
+        stageCount: 2, pStages: &stages[0], pVertexInputState: &input, pInputAssemblyState: &assembly,
+        pViewportState: &viewport, pRasterizationState: &raster, pMultisampleState: &samples,
+        pDepthStencilState: &depth, pColorBlendState: &blend, pDynamicState: &dynamic,
+        layout: g.layout, renderPass: g.pass,
+    }
+    if g.f.createGraphicsPipelines(g.d, null, 1, &info, null, &g.pipeline) != 0 { return false }
+
+    if !g.compositor.init(g.d,&g.f,g.format,g.surface_handle != null,info) { return false }
+
+    var mv: vk.VkShaderModule = null
+    var mf: vk.VkShaderModule = null
+    vs.codeSize = shaders.mesh_vert.len as u64 * 4
+    vs.pCode = &shaders.mesh_vert[0]
+    fs.codeSize = shaders.mesh_frag.len as u64 * 4
+    fs.pCode = &shaders.mesh_frag[0]
+    if g.f.createShaderModule(g.d, &vs, null, &mv) != 0 { return false }
+    defer g.f.destroyShaderModule(g.d, mv, null)
+    if g.f.createShaderModule(g.d, &fs, null, &mf) != 0 { return false }
+    defer g.f.destroyShaderModule(g.d, mf, null)
+    stages[0].module = mv
+    stages[1].module = mf
+    var bindings: [2]vk.VkVertexInputBindingDescription = [
+        vk.VkVertexInputBindingDescription { stride: sizeof(geometry.Vertex) as u32 },
+        vk.VkVertexInputBindingDescription { binding: 1, stride: sizeof(material.Instance) as u32, inputRate: vk.VK_VERTEX_INPUT_RATE_INSTANCE },
+    ]
+    var attributes: [13]vk.VkVertexInputAttributeDescription = [vk.VkVertexInputAttributeDescription {}; 13]
+    attributes[0] = vk.VkVertexInputAttributeDescription { format: vk.VK_FORMAT_R32G32B32_SFLOAT }
+    attributes[1] = vk.VkVertexInputAttributeDescription { location: 1, format: vk.VK_FORMAT_R32G32B32_SFLOAT, offset: offsetof(geometry.Vertex, normal) as u32 }
+    loop i in 0..8 {
+        attributes[i+2] = vk.VkVertexInputAttributeDescription { location: (i+2) as u32, binding: 1,
+            format: vk.VK_FORMAT_R32G32B32A32_SFLOAT, offset: (i*16) as u32 }
+    }
+    input.vertexBindingDescriptionCount = 2
+    input.pVertexBindingDescriptions = &bindings[0]
+    attributes[9].format = vk.VK_FORMAT_R32G32_SFLOAT
+    attributes[10] = vk.VkVertexInputAttributeDescription { location: 10, binding: 1,
+        format: vk.VK_FORMAT_R32_UINT, offset: (offsetof(material.Instance,surface) + offsetof(material.Surface,flags)) as u32 }
+    attributes[11] = vk.VkVertexInputAttributeDescription { location: 11, format: vk.VK_FORMAT_R32G32B32A32_SFLOAT,
+        offset: offsetof(geometry.Vertex,tangent) as u32 }
+    attributes[12] = vk.VkVertexInputAttributeDescription { location: 12, format: vk.VK_FORMAT_R32G32_SFLOAT,
+        offset: offsetof(geometry.Vertex,uv) as u32 }
+    input.vertexAttributeDescriptionCount = 13
+    input.pVertexAttributeDescriptions = &attributes[0]
+    let query = load.vkGetPhysicalDeviceImageFormatProperties(&g.instance)
+    var caps = vk.VkImageFormatProperties {}
+    let can_gi = query != null && query(g.physical,visibility.FORMAT,vk.VK_IMAGE_TYPE_2D,vk.VK_IMAGE_TILING_OPTIMAL,
+        vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT,0,&caps) == 0
+    if !g.sampling_layout.init(g.d,&g.f) { return false }
+    if !g.light.init(g.d,&g.f,info,stages[0],can_gi,g.compute,g.sampling_layout.sets) { return false }
+    info.layout = g.light.layout
+    return g.f.createGraphicsPipelines(g.d,null,1,&info,null,&g.lit) == 0
+}
+
+fn graphics_family(instance: *loader.Instance, gpu: vk.VkPhysicalDevice, win: vk.VkSurfaceKHR, selected: *vk.VkQueueFamilyProperties) -> ?u32 {
+    let query = load.vkGetPhysicalDeviceQueueFamilyProperties(instance)
+    if query == null { return null }
+    var count: u32 = 0
+    query(gpu, &count, null)
+    if count == 0 { return null }
+    let storage = mem.heap_alloc(count as u64 * sizeof(vk.VkQueueFamilyProperties) as u64)
+    defer mem.heap_free(storage)
+    let props = storage as *vk.VkQueueFamilyProperties
+    query(gpu, &count, props)
+    loop i in 0..(count as i64) {
+        if props[i].queueCount > 0 && (props[i].queueFlags & vk.VK_QUEUE_GRAPHICS_BIT) != 0 && surface.supported(instance, gpu, i as u32, win) {
+            selected.* = props[i]
+            return i as u32
+        }
+    }
+    return null
+}
+
+type Failure = | Unavailable
+
+fn create(entry: loader.Entry, inst: loader.Instance, destroy: vk.PFN_vkDestroyInstance,
+          gpu: vk.VkPhysicalDevice, family: u32, win: vk.VkSurfaceKHR, selected: vk.VkQueueFamilyProperties) -> *Gpu ! Failure {
+    var instance = inst
+    let make = load.vkCreateDevice(&instance)
+    let props = load.vkGetPhysicalDeviceMemoryProperties(&instance)
+    let cleanup = instance.get(instance.handle, "vkDestroyDevice\0".ptr)
+    if make == null || props == null || cleanup == null { return err(Failure.Unavailable) }
+    let drop = cleanup as vk.PFN_vkDestroyDevice
+    var priority: f32 = 1.0
+    var q = vk.VkDeviceQueueCreateInfo { queueCount: 1, queueFamilyIndex: family, pQueuePriorities: &priority }
+    var info = vk.VkDeviceCreateInfo { queueCreateInfoCount: 1, pQueueCreateInfos: &q }
+    var enabled = vk.VkPhysicalDeviceFeatures {}
+    let features = load.vkGetPhysicalDeviceFeatures(&instance)
+    if features != null {
+        var supported = vk.VkPhysicalDeviceFeatures {}
+        features(gpu,&supported)
+        enabled.samplerAnisotropy = supported.samplerAnisotropy
+        info.pEnabledFeatures = &enabled
+    }
+    var ext: ?*u8 = vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME_Z.ptr
+    if win != null {
+        info.ppEnabledExtensionNames = &ext
+        info.enabledExtensionCount = 1
+    }
+    var device: vk.VkDevice = null
+    if make(gpu, &info, null, &device) != 0 { return err(Failure.Unavailable) }
+    let d = device
+    if d == null { return err(Failure.Unavailable) }
+    errdefer drop(device, null)
+    var dispatch = instance.device(d) catch { return err(Failure.Unavailable) }
+    let procs = vkprocs.resolve(&dispatch)
+    if procs == null { return err(Failure.Unavailable) }
+    var memory = vk.VkPhysicalDeviceMemoryProperties {}
+    props(gpu, &memory)
+    let g = mem.heap_alloc(sizeof(Gpu) as u64) as *Gpu
+    g.* = Gpu { signs:vec.Vec.new[overlay.WorldVertex](&mem.heap),ui_batch:overlay.Batch.new(),ui_slots:vec.Vec.new[UiSlot](&mem.heap),
+        ui_copies:vec.Vec.new[UiCopy](&mem.heap),ui_bytes:vec.Vec.new[u8](&mem.heap),
+        meshes: vec.Vec.new[Resident](&mem.heap),
+        mesh_blocks: vec.Vec.new[MemBlock](&mem.heap),
+        upload_bytes: vec.Vec.new[u8](&mem.heap), upload_copies: vec.Vec.new[PendingCopy](&mem.heap),
+        upload_retired: vec.Vec.new[Buffer](&mem.heap),
+        textures: vec.Vec.new[Texture](&mem.heap), map_sets: vec.Vec.new[sampling.Set](&mem.heap),
+        instances: vec.Vec.new[material.Instance](&mem.heap), draws: vec.Vec.new[Draw](&mem.heap),
+        device: dispatch, physical: gpu, family: family, surface_handle: win,
+        entry: entry, instance: instance, destroyInstance: destroy, d: d,
+        destroyDevice: drop, f: procs, memory: memory }
+    errdefer mem.heap_free(g as *u8)
+    let properties = load.vkGetPhysicalDeviceProperties(&instance)
+    if properties != null {
+        var details = vk.VkPhysicalDeviceProperties {}
+        properties(gpu,&details)
+        if selected.timestampValidBits > 0 {
+            g.profile.period_ns = details.limits.timestampPeriod as f64
+            g.profile.mask = vk.VK_WHOLE_SIZE >> (64-selected.timestampValidBits)
+        }
+        if enabled.samplerAnisotropy != 0 {
+            g.sampling_layout.anisotropy = details.limits.maxSamplerAnisotropy
+            if g.sampling_layout.anisotropy > 8.0 { g.sampling_layout.anisotropy = 8.0 }
+        }
+    }
+    g.compute = (selected.queueFlags & vk.VK_QUEUE_COMPUTE_BIT) != 0
+    g.f.getDeviceQueue(d, family, 0, &g.queue)
+    if win != null { return ok(g) }
+    var pool = vk.VkCommandPoolCreateInfo { queueFamilyIndex: family }
+    if g.f.createCommandPool(d, &pool, null, &g.pool) != 0 { return err(Failure.Unavailable) }
+    errdefer g.f.destroyCommandPool(d, g.pool, null)
+    var alloc = vk.VkCommandBufferAllocateInfo { commandPool: g.pool, commandBufferCount: 1 }
+    if g.f.allocateCommandBuffers(d, &alloc, &g.cmd) != 0 { return err(Failure.Unavailable) }
+    return ok(g)
+}
+
+fn select_device(entry: loader.Entry, inst: loader.Instance, destroy: vk.PFN_vkDestroyInstance, win: vk.VkSurfaceKHR) -> ?*Gpu {
+    var instance = inst
+    let enumerate = load.vkEnumeratePhysicalDevices(&instance)
+    if enumerate == null { return null }
+    var count: u32 = 0
+    if enumerate(instance.handle, &count, null) != 0 || count == 0 { return null }
+    let storage = mem.heap_alloc(count as u64 * sizeof(vk.VkPhysicalDevice) as u64)
+    defer mem.heap_free(storage)
+    let list = storage as *vk.VkPhysicalDevice
+    if enumerate(instance.handle, &count, list) != 0 { return null }
+    loop i in 0..(count as i64) {
+        var selected = vk.VkQueueFamilyProperties {}
+        let family = graphics_family(&instance, list[i], win, &selected)
+        if family != null {
+            let chosen = create(entry, instance, destroy, list[i], family, win, selected) catch { continue }
+            return chosen
+        }
+    }
+    return null
+}
+
+fn setup(g: *Gpu, requested: u32) -> bool {
+    g.acquire_image = load.vkAcquireNextImageKHR(&g.device)
+    g.queue_present = load.vkQueuePresentKHR(&g.device)
+    if g.acquire_image == null || g.queue_present == null { return false }
+    g.format = surface.format(&g.instance, g.physical, g.surface_handle)
+    g.samples = g.choose_samples(requested)
+    if g.format == vk.VK_FORMAT_UNDEFINED || !g.make_pipeline() { return false }
+    loop i in 0..2 {
+        let frame = &g.frames[i]
+        var pool = vk.VkCommandPoolCreateInfo { queueFamilyIndex: g.family }
+        if g.f.createCommandPool(g.d, &pool, null, &frame.pool) != 0 { return false }
+        var alloc = vk.VkCommandBufferAllocateInfo { commandPool: frame.pool, commandBufferCount: 1 }
+        if g.f.allocateCommandBuffers(g.d, &alloc, &frame.cmd) != 0 { return false }
+        var fence = vk.VkFenceCreateInfo { flags: vk.VK_FENCE_CREATE_SIGNALED_BIT }
+        if g.f.createFence(g.d, &fence, null, &frame.fence) != 0 { return false }
+        var sem = vk.VkSemaphoreCreateInfo {}
+        if g.f.createSemaphore(g.d, &sem, null, &frame.available) != 0 { return false }
+    }
+    return true
+}
+
+up fn open(w: u32, h: u32, hwnd: ?*u8, requested: u32) -> ?*Gpu {
+    var entry = loader.Entry.open() catch { return null }
+    let make = load.vkCreateInstance(&entry)
+    if make == null { entry.close() return null }
+    var config = vk.VkInstanceCreateInfo {}
+    var exts: [2]?*u8 = [vk.VK_KHR_SURFACE_EXTENSION_NAME_Z.ptr, vk.VK_KHR_WIN32_SURFACE_EXTENSION_NAME_Z.ptr]
+    if hwnd != null {
+        config.enabledExtensionCount = 2
+        config.ppEnabledExtensionNames = &exts[0]
+    }
+    var handle: vk.VkInstance = null
+    if make(&config, null, &handle) != 0 { entry.close() return null }
+    let value = handle
+    if value == null { entry.close() return null }
+    var instance = entry.instance(value)
+    let destroy = load.vkDestroyInstance(&instance)
+    if destroy == null { entry.close() return null }
+    var win: vk.VkSurfaceKHR = null
+    if hwnd != null {
+        win = surface.create(&instance, hwnd)
+        if win == null { destroy(handle, null) entry.close() return null }
+    }
+    let g = select_device(entry, instance, destroy as vk.PFN_vkDestroyInstance, win)
+    if g == null {
+        surface.destroy(&instance, win)
+        destroy(handle, null)
+        entry.close()
+        return null
+    }
+    if win != null {
+        if !setup(g,requested) { g.destroy() return null }
+        return g
+    }
+    g.samples = g.choose_samples(requested)
+    if !g.make_pipeline() || !g.resize(w, h) {
+        g.destroy()
+        return null
+    }
+    return g
+}
+
+// One synchronous staging transfer per load. Only transforms and material
+// parameters are streamed on subsequent frames.
+fn Gpu.local_buffer(g: *Gpu, storage: *Buffer, bytes: u64, usage: u32) -> bool {
+    var info = vk.VkBufferCreateInfo { size: bytes, usage: vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT | usage }
+    if g.f.createBuffer(g.d,&info,null,&storage.handle) != 0 { return false }
+    var req = vk.VkMemoryRequirements {}
+    g.f.getBufferMemoryRequirements(g.d,storage.handle,&req)
+    if !g.allocate(&req,vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&storage.memory) { return false }
+    if g.f.bindBufferMemory(g.d,storage.handle,storage.memory,0) != 0 { return false }
+    storage.size = bytes
+    return true
+}
+
+fn Gpu.memory_type(g: *Gpu, bits: u32, flags: u32) -> i64 {
+    loop i in 0..(g.memory.memoryTypeCount as i64) {
+        if ((bits >> (i as u32)) & 1) != 0 && (g.memory.memoryTypes[i].propertyFlags & flags) == flags { return i }
+    }
+    return -1
+}
+
+/// A device-local vertex+index buffer whose memory is a range of a shared block (a dedicated
+/// allocation only for buffers over a quarter block). Release it with `release_buffer`.
+fn Gpu.mesh_buffer(g: *Gpu, storage: *Buffer, bytes: u64) -> bool {
+    let usage = vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT | vk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vk.VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+    var info = vk.VkBufferCreateInfo { size: bytes, usage: usage }
+    if g.f.createBuffer(g.d,&info,null,&storage.handle) != 0 { return false }
+    var req = vk.VkMemoryRequirements {}
+    g.f.getBufferMemoryRequirements(g.d,storage.handle,&req)
+    storage.size = bytes
+    if req.size > MESH_BLOCK_BYTES / 4 {
+        if !g.allocate(&req,vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&storage.memory) { return false }
+        return g.f.bindBufferMemory(g.d,storage.handle,storage.memory,0) == 0
+    }
+    let ti = g.memory_type(req.memoryTypeBits, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    if ti < 0 { return false }
+    var bi: i64 = -1
+    var off: i64 = -1
+    loop i in 0..g.mesh_blocks.len {
+        if g.mesh_blocks.ptr[i].type_index != ti as u32 { continue }
+        off = g.mesh_blocks.ptr[i].take(req.size, req.alignment)
+        if off >= 0 { bi = i; break }
+    }
+    if bi < 0 {
+        var block = MemBlock { size: MESH_BLOCK_BYTES, type_index: ti as u32, free: vec.Vec.new[MemRange](&mem.heap) }
+        var ainfo = vk.VkMemoryAllocateInfo { allocationSize: MESH_BLOCK_BYTES, memoryTypeIndex: ti as u32 }
+        if g.f.allocateMemory(g.d,&ainfo,null,&block.memory) != vk.VK_SUCCESS { block.free.free(); return false }
+        block.free.push(MemRange { offset: 0, size: MESH_BLOCK_BYTES })
+        g.mesh_blocks.push(block)
+        bi = g.mesh_blocks.len - 1
+        off = g.mesh_blocks.ptr[bi].take(req.size, req.alignment)
+        if off < 0 { return false }
+    }
+    let blk = &g.mesh_blocks.ptr[bi]
+    if g.f.bindBufferMemory(g.d,storage.handle,blk.memory,off as u64) != 0 {
+        blk.give(off as u64, req.size)
+        return false
+    }
+    storage.memory = blk.memory
+    storage.block = bi as i32
+    storage.offset = off as u64
+    storage.span = req.size
+    return true
+}
+
+fn Gpu.begin_transfer(g: *Gpu, pool: *vk.VkCommandPool, cmd: *vk.VkCommandBuffer) -> bool {
+    var create_pool = vk.VkCommandPoolCreateInfo { queueFamilyIndex: g.family, flags: vk.VK_COMMAND_POOL_CREATE_TRANSIENT_BIT }
+    if g.f.createCommandPool(g.d,&create_pool,null,pool) != 0 { return false }
+    var alloc = vk.VkCommandBufferAllocateInfo { commandPool: pool.*, commandBufferCount: 1 }
+    if g.f.allocateCommandBuffers(g.d,&alloc,cmd) != 0 { return false }
+    var begin = vk.VkCommandBufferBeginInfo { flags: vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+    if g.f.beginCommandBuffer(cmd.*,&begin) != 0 { return false }
+    return true
+}
+
+fn Gpu.end_transfer(g: *Gpu, cmd: vk.VkCommandBuffer) -> bool {
+    if g.f.endCommandBuffer(cmd) != 0 { return false }
+    var buffer = cmd
+    var submit = vk.VkSubmitInfo { commandBufferCount: 1, pCommandBuffers: &buffer }
+    if g.f.queueSubmit(g.queue,1,&submit,null) != 0 { return false }
+    return g.f.queueWaitIdle(g.queue) == 0
+}
+
+fn Gpu.upload_pixels(g: *Gpu, pixels: *texture.Pixels, image: *Image, format: i32, levels: u32, associate: bool) -> bool {
+    var staging = Buffer {}
+    defer g.release_buffer(&staging)
+    if !g.buffer(&staging,pixels.rgba.len as u64,vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) { return false }
+    let dst = staging.mapped
+    if dst == null { return false }
+    // Interpolating straight colors gives transparent texels a visible fringe.
+    // Associate RGB only in the smooth image's staging copy. Source stays straight.
+    if associate {
+        loop i in 0..(pixels.rgba.len/4) {
+            let j = i*4
+            let alpha = pixels.rgba[j+3] as u32
+            loop k in 0..3 { dst[j+k] = ((pixels.rgba[j+k] as u32*alpha+127)/255) as u8 }
+            dst[j+3] = alpha as u8
+        }
+    } else { mem.copy_bytes(dst,pixels.rgba.ptr,pixels.rgba.len) }
+    var usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    if levels > 1 { usage = usage | vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT }
+    if !g.image_levels(image,format,usage,vk.VK_IMAGE_ASPECT_COLOR_BIT,1,pixels.width,pixels.height,levels) { return false }
+    var pool: vk.VkCommandPool = null
+    defer { if pool != null { g.f.destroyCommandPool(g.d,pool,null) } }
+    var cmd: vk.VkCommandBuffer = null
+    if !g.begin_transfer(&pool,&cmd) { return false }
+    sampling.upload(&g.f,cmd,image.handle,staging.handle,pixels.width,pixels.height,levels)
+    return g.end_transfer(cmd)
+}
+
+// UI images use display-encoded bytes. They stay separate from the scene's
+// linear-light material textures and glyph pages have a separate ID space.
+fn Gpu.find_ui(g: *Gpu,mode: u32,key: u64) -> i64 {
+    loop i in 0..g.ui_slots.len {
+        let slot = &g.ui_slots.ptr[i]
+        if slot.mode == mode && slot.key == key { return i }
+    }
+    return -1
+}
+
+fn Gpu.bind_ui(g: *Gpu,slot: *UiSlot) -> bool {
+    if !g.compositor.sample_set(g.d,&g.f,&slot.binding,slot.image.view,slot.filter == overlay.Filter.Smooth) {
+        g.drop_ui(slot)
+        return false
+    }
+    return true
+}
+
+up fn Gpu.has_ui_image(g: *Gpu,id: ui.ImageId) -> bool {
+    return g.find_ui(overlay.IMAGE,id as u64) >= 0
+}
+
+// Register an immutable RGBA image once per device. The source bytes can then be freed.
+up fn Gpu.ui_image_filtered(g: *Gpu,id: ui.ImageId,pixels: *texture.Pixels,filter: overlay.Filter) -> bool {
+    if !pixels.valid() || g.find_ui(overlay.IMAGE,id as u64) >= 0 { return false }
+    var slot = UiSlot { filter:filter,mode:overlay.IMAGE,key:id as u64,w:pixels.width,h:pixels.height }
+    if !g.upload_pixels(pixels,&slot.image,vk.VK_FORMAT_R8G8B8A8_UNORM,1,filter == overlay.Filter.Smooth) {
+        g.drop_ui(&slot)
+        return false
+    }
+    if !g.bind_ui(&slot) { return false }
+    g.ui_slots.push(slot)
+    return true
+}
+
+up fn Gpu.ui_image(g: *Gpu,id: ui.ImageId,pixels: *texture.Pixels) -> bool {
+    return g.ui_image_filtered(id,pixels,overlay.Filter.Smooth)
+}
+
+fn Gpu.ui_page(g: *Gpu,key: u64,w: u32,h: u32) -> i64 {
+    let idx = g.find_ui(overlay.MASK,key)
+    if idx >= 0 && g.ui_slots.ptr[idx].w == w && g.ui_slots.ptr[idx].h == h { return idx }
+    var slot = UiSlot { mode:overlay.MASK,key:key,w:w,h:h }
+    let usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    if !g.image_samples(&slot.image,vk.VK_FORMAT_R8_UNORM,usage,vk.VK_IMAGE_ASPECT_COLOR_BIT,1,w,h) {
+        g.drop_ui(&slot)
+        return -1
+    }
+    if !g.bind_ui(&slot) { return -1 }
+    if idx >= 0 {
+        // Only a change of atlas dimensions retires a live allocation.
+        if g.f.deviceWaitIdle(g.d) != 0 { g.drop_ui(&slot) return -1 }
+        g.drop_ui(&g.ui_slots.ptr[idx])
+        g.ui_slots.ptr[idx] = slot
+        return idx
+    }
+    g.ui_slots.push(slot)
+    return g.ui_slots.len-1
+}
+
+up fn Gpu.clear_ui(g: *Gpu) {
+    g.ui_batch.clear()
+    g.ui_copies.len = 0
+    g.ui_bytes.len = 0
+}
+
+// The kit stores only live texels. Pad the last row in staging, never
+// read past its vectors. Publish both textures together after the queue drains.
+fn Gpu.table_upload(g: *Gpu,cmd: vk.VkCommandBuffer,stage: *Buffer,im: *Image,set: *display.Output,
+        format: i32,rows: i32,stride: i64,src: *u8,used: i64) -> bool {
+    let bytes = slug.TEX_WIDTH as i64*rows as i64*stride
+    if used <= 0 || used > bytes || !g.buffer(stage,bytes as u64,vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) { return false }
+    let dst = stage.mapped
+    if dst == null { return false }
+    mem.copy_bytes(dst,src,used)
+    if used < bytes { mem.zero_bytes(&dst[used],bytes-used) }
+    let flags = vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT
+    if !g.image_levels(im,format,flags,vk.VK_IMAGE_ASPECT_COLOR_BIT,1,slug.TEX_WIDTH as u32,rows as u32,1) { return false }
+    sampling.upload(&g.f,cmd,im.handle,stage.handle,slug.TEX_WIDTH as u32,rows as u32,1)
+    return g.compositor.sample_set(g.d,&g.f,set,im.view,false)
+}
+
+fn Gpu.sync_tables(g: *Gpu,book: *outlines.Book) -> bool {
+    let a = &book.data
+    if a.generation == 0 { return false }
+    if g.tables.key == book.key && g.tables.generation == a.generation { return true }
+    // A staged world batch and its overlay must reference the same revision.
+    if g.signs.len != 0 { return false }
+    var t = Tables { key:book.key,generation:a.generation }
+    var installed = false
+    defer { if !installed { g.release_tables(&t) } }
+    var curves = Buffer {}
+    var bands = Buffer {}
+    defer g.release_buffer(&curves)
+    defer g.release_buffer(&bands)
+    var pool: vk.VkCommandPool = null
+    defer { if pool != null { g.f.destroyCommandPool(g.d,pool,null) } }
+    var cmd: vk.VkCommandBuffer = null
+    if !g.begin_transfer(&pool,&cmd) { return false }
+    if !g.table_upload(cmd,&curves,&t.curves,&t.curve_set,vk.VK_FORMAT_R32G32B32A32_SFLOAT,
+            a.curve_rows(),16,a.curve_tex.ptr as *u8,a.curve_tex.len*4) { return false }
+    if !g.table_upload(cmd,&bands,&t.bands,&t.band_set,vk.VK_FORMAT_R32G32_UINT,
+            a.band_rows(),8,a.band_tex.ptr as *u8,a.band_tex.len*4) || !g.end_transfer(cmd) { return false }
+    g.release_tables(&g.tables)
+    g.tables = t
+    installed = true
+    g.outline_loads += 1
+    return true
+}
+
+up fn Gpu.world_outlines(g: *Gpu,book: *outlines.Book,vertices: []overlay.WorldVertex) -> bool {
+    if vertices.len == 0 { return true }
+    if vertices.len%6 != 0 || g.ui_batch.spans.len != 0 || !g.sync_tables(book) { return false }
+    g.signs.reserve(vertices.len)
+    mem.copy_bytes(&g.signs.ptr[g.signs.len] as *u8,vertices.ptr as *u8,vertices.len*sizeof(overlay.WorldVertex))
+    g.signs.len += vertices.len
+    return true
+}
+
+fn Gpu.stage_ui(g: *Gpu,list: *ui.DrawList,pages: *atlas.Atlas,book: ?*outlines.Book) -> bool {
+    if !g.ui_batch.build(list,pages,book) { return false }
+    loop i in 0..g.ui_batch.spans.len {
+        let span = &g.ui_batch.spans.ptr[i]
+        if span.mode == overlay.OUTLINE && (book == null || !g.sync_tables(book)) { return false }
+        if span.mode == overlay.IMAGE && g.find_ui(span.mode,span.key) < 0 { return false }
+    }
+    // A new device may see already acknowledged pages. A stale generation
+    // must never be drawn with the old image, even when an atlas is replaced.
+    loop i in 0..pages.count as i64 {
+        let slot = g.ui_page(i as u64,pages.width as u32,pages.height as u32)
+        if slot < 0 { return false }
+        let gen = g.ui_slots.ptr[slot].generation
+        let region = atlas.Region { page:i as i32,generation:gen,x:1,y:1,width:1,height:1 }
+        if !pages.valid(region) {
+            var pending = atlas.Upload {}
+            if !pages.pending(i as i32,&pending) || pending.bounds.left != 0 || pending.bounds.top != 0 ||
+                pending.bounds.right != pages.width || pending.bounds.bottom != pages.height { pages.invalidate_uploads() }
+        }
+    }
+    loop i in 0..pages.count as i64 {
+        var u = atlas.Upload {}
+        if !pages.pending(i as i32,&u) { continue }
+        let w = (u.bounds.right-u.bounds.left) as i64
+        let h = (u.bounds.bottom-u.bounds.top) as i64
+        let start = g.ui_bytes.len
+        let size = (w*h+3)/4*4
+        g.ui_bytes.reserve(size)
+        let data = u.data_of()
+        loop row in 0..h { mem.copy_bytes(&g.ui_bytes.ptr[start+row*w],&data[row*u.stride as i64],w) }
+        loop pad in (w*h)..size { g.ui_bytes.ptr[start+pad] = 0 }
+        g.ui_bytes.len += size
+        g.ui_batch.upload_bytes += w*h
+        u.data = null
+        g.ui_copies.push(UiCopy { slot:g.find_ui(overlay.MASK,i as u64),offset:start,token:u })
+    }
+    return true
+}
+
+// One ordered overlay per frame. The list and all source texels are copied now.
+// Keep the Atlas alive until finish/present so successful submissions can ack revisions.
+up fn Gpu.overlay_shapes(g: *Gpu,list: *ui.DrawList,pages: *atlas.Atlas,book: ?*outlines.Book) -> bool {
+    g.clear_ui()
+    if g.stage_ui(list,pages,book) { return true }
+    g.clear_ui()
+    return false
+}
+
+up fn Gpu.overlay_list(g: *Gpu,list: *ui.DrawList,pages: *atlas.Atlas) -> bool {
+    return g.overlay_shapes(list,pages,null)
+}
+
+fn Gpu.ui_submitted(g: *Gpu) {
+    let pages = g.ui_batch.atlas_pages
+    if pages == null { return }
+    loop i in 0..g.ui_copies.len {
+        let job = &g.ui_copies.ptr[i]
+        g.ui_slots.ptr[job.slot].generation = job.token.generation
+        pages.ack(job.token)
+    }
+    g.ui_batch.atlas_pages = null
+    g.ui_copies.len = 0
+}
+
+fn Gpu.sign_start(g: *Gpu,count: u64) -> u64 {
+    return count*sizeof(Vertex) as u64+g.instances.len as u64*sizeof(material.Instance) as u64
+}
+
+fn Gpu.ui_start(g: *Gpu,count: u64) -> u64 {
+    return g.sign_start(count)+g.signs.len as u64*sizeof(overlay.WorldVertex) as u64
+}
+
+fn Gpu.stream_size(g: *Gpu,count: i64) -> u64 {
+    let n = g.ui_start(count as u64)+g.ui_batch.verts.len as u64*sizeof(overlay.Vertex) as u64+g.ui_bytes.len as u64
+    return if n == 0 { 4 as u64 } else { n }
+}
+
+// The frame's vertex buffer doubles as staging storage. Its fence protects
+// reuse, while barriers serialize sampling and page edits on the graphics queue.
+fn Gpu.record_ui(g: *Gpu,cmd: vk.VkCommandBuffer,stream: *Buffer,count: u32) {
+    let verts = &g.ui_batch.verts
+    if g.signs.len == 0 && verts.len == 0 && g.ui_copies.len == 0 { return }
+    let dst = stream.mapped
+    if dst == null { panic("missing UI stream") }
+    if g.signs.len > 0 {
+        let pos = g.sign_start(count as u64) as i64
+        mem.copy_bytes(&dst[pos],g.signs.ptr as *u8,g.signs.len*sizeof(overlay.WorldVertex))
+    }
+    let start = g.ui_start(count as u64) as i64
+    let bytes = verts.len*sizeof(overlay.Vertex)
+    if bytes > 0 { mem.copy_bytes(&dst[start],verts.ptr as *u8,bytes) }
+    if g.ui_copies.len == 0 { return }
+    mem.copy_bytes(&dst[start+bytes],g.ui_bytes.ptr,g.ui_bytes.len)
+    let transfer = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    let read = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    loop i in 0..g.ui_copies.len {
+        let job = &g.ui_copies.ptr[i]
+        let slot = &g.ui_slots.ptr[job.slot]
+        let r = job.token.bounds
+        let old = if slot.generation == 0 { vk.VK_IMAGE_LAYOUT_UNDEFINED } else { read }
+        sampling.transition(&g.f,cmd,slot.image.handle,0,1,old,transfer)
+        var copy = vk.VkBufferImageCopy { bufferOffset:(start+bytes+job.offset) as u64,
+            imageSubresource:vk.VkImageSubresourceLayers { aspectMask:vk.VK_IMAGE_ASPECT_COLOR_BIT,layerCount:1 },
+            imageOffset:vk.VkOffset3D { x:r.left,y:r.top },
+            imageExtent:vk.VkExtent3D { width:(r.right-r.left) as u32,height:(r.bottom-r.top) as u32,depth:1 } }
+        g.f.cmdCopyBufferToImage(cmd,stream.handle,slot.image.handle,transfer,1,&copy)
+        sampling.transition(&g.f,cmd,slot.image.handle,0,1,transfer,read)
+    }
+}
+
+fn ui_edge(x: i32,extent: u32,design: i32) -> i32 {
+    return ((x as i64*extent as i64+design as i64/2)/design as i64) as i32
+}
+
+fn Gpu.paint_ui(g: *Gpu,cmd: vk.VkCommandBuffer,stream: *Buffer,count: u32,output: *display.Output) {
+    let batch = &g.ui_batch
+    if batch.spans.len == 0 { return }
+    let p = &g.compositor
+    var start = g.ui_start(count as u64)
+    var vp = vk.VkViewport { width:g.width as f32,height:g.height as f32,maxDepth:1.0 }
+    g.f.cmdSetViewport(cmd,0,1,&vp)
+    var current: vk.VkPipeline = null
+    g.f.cmdBindVertexBuffers(cmd,0,1,&stream.handle,&start)
+    loop i in 0..batch.spans.len {
+        let span = &batch.spans.ptr[i]
+        let c = span.clip
+        let x = ui_edge(c.left,g.width,batch.width)
+        let y = ui_edge(c.top,g.height,batch.height)
+        let w = ui_edge(c.right,g.width,batch.width)-x
+        let h = ui_edge(c.bottom,g.height,batch.height)-y
+        if w <= 0 || h <= 0 { continue }
+        var clip = vk.VkRect2D { offset:vk.VkOffset2D { x:x,y:y },extent:vk.VkExtent2D { width:w as u32,height:h as u32 } }
+        g.f.cmdSetScissor(cmd,0,1,&clip)
+        let pipeline = if span.mode == overlay.OUTLINE { p.outline } else { p.ui }
+        if current != pipeline {
+            g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline)
+            current = pipeline
+        }
+        if span.mode == overlay.OUTLINE {
+            var pair = [g.tables.curve_set.set,g.tables.band_set.set]
+            g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,p.outline_layout,0,2,&pair[0],0,null)
+            g.f.cmdDraw(cmd,span.count,1,span.first,0)
+            continue
+        }
+        var set = output.set
+        var mode = span.mode
+        if mode != overlay.SOLID {
+            let slot = &g.ui_slots.ptr[g.find_ui(mode,span.key)]
+            set = slot.binding.set
+            if mode == overlay.IMAGE && slot.filter == overlay.Filter.Nearest { mode = overlay.NEAREST_IMAGE }
+        }
+        g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,p.layout,0,1,&set,0,null)
+        g.f.cmdPushConstants(cmd,p.layout,vk.VK_SHADER_STAGE_FRAGMENT_BIT,0,4,&mode as *u8)
+        g.f.cmdDraw(cmd,span.count,1,span.first,0)
+    }
+}
+
+fn Gpu.add_texture(g: *Gpu, pixels: *texture.Pixels, srgb: bool) -> ?u32 {
+    if !pixels.valid() { return null }
+    let format = if srgb { vk.VK_FORMAT_R8G8B8A8_SRGB } else { vk.VK_FORMAT_R8G8B8A8_UNORM }
+    let query = load.vkGetPhysicalDeviceFormatProperties(&g.instance)
+    if query == null { return null }
+    var props = vk.VkFormatProperties {}
+    query(g.physical,format,&props)
+    let filter = vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | vk.VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+    if (props.optimalTilingFeatures & filter) != filter { return null }
+    let blit = vk.VK_FORMAT_FEATURE_BLIT_SRC_BIT | vk.VK_FORMAT_FEATURE_BLIT_DST_BIT
+    var levels: u32 = 1
+    if (props.optimalTilingFeatures & blit) == blit { levels = texture.levels(pixels.width,pixels.height) }
+    var entry = Texture { srgb: srgb, levels: levels }
+    if !g.upload_pixels(pixels,&entry.image,format,levels,false) {
+        g.release_image(&entry.image)
+        return null
+    }
+    let id = g.textures.len as u32
+    g.textures.push(entry)
+    return id
+}
+
+fn Gpu.add_set(g: *Gpu, maps: texture.Maps) -> ?u32 {
+    let ids: [4]u32 = [maps.base,maps.normal,maps.orm,maps.emission]
+    var views: [4]vk.VkImageView = [null;4]
+    loop i in 0..4 {
+        let id = ids[i]
+        if id as i64 >= g.textures.len { return null }
+        let entry = &g.textures.ptr[id]
+        if id != 0 && entry.srgb != (i == 0 || i == 3) { return null }
+        views[i] = entry.image.view
+    }
+    var key = maps
+    var entry = sampling.Set { maps: maps, flags: key.flags() }
+    if !entry.bind(g.d,&g.f,&g.sampling_layout,views) { return null }
+    let id = g.map_sets.len as u32
+    g.map_sets.push(entry)
+    return id
+}
+
+// Reserve handle zero for omitted maps. Vulkan still requires valid views in
+// all statically referenced bindings even when a draw samples none of them.
+fn Gpu.ensure_default(g: *Gpu) -> bool {
+    if g.map_sets.len > 0 { return true }
+    if g.textures.len == 0 {
+        var white: [4]u8 = [255;4]
+        var pixels = texture.Pixels { width: 1, height: 1, rgba: white[0..4] }
+        if g.add_texture(&pixels,false) == null { return false }
+    }
+    return g.add_set(texture.Maps {}) != null
+}
+
+up fn Gpu.upload_texture(g: *Gpu, pixels: *texture.Pixels, srgb: bool) -> ?u32 {
+    if !pixels.valid() || !g.ensure_default() { return null }
+    return g.add_texture(pixels,srgb)
+}
+
+up fn Gpu.load_texture(g: *Gpu, path: str, srgb: bool) -> ?u32 {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    var pixels = texture.load(path,&arena) catch { return null }
+    return g.upload_texture(&pixels,srgb)
+}
+
+up fn Gpu.texture_set(g: *Gpu, maps: texture.Maps) -> ?u32 {
+    if !g.ensure_default() { return null }
+    loop i in 0..g.map_sets.len {
+        let key = g.map_sets.ptr[i].maps
+        if maps.base == key.base && maps.normal == key.normal && maps.orm == key.orm && maps.emission == key.emission {
+            return i as u32
+        }
+    }
+    return g.add_set(maps)
+}
+
+fn Gpu.flush_uploads(g: *Gpu) -> bool {
+    if g.upload_copies.len == 0 { return true }
+    let total = g.upload_bytes.len as u64
+    var good = true
+    if g.upload_staging.size < total {
+        // Safe to replace: every earlier flush waited for the queue.
+        g.release_buffer(&g.upload_staging)
+        var cap: u64 = 1048576
+        loop cap < total { cap *= 2 }
+        if !g.buffer(&g.upload_staging, cap, vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
+            g.release_buffer(&g.upload_staging)
+            good = false
+        }
+    }
+    if good {
+        let mapped = g.upload_staging.mapped
+        if mapped == null { good = false } else { mem.copy_bytes(mapped, g.upload_bytes.ptr, total as i64) }
+    }
+    if good && g.upload_pool == null {
+        var create_pool = vk.VkCommandPoolCreateInfo { queueFamilyIndex: g.family }
+        if g.f.createCommandPool(g.d,&create_pool,null,&g.upload_pool) != 0 { g.upload_pool = null; good = false }
+        if good {
+            var alloc = vk.VkCommandBufferAllocateInfo { commandPool: g.upload_pool, commandBufferCount: 1 }
+            if g.f.allocateCommandBuffers(g.d,&alloc,&g.upload_cmd) != 0 { good = false }
+        }
+    } else if good {
+        if g.f.resetCommandPool(g.d, g.upload_pool, 0) != 0 { good = false }
+    }
+    if good {
+        let cmd = g.upload_cmd
+        var begin = vk.VkCommandBufferBeginInfo { flags: vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+        if g.f.beginCommandBuffer(cmd,&begin) != 0 { good = false }
+        if good {
+            loop i in 0..g.upload_copies.len {
+                let c = g.upload_copies.ptr[i]
+                var region = vk.VkBufferCopy { srcOffset: c.src_offset, size: c.size }
+                g.f.cmdCopyBuffer(cmd,g.upload_staging.handle,c.dst,1,&region)
+            }
+            var barrier = vk.VkMemoryBarrier { srcAccessMask: vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+                dstAccessMask: vk.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk.VK_ACCESS_INDEX_READ_BIT }
+            g.f.cmdPipelineBarrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                0,1,&barrier,0,null,0,null)
+            good = g.end_transfer(cmd)
+        }
+    }
+    // end_transfer waited for the queue, so buffers replaced during the batch are no longer in use.
+    if good {
+        loop i in 0..g.upload_retired.len { g.release_buffer(&g.upload_retired.ptr[i]) }
+        g.upload_retired.len = 0
+    }
+    g.upload_bytes.len = 0
+    g.upload_copies.len = 0
+    return good
+}
+
+/// Opens a mesh upload batch. Until the matching `end_uploads`, `store_mesh` only allocates the
+/// device buffer and queues the bytes; the flush then copies everything through one staging
+/// buffer with one submit and one queue wait, instead of one wait per mesh. Batches nest.
+/// Call `end_uploads` before rendering any frame that draws the stored meshes.
+up fn Gpu.begin_uploads(g: *Gpu) {
+    g.upload_depth += 1
+}
+
+/// Closes a batch opened by `begin_uploads`; the outermost close flushes. Returns false when the
+/// flush fails, in which case the queued meshes have undefined contents.
+up fn Gpu.end_uploads(g: *Gpu) -> bool {
+    if g.upload_depth <= 0 { return true }
+    g.upload_depth -= 1
+    if g.upload_depth > 0 { return true }
+    return g.flush_uploads()
+}
+
+// IDs are local to this device and live until its destruction.
+up fn Gpu.store_mesh(g: *Gpu, slot: i64, mesh: *geometry.Mesh) -> ?i64 {
+    if slot < 0 || slot > g.meshes.len { return null }
+    if !mesh.valid() || mesh.indices.len > 4294967295 { return null }
+    let vb = mesh.vertices.len as u64 * sizeof(geometry.Vertex) as u64
+    let bytes = vb + mesh.indices.len as u64 * 4
+    var storage = Buffer {}
+    if !g.mesh_buffer(&storage,bytes) {
+        g.release_buffer(&storage)
+        return null
+    }
+    // Queue the bytes at a 16-byte aligned offset of the batch buffer
+    var off = g.upload_bytes.len
+    let pad = (16 - (off % 16)) % 16
+    g.upload_bytes.reserve(pad + bytes as i64)
+    loop _ in 0..pad { g.upload_bytes.push(0) }
+    off = g.upload_bytes.len
+    mem.copy_bytes(&g.upload_bytes.ptr[off], mesh.vertices.ptr as *u8, vb as i64)
+    mem.copy_bytes(&g.upload_bytes.ptr[off + vb as i64], mesh.indices.ptr as *u8, (bytes - vb) as i64)
+    g.upload_bytes.len = off + bytes as i64
+    g.upload_copies.push(PendingCopy { dst: storage.handle, src_offset: off as u64, size: bytes })
+
+    let entry = Resident { storage: storage, index_offset: vb, index_count: mesh.indices.len as u32 }
+    if slot == g.meshes.len {
+        g.meshes.push(entry)
+    } else {
+        // The old storage may still be read by a frame in flight: free it after the flush waits.
+        g.upload_retired.push(g.meshes.ptr[slot].storage)
+        g.meshes.ptr[slot] = entry
+    }
+    if g.upload_depth == 0 && !g.flush_uploads() { return null }
+    return slot
+}
+
+up fn Gpu.upload(g: *Gpu, mesh: *geometry.Mesh) -> ?i64 {
+    return g.store_mesh(g.meshes.len,mesh)
+}
+
+up fn Gpu.enqueue(g: *Gpu, id: i64, items: []material.Instance) -> bool {
+    if id < 0 || id >= g.meshes.len || items.len == 0 || g.instances.len + items.len > 4294967295 { return false }
+    if !g.ensure_default() { return false }
+    // Validate the complete batch before mutating either stream.
+    loop i in 0..items.len {
+        if items[i].surface.maps as i64 >= g.map_sets.len { return false }
+    }
+    var first: i64 = 0
+    loop first < items.len {
+        let maps = items[first].surface.maps
+        let flags = g.map_sets.ptr[maps].flags
+        let start = g.instances.len
+        var end = first
+        loop end < items.len && items[end].surface.maps == maps {
+            var item = items[end]
+            item.surface.flags = (item.surface.flags & (material.UNLIT | material.NO_BOUNCE)) | flags
+            g.instances.push(item)
+            end += 1
+        }
+        g.draws.push(Draw { id: id, first: start as u32, count: (end-first) as u32, maps: maps })
+        first = end
+    }
+    return true
+}
+
+fn Gpu.light_target(g: *Gpu, t: *Lighting, cmd: vk.VkCommandBuffer) -> bool {
+    if t.framebuffer != null { return true }
+    if t.grid.handle == null {
+        let bytes = lights.storage_size(g.width,g.height)
+        if !g.local_buffer(&t.grid,bytes,vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) { return false }
+    }
+    // Direct-only scenes need a valid sampler but no full-size GI targets.
+    // Keep the tiny set alive on upgrade, since it could still be in flight.
+    if !g.indirect || g.light.pass == null {
+        if t.fallback_set != null { return true }
+        if !g.image_samples(&t.fallback,vk.VK_FORMAT_R8G8B8A8_UNORM,vk.VK_IMAGE_USAGE_SAMPLED_BIT,
+            vk.VK_IMAGE_ASPECT_COLOR_BIT,1,1,1) { return false }
+        if !g.light.bind_image(g.d,&g.f,t.fallback.view,t.grid.handle,t.grid.size,&t.fallback_pool,&t.fallback_set) { return false }
+        t.descriptor = t.fallback_set
+        var ready = vk.VkImageMemoryBarrier { oldLayout: vk.VK_IMAGE_LAYOUT_UNDEFINED,
+            newLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dstAccessMask: vk.VK_ACCESS_SHADER_READ_BIT,
+            srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED,
+            image: t.fallback.handle, subresourceRange: vk.VkImageSubresourceRange {
+                aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, levelCount: 1, layerCount: 1 } }
+        g.f.cmdPipelineBarrier(cmd,vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0,0,null,0,null,1,&ready)
+        return true
+    }
+    if !g.image_samples(&t.radiance,visibility.FORMAT,vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        vk.VK_IMAGE_USAGE_SAMPLED_BIT,vk.VK_IMAGE_ASPECT_COLOR_BIT,1,g.width,g.height) { return false }
+    if !g.light.bind_image(g.d,&g.f,t.radiance.view,t.grid.handle,t.grid.size,&t.pool,&t.descriptor) { return false }
+    if !g.image_samples(&t.depth,vk.VK_FORMAT_D32_SFLOAT,vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        vk.VK_IMAGE_ASPECT_DEPTH_BIT,1,g.width,g.height) { return false }
+    var views: [2]vk.VkImageView = [t.radiance.view,t.depth.view]
+    var info = vk.VkFramebufferCreateInfo { renderPass: g.light.pass, attachmentCount: 2,
+        pAttachments: &views[0], width: g.width, height: g.height, layers: 1 }
+    return g.f.createFramebuffer(g.d,&info,null,&t.framebuffer) == 0
+}
+
+fn Gpu.mesh_pass(g: *Gpu, cmd: vk.VkCommandBuffer, stream: *Buffer, count: u32, t: *Lighting, prepass: bool) {
+    if g.draws.len == 0 { return }
+    let start = count as u64 * sizeof(Vertex) as u64
+    let layout = g.light.layout
+    let pipeline = if prepass { g.light.incident } else { g.lit }
+    g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&t.descriptor,0,null)
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline)
+    g.f.cmdPushConstants(cmd,layout,visibility.STAGES,0,sizeof(material.Camera) as u32,&g.camera as *u8)
+    var previous: i64 = -1
+    loop i in 0..g.draws.len {
+        let draw = g.draws.ptr[i]
+        if previous != draw.maps as i64 {
+            g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,1,&g.map_sets.ptr[draw.maps].handle,0,null)
+            previous = draw.maps as i64
+        }
+        let resident = &g.meshes.ptr[draw.id]
+        var buffers: [2]vk.VkBuffer = [resident.storage.handle,stream.handle]
+        var offsets: [2]u64 = [0,start]
+        g.f.cmdBindVertexBuffers(cmd,0,2,&buffers[0],&offsets[0])
+        g.f.cmdBindIndexBuffer(cmd,resident.storage.handle,resident.index_offset,vk.VK_INDEX_TYPE_UINT32)
+        g.f.cmdDrawIndexed(cmd,resident.index_count,draw.count,0,0,draw.first)
+    }
+}
+
+// Stream instances once, then optionally collect depth and diffuse radiance.
+// Each swapchain image owns its lighting target until swapchain recreation.
+fn Gpu.prepare_meshes(g: *Gpu, cmd: vk.VkCommandBuffer, stream: *Buffer, count: u32, t: *Lighting,
+                      x: u32, y: u32, width: u32, height: u32, queries: *timing.Queries) -> bool {
+    if g.draws.len == 0 {
+        queries.mark(&g.f,cmd,1)
+        return true
+    }
+    let start = count as u64 * sizeof(Vertex) as u64
+    let mapped = stream.mapped
+    if mapped == null { panic("unmapped instance stream") }
+    mem.copy_bytes(&mapped[start as i64],g.instances.ptr as *u8,g.instances.len * sizeof(material.Instance))
+    if g.scene.count > lights.MAX_LIGHTS as u32 || g.scene.distant > g.scene.count { return false }
+    if !g.light_target(t,cmd) { return false }
+    g.camera.eye[3] = (-2.0 / (g.camera.vertical[3] as f64 * height as f64)) as f32
+    let tile = lights.tile_size(g.width,g.height)
+    let cluster = g.clustered && g.light.cluster != null && g.scene.count > g.scene.distant
+    let bounce = g.indirect && t.framebuffer != null
+    g.scene.viewport = [x,y,width,height]
+    g.scene.tile = tile
+    g.scene.flags = 0
+    if cluster { g.scene.flags = g.scene.flags | lights.CLUSTERED }
+    if bounce { g.scene.flags = g.scene.flags | lights.INDIRECT }
+    if g.heatmap { g.scene.flags = g.scene.flags | lights.HEATMAP }
+
+    // Order the previous use of this target, the header upload and mask assignment.
+    var stages: u32 = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    if g.compute { stages = stages | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT }
+    let read = vk.VK_ACCESS_SHADER_READ_BIT
+    let write = vk.VK_ACCESS_SHADER_WRITE_BIT
+    var reuse = vk.VkMemoryBarrier { srcAccessMask: read | write, dstAccessMask: vk.VK_ACCESS_TRANSFER_WRITE_BIT | write }
+    g.f.cmdPipelineBarrier(cmd,stages,stages | vk.VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&reuse,0,null,0,null)
+    let bytes = offsetof(lights.Scene,lights) as u64 + g.scene.count as u64 * sizeof(lights.Light) as u64
+    g.f.cmdUpdateBuffer(cmd,t.grid.handle,0,bytes,&g.scene as *u8)
+    var upload = vk.VkMemoryBarrier { srcAccessMask: vk.VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask: read | write }
+    g.f.cmdPipelineBarrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,stages,0,1,&upload,0,null,0,null)
+    if cluster {
+        let layout = g.light.layout
+        g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.cluster)
+        g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&t.descriptor,0,null)
+        g.f.cmdPushConstants(cmd,layout,visibility.STAGES,0,sizeof(material.Camera) as u32,&g.camera as *u8)
+        let block = tile * 4
+        g.f.cmdDispatch(cmd,(width+block-1)/block,(height+block-1)/block,lights.SLICES/4)
+        var masks = vk.VkMemoryBarrier { srcAccessMask: write, dstAccessMask: read }
+        g.f.cmdPipelineBarrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            0,1,&masks,0,null,0,null)
+    }
+    queries.mark(&g.f,cmd,1)
+    if !bounce { return true }
+    var clears: [2]vk.VkClearValue = [vk.VkClearValue {}; 2]
+    var area = vk.VkRect2D { extent: vk.VkExtent2D { width: g.width, height: g.height } }
+    var pass = vk.VkRenderPassBeginInfo { renderPass: g.light.pass, framebuffer: t.framebuffer,
+        renderArea: area, clearValueCount: 2, pClearValues: &clears[0] }
+    g.f.cmdBeginRenderPass(cmd,&pass,vk.VK_SUBPASS_CONTENTS_INLINE)
+    g.mesh_pass(cmd,stream,count,t,true)
+    g.f.cmdEndRenderPass(cmd)
+    return true
+}
+
+up fn Gpu.stream(g: *Gpu, count: i64) -> ?*Vertex {
+    let needed = g.stream_size(count)
+    if g.vertices.size < needed {
+        g.release_buffer(&g.vertices)
+        if !g.buffer(&g.vertices, needed * 2, vk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) { return null }
+    }
+    return g.vertices.mapped as ?*Vertex
+}
+
+// Flat-only frames and the light-count diagnostic already use display colors.
+// In a mixed 3D scene flat world triangles share linear color and depth with meshes.
+fn Gpu.display_curve(g: *Gpu) -> u32 {
+    if g.draws.len == 0 || g.heatmap { return display.BYPASS }
+    return g.curve
+}
+
+fn Gpu.flat_batch(g: *Gpu, cmd: vk.VkCommandBuffer, stream: *Buffer, first: u32, count: u32, canvas: bool) {
+    if count == 0 { return }
+    let pipeline = if canvas { g.compositor.canvas } else { g.pipeline }
+    var linearize: u32 = 0
+    if !canvas && g.display_curve() != display.BYPASS { linearize = 1 }
+    var offset: u64 = 0
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline)
+    g.f.cmdPushConstants(cmd,g.layout,vk.VK_SHADER_STAGE_VERTEX_BIT,0,4,&linearize as *u8)
+    g.f.cmdBindVertexBuffers(cmd,0,1,&stream.handle,&offset)
+    g.f.cmdDraw(cmd,count,1,first,0)
+}
+
+// The same resolve, tone mapping and coverage rules serve readback and presentation.
+fn Gpu.draw_frame(g: *Gpu, cmd: vk.VkCommandBuffer, stream: *Buffer, count: u32, background: u32, world: u32,
+                  target: vk.VkFramebuffer, light: *Lighting, output: *display.Output, queries: *timing.Queries) {
+    var clears: [2]vk.VkClearValue = [vk.VkClearValue {}; 2]
+    var area = vk.VkRect2D { extent: vk.VkExtent2D { width: g.width, height: g.height } }
+    var pass = vk.VkRenderPassBeginInfo { renderPass: g.pass, framebuffer: target,
+        renderArea: area, clearValueCount: 2, pClearValues: &clears[0] }
+    g.f.cmdBeginRenderPass(cmd,&pass,vk.VK_SUBPASS_CONTENTS_INLINE)
+    g.flat_batch(cmd,stream,background,world-background,false)
+    g.mesh_pass(cmd,stream,count,light,false)
+    if g.signs.len > 0 {
+        let layout = g.compositor.outline_layout
+        var start = g.sign_start(count as u64)
+        var pair = [g.tables.curve_set.set,g.tables.band_set.set]
+        g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,g.compositor.sign)
+        g.f.cmdBindVertexBuffers(cmd,0,1,&stream.handle,&start)
+        g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,2,&pair[0],0,null)
+        g.f.cmdPushConstants(cmd,layout,vk.VK_SHADER_STAGE_VERTEX_BIT,0,sizeof(material.Camera) as u32,&g.camera as *u8)
+        g.f.cmdDraw(cmd,g.signs.len as u32,1,0,0)
+    }
+    g.f.cmdEndRenderPass(cmd)
+    queries.mark(&g.f,cmd,3)
+
+    pass.renderPass = g.compositor.pass
+    pass.framebuffer = output.framebuffer
+    pass.clearValueCount = 1
+    g.f.cmdBeginRenderPass(cmd,&pass,vk.VK_SUBPASS_CONTENTS_INLINE)
+    g.flat_batch(cmd,stream,0,background,true)
+    g.compositor.map(&g.f,cmd,output,display.Settings { exposure: g.scene.exposure, curve: g.display_curve() })
+    g.flat_batch(cmd,stream,world,count-world,true)
+    g.paint_ui(cmd,stream,count,output)
+    g.f.cmdEndRenderPass(cmd)
+    queries.mark(&g.f,cmd,4)
+}
+
+// Offscreen submission can include the same canvas batches as a native frame.
+up fn Gpu.submit_batches(g: *Gpu, count: u32, background: u32, world: u32, pixels: *u32) -> bool {
+    if background > world || world > count { return false }
+    let cmd = g.cmd
+    if g.f.resetCommandPool(g.d, g.pool, 0) != 0 { return false }
+    var begin = vk.VkCommandBufferBeginInfo { flags: vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+    if g.f.beginCommandBuffer(cmd, &begin) != 0 { return false }
+    var area = vk.VkRect2D { extent: vk.VkExtent2D { width: g.width, height: g.height } }
+    var viewport = vk.VkViewport { width: g.width as f32, height: g.height as f32, maxDepth: 1.0 }
+    g.f.cmdSetViewport(cmd, 0, 1, &viewport)
+    g.f.cmdSetScissor(cmd, 0, 1, &area)
+    g.queries.begin(g.d,&g.f,cmd,&g.profile)
+    if !g.prepare_meshes(cmd,&g.vertices,count,&g.lighting,0,0,g.width,g.height,&g.queries) { return false }
+    g.queries.mark(&g.f,cmd,2)
+    g.record_ui(cmd,&g.vertices,count)
+    g.draw_frame(cmd,&g.vertices,count,background,world,g.framebuffer,&g.lighting,&g.output,&g.queries)
+    var region = vk.VkBufferImageCopy {
+        imageSubresource: vk.VkImageSubresourceLayers { aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, layerCount: 1 },
+        imageExtent: vk.VkExtent3D { width: g.width, height: g.height, depth: 1 },
+    }
+    g.f.cmdCopyImageToBuffer(cmd, g.color.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.readback.handle, 1, &region)
+    var barrier = vk.VkMemoryBarrier { srcAccessMask: vk.VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask: vk.VK_ACCESS_HOST_READ_BIT }
+    g.f.cmdPipelineBarrier(cmd, vk.VK_PIPELINE_STAGE_TRANSFER_BIT, vk.VK_PIPELINE_STAGE_HOST_BIT,
+        0, 1, &barrier, 0, null, 0, null)
+    if g.f.endCommandBuffer(cmd) != 0 { return false }
+    var submit = vk.VkSubmitInfo { commandBufferCount: 1, pCommandBuffers: &g.cmd }
+    if g.f.queueSubmit(g.queue, 1, &submit, null) != 0 || g.f.queueWaitIdle(g.queue) != 0 { return false }
+    g.ui_submitted()
+    g.queries.collect(g.d,&g.f,&g.profile)
+    let src = g.readback.mapped as ?*u32
+    if src == null { return false }
+    loop i in 0..(g.width as i64 * g.height as i64) {
+        let pixel = src[i]
+        let coverage = pixel >> 24
+        if coverage == 255 {
+            pixels[i] = pixel & 0xffffff
+        } else if coverage != 0 {
+            // Resolve over transparent black preserves premultiplied color.
+            let k = 255 - coverage
+            let bg = pixels[i]
+            let rb = ((((bg & 0xff00ff)*k) >> 8) & 0xff00ff)
+            let green = ((((bg & 0xff00)*k) >> 8) & 0xff00)
+            pixels[i] = (pixel & 0xffffff) + rb + green
+        }
+    }
+    return true
+}
+
+up fn Gpu.submit(g: *Gpu, count: u32, pixels: *u32) -> bool {
+    return g.submit_batches(count,0,count,pixels)
+}
+
+fn Gpu.build_targets(g: *Gpu) -> bool {
+    let images = load.vkGetSwapchainImagesKHR(&g.device)
+    if images == null { return false }
+    var n: u32 = 0
+    if images(g.d, g.chain, &n, null) != 0 || n == 0 { return false }
+    let values = mem.heap_alloc(n as u64 * sizeof(vk.VkImage) as u64)
+    defer mem.heap_free(values)
+    let list = values as *vk.VkImage
+    if images(g.d, g.chain, &n, list) != 0 { return false }
+    let targets = mem.heap_alloc(n as u64 * sizeof(Target) as u64) as *Target
+    loop i in 0..(n as i64) { targets[i] = Target {} }
+    g.targets = targets
+    g.images = n
+    loop i in 0..(n as i64) {
+        let t = &targets[i]
+        var sem = vk.VkSemaphoreCreateInfo {}
+        if g.f.createSemaphore(g.d, &sem, null, &t.ready) != 0 { return false }
+        var view = vk.VkImageViewCreateInfo {
+            image: list[i], viewType: vk.VK_IMAGE_VIEW_TYPE_2D, format: g.format,
+            subresourceRange: vk.VkImageSubresourceRange {
+                aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, levelCount: 1, layerCount: 1 },
+        }
+        if g.f.createImageView(g.d, &view, null, &t.view) != 0 { return false }
+        if !g.image(&t.depth, vk.VK_FORMAT_D32_SFLOAT, vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            vk.VK_IMAGE_ASPECT_DEPTH_BIT) { return false }
+        if !g.framebuffer_for(t.view,t.depth.view,&t.multisample,&t.hdr,&t.output,&t.framebuffer) { return false }
+    }
+    return true
+}
+
+// A zero-sized or out-of-date surface is retryable. Never acquire it in a loop.
+fn Gpu.rebuild(g: *Gpu) -> i32 {
+    let query = load.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(&g.instance)
+    let make = load.vkCreateSwapchainKHR(&g.device)
+    if query == null || make == null || load.vkDestroySwapchainKHR(&g.device) == null { return -1 }
+    var caps = vk.VkSurfaceCapabilitiesKHR {}
+    if query(g.physical, g.surface_handle, &caps) != 0 { return -1 }
+    if caps.currentExtent.width == 0 || caps.currentExtent.height == 0 { return 0 }
+    if (caps.supportedUsageFlags & vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0 { return -1 }
+    var n = caps.minImageCount + 1
+    if caps.maxImageCount != 0 && n > caps.maxImageCount { n = caps.maxImageCount }
+    g.mode = surface.mode(&g.instance, g.physical, g.surface_handle, g.sync)
+    var info = vk.VkSwapchainCreateInfoKHR {
+        surface: g.surface_handle, minImageCount: n, imageFormat: g.format,
+        imageColorSpace: vk.VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, imageExtent: caps.currentExtent,
+        imageArrayLayers: 1, imageUsage: vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        preTransform: caps.currentTransform, compositeAlpha: vk.VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+        presentMode: g.mode, clipped: 1, oldSwapchain: g.chain,
+    }
+    if g.chain != null && g.f.deviceWaitIdle(g.d) != 0 { return -1 }
+    var chain: vk.VkSwapchainKHR = null
+    let result = make(g.d, &info, null, &chain)
+    g.drop_chain()
+    if result == vk.VK_ERROR_OUT_OF_DATE_KHR { return 0 }
+    if result != 0 { return -1 }
+    g.chain = chain
+    g.width = caps.currentExtent.width
+    g.height = caps.currentExtent.height
+    if !g.build_targets() { return -1 }
+    g.stale = false
+    return 1
+}
+
+up fn Gpu.window_stream(g: *Gpu, count: i64) -> ?*Vertex {
+    let frame = &g.frames[g.next]
+    if g.f.waitForFences(g.d, 1, &frame.fence, 1, vk.VK_WHOLE_SIZE) != 0 { return null }
+    frame.queries.collect(g.d,&g.f,&g.profile)
+    let bytes = g.stream_size(count)
+    if frame.stream.size < bytes {
+        g.release_buffer(&frame.stream)
+        if !g.buffer(&frame.stream, bytes * 2, vk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) { return null }
+    }
+    return frame.stream.mapped as ?*Vertex
+}
+
+fn Gpu.record(g: *Gpu, frame: *Frame, target: *Target, count: u32, background: u32, world: u32, iw: u32, ih: u32) -> bool {
+    if g.f.resetCommandPool(g.d, frame.pool, 0) != 0 { return false }
+    let cmd = frame.cmd
+    var begin = vk.VkCommandBufferBeginInfo { flags: vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+    if g.f.beginCommandBuffer(cmd, &begin) != 0 { return false }
+    var w = g.width
+    var h = g.height
+    if w * ih > h * iw { w = h * iw / ih } else { h = w * ih / iw }
+    if w == 0 { w = 1 }
+    if h == 0 { h = 1 }
+    let x = (g.width - w) / 2
+    let y = (g.height - h) / 2
+    var viewport = vk.VkViewport { x: x as f32, y: y as f32, width: w as f32, height: h as f32, maxDepth: 1.0 }
+    var clip = vk.VkRect2D { offset: vk.VkOffset2D { x: x as i32, y: y as i32 },
+        extent: vk.VkExtent2D { width: w, height: h } }
+    g.f.cmdSetViewport(cmd, 0, 1, &viewport)
+    g.f.cmdSetScissor(cmd, 0, 1, &clip)
+    frame.queries.begin(g.d,&g.f,cmd,&g.profile)
+    if !g.prepare_meshes(cmd,&frame.stream,count,&target.lighting,x,y,w,h,&frame.queries) { return false }
+    frame.queries.mark(&g.f,cmd,2)
+    g.record_ui(cmd,&frame.stream,count)
+    g.draw_frame(cmd,&frame.stream,count,background,world,target.framebuffer,&target.lighting,&target.output,&frame.queries)
+    return g.f.endCommandBuffer(cmd) == 0
+}
+
+up fn Gpu.present(g: *Gpu, count: u32, background: u32, world: u32, iw: u32, ih: u32) -> i32 {
+    if g.stale {
+        let ready = g.rebuild()
+        if ready != 1 { return ready }
+    }
+    let acquire = g.acquire_image
+    let present = g.queue_present
+    let targets = g.targets
+    if acquire == null || present == null || targets == null { return -1 }
+    let frame = &g.frames[g.next]
+    var index: u32 = 0
+    let status = acquire(g.d, g.chain, 100000000, frame.available, null, &index)
+    if status == vk.VK_ERROR_OUT_OF_DATE_KHR { g.stale = true return 0 }
+    if status == vk.VK_TIMEOUT || status == vk.VK_NOT_READY { return 0 }
+    if status != 0 && status != vk.VK_SUBOPTIMAL_KHR { return -1 }
+    if index >= g.images { return -1 }
+    let target = &targets[index as i64]
+    if !g.record(frame, target, count, background, world, iw, ih) { return -1 }
+    var stage: u32 = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+    var submit = vk.VkSubmitInfo {
+        waitSemaphoreCount: 1, pWaitSemaphores: &frame.available, pWaitDstStageMask: &stage,
+        commandBufferCount: 1, pCommandBuffers: &frame.cmd, signalSemaphoreCount: 1, pSignalSemaphores: &target.ready,
+    }
+    if g.f.resetFences(g.d, 1, &frame.fence) != 0 { return -1 }
+    if g.f.queueSubmit(g.queue, 1, &submit, frame.fence) != 0 { return -1 }
+    g.ui_submitted()
+    g.next = 1 - g.next
+    var info = vk.VkPresentInfoKHR { waitSemaphoreCount: 1, pWaitSemaphores: &target.ready,
+        swapchainCount: 1, pSwapchains: &g.chain, pImageIndices: &index }
+    let result = present(g.queue, &info)
+    if result == vk.VK_ERROR_OUT_OF_DATE_KHR { g.stale = true return 0 }
+    if result != 0 && result != vk.VK_SUBOPTIMAL_KHR { return -1 }
+    g.stale = status == vk.VK_SUBOPTIMAL_KHR || result == vk.VK_SUBOPTIMAL_KHR
+    g.presented += 1
+    return 1
+}
+
+test "mesh memory blocks: random take/give never overlaps, respects alignment, and coalesces back to one range" {
+    var b = MemBlock { size: 1048576, free: vec.Vec.new[MemRange](&mem.heap) }
+    b.free.push(MemRange { offset: 0, size: 1048576 })
+    var offs = [0 as i64; 256]
+    var sizes = [0 as u64; 256]
+    var live = [false; 256]
+    var rng: u64 = 0x2545F4914F6CDD1D
+    loop _ in 0..20000 {
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        let slot = (rng % 256) as i64
+        if live[slot] {
+            b.give(offs[slot] as u64, sizes[slot])
+            live[slot] = false
+        } else {
+            let size = 16 + (rng >> 20) % 8192
+            let align: u64 = if ((rng >> 40) & 1) == 0 { 16 } else { 256 }
+            let off = b.take(size, align)
+            if off < 0 { continue }
+            assert((off as u64) % align == 0)
+            assert((off as u64) + size <= 1048576)
+            loop o in 0..256 {
+                if !live[o] { continue }
+                let a0 = off as u64; let a1 = a0 + size
+                let b0 = offs[o] as u64; let b1 = b0 + sizes[o]
+                assert(a1 <= b0 || b1 <= a0)
+            }
+            offs[slot] = off; sizes[slot] = size; live[slot] = true
+        }
+        // the free list stays sorted with no touching neighbours
+        loop k in 1..b.free.len { assert(b.free.ptr[k - 1].offset + b.free.ptr[k - 1].size < b.free.ptr[k].offset) }
+    }
+    loop o in 0..256 { if live[o] { b.give(offs[o] as u64, sizes[o]) } }
+    assert(b.free.len == 1 && b.free.ptr[0].offset == 0 && b.free.ptr[0].size == 1048576)
+    b.free.free()
+}

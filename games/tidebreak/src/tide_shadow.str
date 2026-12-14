@@ -1,0 +1,55 @@
+//! Bake the static opaque batches once into a light-space height texture.
+// Sun rays have direction (-1.25,1,-0.82). Keep this transform in sync with tide.glsl.
+use kit.strata3d.geometry
+use kit.strata3d.material
+use std.math
+use kit.math.linalg as v
+
+fn row(r: [4]f32,p: v.Vec3) -> f64 {
+    return r[0] as f64*p.x+r[1] as f64*p.y+r[2] as f64*p.z+r[3] as f64
+}
+
+fn project(m: *material.Instance,p: v.Vec3) -> v.Vec3 {
+    let y = row(m.y,p)
+    return v.vec3((row(m.x,p)+1.25*y+40.0)*24.0,(row(m.z,p)+0.82*y+40.0)*24.0,y)
+}
+
+fn low(a: f64,b: f64,c: f64) -> i64 { return math.max_f64(0.0,math.min_f64(a,math.min_f64(b,c))) as i64 }
+fn high(a: f64,b: f64,c: f64) -> i64 { return math.min_f64(2048.0,math.max_f64(a,math.max_f64(b,c))+1.0) as i64 }
+
+fn raster(data: []u8,a: v.Vec3,b: v.Vec3,c: v.Vec3) {
+    let u = b.sub(a)
+    let t = c.sub(a)
+    let det = u.x*t.y-u.y*t.x
+    if det > -0.0001 && det < 0.0001 { return }
+    let left = low(a.x,b.x,c.x)
+    let right = high(a.x,b.x,c.x)
+    loop j in low(a.y,b.y,c.y)..high(a.y,b.y,c.y) {
+        let y = j as f64+0.5-a.y
+        loop i in left..right {
+            let x = i as f64+0.5-a.x
+            let k = (x*t.y-y*t.x)/det
+            let l = (u.x*y-u.y*x)/det
+            if k < 0.0 || l < 0.0 || k+l > 1.0 { continue }
+            let h = math.clamp_f64((a.z+k*u.z+l*t.z+12.0)*1024.0,0.0,65535.0) as u32
+            let idx = 4*(j*2048+i)
+            if h > (data[idx] as u32*256+data[idx+1] as u32) {
+                data[idx] = (h >> 8) as u8
+                data[idx+1] = h as u8
+            }
+        }
+    }
+}
+
+up fn bake(data: []u8,mesh: *geometry.Mesh,batch: []material.Instance) {
+    let q = mesh.indices.ptr
+    let p = mesh.vertices.ptr
+    loop i in 0..batch.len {
+        let m = &batch[i]
+        if (m.surface.flags & material.UNLIT) != 0 || m.surface.emission_luminance > 0.0 { continue }
+        loop j in 0..(mesh.indices.len/3) {
+            let k = j*3
+            raster(data,project(m,p[q[k]].point()),project(m,p[q[k+1]].point()),project(m,p[q[k+2]].point()))
+        }
+    }
+}

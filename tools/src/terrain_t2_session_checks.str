@@ -1,0 +1,171 @@
+//! Terrain 2 — Sections 1 & 2 checks:
+//! - Strict RouteChecker red tests (incomplete route, wrong layer at overlapping XZ, blocked/stalled)
+//! - Full Breakwater Reach route passing BOTH upper arch crown AND lower arch underpass at XZ=(0,16)
+//! - Shared TerrainSession real-input simulation (WASD, look+pitch clamp, jump/land, raycast edit/undo,
+//!   empty-sky edit no-op, non-repeating toggles, focus-loss input clear, Alt release / click recapture)
+use kit.strata3d.terrain_gen as tg
+use kit.strata3d.terrain_sim as ts
+use kit.strata3d.terrain_session as sess
+use kit.math.linalg as v
+use std.math
+use std.mem
+use std.vec
+
+test "T2-S1: RouteChecker rejects incomplete route, wrong floor at overlapping XZ, and blocked/stalled route" {
+    let alloc = &mem.heap
+    var s = sess.TerrainSession.init(alloc, false); defer s.destroy()
+    var cps = sess.breakwater_route_checkpoints(alloc, &s.world.recipe); defer cps.free()
+
+    // 1. Red test: insufficient tick budget -> MUST fail Incomplete even after walking > 20m!
+    let rep_inc = sess.run_strict_route(&s, cps.ptr[0..cps.len], 600, 60, null)
+    assert(!rep_inc.passed)
+    assert(rep_inc.reason == sess.RouteFailReason.Incomplete)
+    assert(rep_inc.travel_m > 15.0)
+
+    // 2. Red test: wrong vertical layer at overlapping XZ (spawn at (-10, 8.8, 8) and walk to arch crown XZ=(0,16)
+    //    while checkpoint demands LOWER underpass y=2.4!) -> MUST fail WrongLayer!
+    s.spawn_xz = v.vec3(-10.0, 8.8, 8.0)
+    s.respawn_validated()
+    let wrong_cps = [
+        sess.RouteCheckpoint { id: 0, target: v.vec3(-10.0, 8.8, 8.0), tol_xz: 2.5, tol_y: 2.0, layer: 0 },
+        sess.RouteCheckpoint { id: 1, target: v.vec3(0.0, 2.4, 16.0), tol_xz: 2.4, tol_y: 1.8, layer: 2 },
+    ]
+    let rep_wrong = sess.run_strict_route(&s, wrong_cps[0..2], 1200, 60, null)
+    assert(!rep_wrong.passed)
+    assert(rep_wrong.reason == sess.RouteFailReason.WrongLayer || rep_wrong.reason == sess.RouteFailReason.Stalled)
+
+    // 3. Red test: deliberate rock wall blocking approach -> MUST fail Stalled!
+    s.spawn_xz = v.vec3(-34.0, 4.5, -20.0)
+    s.respawn_validated()
+    _ = s.world.apply_edit_tx(ts.TerrainEdit {
+        kind: ts.EditKind.AddSphere, p0: v.vec3(-27.0, 6.0, -17.0), radius: 5.5, mat: tg.MAT_CLIFF,
+    }, null, 0, -1)
+    _ = s.collision.sync(&s.world, s.ctrl.center)
+    let short_cps = [
+        cps.ptr[0],
+        cps.ptr[1],
+    ]
+    let rep_blk = sess.run_strict_route(&s, short_cps[0..2], 1200, 60, null)
+    assert(!rep_blk.passed)
+    assert(rep_blk.reason == sess.RouteFailReason.Stalled || rep_blk.reason == sess.RouteFailReason.Incomplete)
+}
+
+test "T2-S1: Breakwater Reach full route visits BOTH upper arch AND lower underpass at XZ=(0,16) and dwells grounded" {
+    let alloc = &mem.heap
+    var s = sess.TerrainSession.init(alloc, false); defer s.destroy()
+    var cps = sess.breakwater_route_checkpoints(alloc, &s.world.recipe); defer cps.free()
+    var visits = vec.Vec.new[sess.RouteVisit](alloc); defer visits.free()
+
+    let rep = sess.run_strict_route(&s, cps.ptr[0..cps.len], 6000, 60, &visits)
+    assert(rep.checkpoints_reached == cps.len)
+    assert(rep.passed)
+    assert(rep.upper_arch_reached)
+    assert(rep.lower_arch_reached)
+    assert(rep.dwell_ticks >= 60)
+    assert(visits.len == cps.len)
+    // Verify vertical separation between upper arch visit (id=4) and lower underpass visit (id=7) at overlapping XZ!
+    let v_up = visits.ptr[4]
+    let v_lo = visits.ptr[7]
+    assert(v_up.feet.y - v_lo.feet.y > 3.5)
+}
+
+test "T2-S2: TerrainSession real input path (WASD, look, pitch clamp, jump/land, raycast edit/undo, focus loss, non-repeat toggles)" {
+    let alloc = &mem.heap
+    var s = sess.TerrainSession.init(alloc, false); defer s.destroy()
+    let start_pos = s.ctrl.center
+
+    // 1. Mouse look + pitch clamp
+    let yaw0 = s.yaw
+    s.on_mouse_delta(100.0, -2000.0)
+    assert(s.yaw > yaw0 + 0.1)
+    assert(s.pitch <= 1.421 && s.pitch >= 1.41)
+
+    // 2. Aim at empty sky -> E edit MUST miss and leave world_rev unchanged!
+    let rev0 = s.world.world_rev
+    s.on_key(sess.KEY_E, true, false, null)
+    assert(!s.last_ray_hit)
+    assert(!s.last_edit.applied)
+    assert(s.world.world_rev == rev0)
+
+    // 3. Look down at terrain -> E edit MUST hit and bump world_rev; Z undo restores!
+    s.pitch = -0.55
+    s.on_key(sess.KEY_E, true, false, null)
+    assert(s.last_ray_hit)
+    assert(s.last_edit.applied)
+    assert(s.world.world_rev == rev0 + 1)
+    s.on_key(sess.KEY_Z, true, false, null)
+    assert(s.world.world_rev == rev0 + 2)
+    assert(s.world.undo_stack.len == 0 && s.world.redo_stack.len == 1)
+
+    // 4. Non-repeating toggle: repeated L keydown must NOT flip lod_overlay!
+    assert(!s.lod_overlay)
+    s.on_key(sess.KEY_L, true, false, null)
+    assert(s.lod_overlay)
+    s.on_key(sess.KEY_L, true, true, null) // auto-repeat ignored!
+    assert(s.lod_overlay)
+
+    // 5. Real WASD walking + Space jump & land through pogo.Controller
+    s.pitch = -0.1
+    s.on_key(sess.KEY_W, true, false, null)
+    loop _ in 0..45 { assert(s.step(1.0 / 60.0, null)) }
+    let moved = s.ctrl.center.sub(start_pos).length()
+    assert(moved > 1.5)
+
+    // Jump & land
+    s.on_key(sess.KEY_SPACE, true, false, null)
+    loop _ in 0..5 { assert(s.step(1.0 / 60.0, null)) }
+    s.on_key(sess.KEY_SPACE, false, false, null)
+    loop _ in 0..60 { assert(s.step(1.0 / 60.0, null)) }
+    assert(s.jump_count >= 1 && s.land_count >= 1)
+
+    // 6. Focus loss clears all held inputs & releases mouse capture; click recaptures when focused!
+    s.on_focus(false)
+    assert(!s.held_w && !s.mouse_captured && !s.focused)
+    s.on_focus(true)
+    assert(!s.mouse_captured) // stays released until click
+    s.on_mouse_click()
+    assert(s.mouse_captured)
+    s.on_key(sess.KEY_ALT, true, false, null)
+    assert(!s.mouse_captured)
+}
+
+test "camera advances between 120 Hz ticks across the first tile seam and in free flight" {
+    var s = sess.TerrainSession.init(&mem.heap, false)
+    defer s.destroy()
+    // Head up the first switchback. The path crosses x = -32 at walking speed.
+    s.yaw = 1.16590454
+    s.on_key(sess.KEY_W, true, false, null)
+    loop _ in 0..30 { assert(s.step(1.0 / 120.0, null)) }
+    let dir = s.flat_forward()
+    let dt = 1.0 / 144.0
+    let ticks = s.sim_ticks
+    let start = s.cam_eye()
+    var prev = start
+    loop _ in 0..144 {
+        assert(s.step(dt, null))
+        let eye = s.cam_eye()
+        assert(math.abs_f64(eye.sub(prev).dot(dir) - s.ctrl.tuning.speed * dt) < 0.000001)
+        assert(s.ctrl.grounded)
+        prev = eye
+    }
+    assert(start.x < -32.0 && prev.x > -32.0 && prev.y > start.y)
+    assert(s.sim_ticks - ticks == 120)
+
+    s.on_key(sess.KEY_F, true, false, null)
+    assert(s.cam_eye().sub(prev).length() < 0.000001)
+    loop _ in 0..24 {
+        assert(s.step(1.0 / 240.0, null))
+        let eye = s.cam_eye()
+        assert(math.abs_f64(eye.sub(prev).dot(dir) - 14.0 / 240.0) < 0.000001)
+        prev = eye
+    }
+    s.on_key(sess.KEY_F, true, false, null)
+    assert(s.cam_eye().sub(s.ctrl.center.add(v.vec3(0.0, 0.65, 0.0))).length() < 0.000001)
+    // A stall must not feed old movement into future zero-time frames.
+    let before = s.sim_ticks
+    assert(s.step(0.25, null))
+    assert(s.step(0.0, null))
+    assert(s.sim_ticks == before + 4 && s.timer.fraction() < 1.0)
+    s.respawn_validated()
+    assert(s.cam_eye().sub(s.ctrl.center.add(v.vec3(0.0, 0.65, 0.0))).length() < 0.000001)
+}

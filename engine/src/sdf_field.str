@@ -1,0 +1,403 @@
+//! Milestones 01 & 02 — Parameterized composable signed fields, conservative Lipschitz
+//! propagation, material provenance, Volume/solid adapters, swept mechanical clearance,
+//! and the standalone extending-deck + lifting-lock + pocket-doors regression assembly.
+//!
+//! Conventions: metres, Y-up, XZ horizontal, negative inside (`d <= 0` inside, exact-zero
+//! counts as inside/surface), right-handed CCW outward winding. Zero per-sample allocations.
+use kit.math.linalg as v
+use kit.physics.world as pw
+use kit.strata3d.solid
+use kit.strata3d.sdf
+use kit.strata3d.clearance
+use std.math
+use std.mem
+use std.vec
+
+up let INF_D: f64 = 1e20
+
+up fn is_finite(x: f64) -> bool { return x == x && x > -1e308 && x < 1e308 }
+up fn is_finite_v3(p: v.Vec3) -> bool { return is_finite(p.x) && is_finite(p.y) && is_finite(p.z) }
+
+// ===========================================================================
+// Field Sample, Provenance & Conservative Bounds
+// ===========================================================================
+
+up type FieldSample = {
+    d: f64 = INF_D,
+    mat: i32 = 0,
+    source_id: u32 = 0,
+    lipschitz: f64 = 1.0, // >0: valid upper bound on |grad d|; 0.0: UNKNOWN (never prune!)
+}
+
+up type PrimKind: u8 =
+    | Sphere = 0
+    | OrientedBox = 1
+    | CappedCylinder = 2
+    | Capsule = 3
+    | Torus = 4
+    | SweptBox = 5        // exact swept AABB along a linear motion vector `p1 - p0`
+
+up type CombineKind: u8 =
+    | Union = 0
+    | Cut = 1
+    | Intersect = 2
+
+up type FieldOp = {
+    source_id: u32 = 1,
+    prim: PrimKind = PrimKind.Sphere,
+    combine: CombineKind = CombineKind.Union,
+    mat: i32 = 1,
+    cut_mat: i32 = -1,     // if >=0 on Cut, overrides cut-face material provenance
+    smooth_k: f64 = 0.0,   // smooth blend radius (0 = sharp)
+    // Transform & geometry parameters
+    p0: v.Vec3 = v.Vec3 {}, // center (or start for Capsule/SweptBox)
+    p1: v.Vec3 = v.Vec3 {}, // end (for Capsule/SweptBox) or half-extents (for OrientedBox)
+    p2: v.Vec3 = v.Vec3 {}, // extra half-extents for SweptBox or scale (default 1,1,1)
+    radius: f64 = 1.0,      // radius or bevel
+    height: f64 = 1.0,      // half-height (Cylinder) or tube radius (Torus)
+    yaw: f64 = 0.0,         // Y rotation (rad)
+    pitch: f64 = 0.0,       // X rotation (rad)
+    scale: v.Vec3 = v.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    // Finite support AABB (world-space conservative bounds)
+    lo: v.Vec3 = v.Vec3 { x: -1e9, y: -1e9, z: -1e9 },
+    hi: v.Vec3 = v.Vec3 { x: 1e9, y: 1e9, z: 1e9 },
+    lipschitz: f64 = 1.0,   // conservative Lipschitz bound (0 = unknown)
+    active: bool = true,
+}
+
+fn min_f(a: f64, b: f64) -> f64 { return if a < b { a } else { b } }
+fn max_f(a: f64, b: f64) -> f64 { return if a > b { a } else { b } }
+
+fn inv_rotate_yx(p: v.Vec3, yaw: f64, pitch: f64) -> v.Vec3 {
+    var q = p
+    if math.abs_f64(yaw) > 1e-12 { q = solid.rotate_y(q, -yaw) }
+    if math.abs_f64(pitch) > 1e-12 { q = solid.rotate_x(q, -pitch) }
+    return q
+}
+
+/// Exact SDF of a box with half-extents `half` swept linearly from `p0` to `p1` (with optional bevel `r`).
+/// Represents the Minkowski sum of the box and segment `[p0, p1]`, used for exact mechanical clearance!
+up fn sd_swept_box(p: v.Vec3, p0: v.Vec3, p1: v.Vec3, half: v.Vec3, bevel: f64) -> f64 {
+    let seg = p1.sub(p0)
+    let len2 = seg.dot(seg)
+    let t = if len2 > 1e-12 { math.clamp_f64(p.sub(p0).dot(seg) / len2, 0.0, 1.0) } else { 0.0 }
+    let closest_c = p0.add(seg.scale(t))
+    return solid.rounded_box(p.sub(closest_c), half, bevel, 0).d
+}
+
+/// Evaluates the local distance of a single `FieldOp` at world point `p`.
+up fn FieldOp.eval_distance(op: *FieldOp, p: v.Vec3) -> f64 {
+    if op.prim == PrimKind.SweptBox {
+        return sd_swept_box(p, op.p0, op.p1, op.p2, op.radius)
+    }
+    if op.prim == PrimKind.Capsule {
+        return solid.capsule(p, op.p0, op.p1, op.radius, 0).d
+    }
+    // Local transform: translate -> inv rotate -> inv scale
+    var lp = inv_rotate_yx(p.sub(op.p0), op.yaw, op.pitch)
+    let sx = if math.abs_f64(op.scale.x) > 1e-9 { op.scale.x } else { 1.0 }
+    let sy = if math.abs_f64(op.scale.y) > 1e-9 { op.scale.y } else { 1.0 }
+    let sz = if math.abs_f64(op.scale.z) > 1e-9 { op.scale.z } else { 1.0 }
+    let min_s = min_f(math.abs_f64(sx), min_f(math.abs_f64(sy), math.abs_f64(sz)))
+    lp = v.vec3(lp.x / sx, lp.y / sy, lp.z / sz)
+
+    var d = INF_D
+    if op.prim == PrimKind.Sphere {
+        d = lp.length() - op.radius
+    } else if op.prim == PrimKind.OrientedBox {
+        d = solid.rounded_box(lp, op.p1, op.radius, 0).d
+    } else if op.prim == PrimKind.CappedCylinder {
+        d = solid.cylinder(lp, op.radius, op.height, 0).d
+    } else if op.prim == PrimKind.Torus {
+        d = solid.torus(lp, op.radius, op.height, 0).d
+    }
+    // Multiply by min_scale to remain a conservative lower bound on Euclidean distance!
+    return d * min_s
+}
+
+/// Computes conservative world-space AABB and Lipschitz constant for `op`.
+up fn FieldOp.finalize_bounds(op: *FieldOp) {
+    let pad = op.smooth_k + 0.05
+    if op.prim == PrimKind.Capsule {
+        let r = op.radius + pad
+        op.lo = v.vec3(min_f(op.p0.x, op.p1.x) - r, min_f(op.p0.y, op.p1.y) - r, min_f(op.p0.z, op.p1.z) - r)
+        op.hi = v.vec3(max_f(op.p0.x, op.p1.x) + r, max_f(op.p0.y, op.p1.y) + r, max_f(op.p0.z, op.p1.z) + r)
+        op.lipschitz = 1.0
+        return
+    }
+    if op.prim == PrimKind.SweptBox {
+        let ex = op.p2.x + pad; let ey = op.p2.y + pad; let ez = op.p2.z + pad
+        op.lo = v.vec3(min_f(op.p0.x, op.p1.x) - ex, min_f(op.p0.y, op.p1.y) - ey, min_f(op.p0.z, op.p1.z) - ez)
+        op.hi = v.vec3(max_f(op.p0.x, op.p1.x) + ex, max_f(op.p0.y, op.p1.y) + ey, max_f(op.p0.z, op.p1.z) + ez)
+        op.lipschitz = 1.0
+        return
+    }
+    let max_s = max_f(math.abs_f64(op.scale.x), max_f(math.abs_f64(op.scale.y), math.abs_f64(op.scale.z)))
+    let min_s = min_f(math.abs_f64(op.scale.x), min_f(math.abs_f64(op.scale.y), math.abs_f64(op.scale.z)))
+    // Conservative Lipschitz under anisotropic scaling: max_s / min_s (exact 1.0 if uniform)
+    op.lipschitz = if min_s > 1e-6 { max_s / min_s } else { 0.0 }
+    var rad = op.radius
+    if op.prim == PrimKind.OrientedBox { rad = op.p1.length() } else if op.prim == PrimKind.CappedCylinder { rad = math.sqrt(op.radius * op.radius + op.height * op.height) } else if op.prim == PrimKind.Torus { rad = op.radius + op.height }
+    let r = rad * max_s + pad
+    op.lo = op.p0.sub(v.vec3(r, r, r))
+    op.hi = op.p0.add(v.vec3(r, r, r))
+}
+
+/// True when applying `op` at `p` provably leaves a running field value `cur_d` unchanged, so the
+/// op can be skipped with bit-identical results (distance, material and source).
+///
+/// Outside the op's AABB the distance to that box is a lower bound `L` on the op's distance for
+/// every primitive with Lipschitz 1 (their AABB contains the shape and their distance is exact
+/// outside it). A union leaves `cur_d` exact when `L >= cur_d + k`; a cut when `L >= k - cur_d`.
+/// Both follow from `solid.blend`, which only modifies its input when `|a - b| < k`.
+up fn FieldOp.cannot_change(op: *FieldOp, p: v.Vec3, cur_d: f64) -> bool {
+    if op.lipschitz != 1.0 { return false }
+    let dx = max_f(max_f(op.lo.x - p.x, p.x - op.hi.x), 0.0)
+    let dy = max_f(max_f(op.lo.y - p.y, p.y - op.hi.y), 0.0)
+    let dz = max_f(max_f(op.lo.z - p.z, p.z - op.hi.z), 0.0)
+    let l2 = dx * dx + dy * dy + dz * dz
+    if l2 <= 0.0 { return false }
+    let k = max_f(op.smooth_k, 0.0)
+    var need = 0.0
+    if op.combine == CombineKind.Union {
+        need = cur_d + k
+    } else if op.combine == CombineKind.Cut {
+        need = k - cur_d
+    } else {
+        return false
+    }
+    if need <= 0.0 { return true }
+    return l2 >= need * need
+}
+
+// ===========================================================================
+// Composable Ordered FieldRecipe (implements sdf.Volume & solid.Shape!)
+// ===========================================================================
+
+up type FieldRecipe = {
+    alloc: mem.Allocator,
+    ops: vec.Vec[FieldOp],
+    lipschitz_bound: f64 = 1.0, // max over all ops (0.0 if any op has unknown Lipschitz!)
+    next_id: u32 = 1,
+}
+
+up fn FieldRecipe.new(alloc: mem.Allocator) -> FieldRecipe {
+    return FieldRecipe {
+        alloc: alloc,
+        ops: vec.Vec.new[FieldOp](alloc),
+        lipschitz_bound: 1.0,
+        next_id: 1,
+    }
+}
+
+up fn FieldRecipe.destroy(r: *FieldRecipe) { r.ops.free() }
+
+up fn FieldRecipe.add(r: *FieldRecipe, op_in: FieldOp) -> u32 {
+    var op = op_in
+    if op.source_id == 0 { op.source_id = r.next_id; r.next_id += 1 }
+    op.finalize_bounds()
+    if op.lipschitz == 0.0 || r.lipschitz_bound == 0.0 {
+        r.lipschitz_bound = 0.0
+    } else if op.lipschitz > r.lipschitz_bound {
+        r.lipschitz_bound = op.lipschitz
+    }
+    r.ops.push(op)
+    return op.source_id
+}
+
+fn combine_samples(a: FieldSample, b: FieldSample, combine: CombineKind, smooth_k: f64, cut_mat: i32) -> FieldSample {
+    let sa = solid.Sample { d: a.d, slot: a.mat as i64 }
+    var sb = solid.Sample { d: b.d, slot: b.mat as i64 }
+    var res = sa
+    var picked_b = false
+
+    if combine == CombineKind.Union {
+        res = sa.join(sb, smooth_k)
+        picked_b = b.d < a.d
+    } else if combine == CombineKind.Cut {
+        if cut_mat >= 0 { sb.slot = cut_mat as i64 }
+        res = sa.cut(sb, smooth_k)
+        picked_b = (-b.d) > a.d
+    } else {
+        res = sa.intersect(sb, smooth_k)
+        picked_b = b.d > a.d
+    }
+
+    let out_mat = if picked_b && combine == CombineKind.Cut && cut_mat >= 0 {
+        cut_mat
+    } else if picked_b {
+        b.mat
+    } else {
+        a.mat
+    }
+    let out_src = if picked_b { b.source_id } else { a.source_id }
+    let out_lip = if a.lipschitz == 0.0 || b.lipschitz == 0.0 { 0.0 } else { max_f(a.lipschitz, b.lipschitz) }
+    return FieldSample { d: res.d, mat: out_mat, source_id: out_src, lipschitz: out_lip }
+}
+
+up fn combine_op(a: FieldSample, b: FieldSample, combine: CombineKind, smooth_k: f64, cut_mat: i32) -> FieldSample {
+    return combine_samples(a, b, combine, smooth_k, cut_mat)
+}
+
+/// Evaluates the ordered recipe at `p` (optionally starting from a base sample `base`).
+/// Zero heap allocations. Returns `+INF_D` on non-finite input.
+up fn FieldRecipe.sample_from(r: *FieldRecipe, p: v.Vec3, base: FieldSample, has_base: bool) -> FieldSample {
+    if !is_finite_v3(p) { return FieldSample { d: INF_D, mat: 0, lipschitz: 0.0 } }
+    var cur = base
+    var have = has_base
+    loop i in 0..r.ops.len {
+        let op = &r.ops.ptr[i]
+        if !op.active { continue }
+        if have && op.cannot_change(p, cur.d) { continue }
+        let d = op.eval_distance(p)
+        if !is_finite(d) { continue }
+        let s = FieldSample { d: d, mat: op.mat, source_id: op.source_id, lipschitz: op.lipschitz }
+        if !have {
+            if op.combine == CombineKind.Union { cur = s; have = true }
+        } else {
+            cur = combine_samples(cur, s, op.combine, op.smooth_k, op.cut_mat)
+        }
+    }
+    return cur
+}
+
+up fn FieldRecipe.sample_full(r: *FieldRecipe, p: v.Vec3) -> FieldSample {
+    return r.sample_from(p, FieldSample {}, false)
+}
+
+/// Fast hot-path distance-only query (implements `engine.sdf.Volume`!).
+up fn FieldRecipe.distance(r: *FieldRecipe, p: v.Vec3) -> f64 {
+    return r.sample_full(p).d
+}
+
+/// Adapter implementing `engine.solid.Shape`!
+up fn FieldRecipe.sample(r: *FieldRecipe, p: v.Vec3) -> solid.Sample {
+    let s = r.sample_full(p)
+    return solid.Sample { d: s.d, slot: s.mat as i64 }
+}
+
+/// Scale-aware central-difference gradient with safe fallback for flat/degenerate fields.
+up fn FieldRecipe.gradient(r: *FieldRecipe, p: v.Vec3, eps: f64) -> v.Vec3 {
+    let e = if eps > 1e-6 { eps } else { 1e-3 }
+    let dx = r.distance(p.add(v.vec3(e, 0.0, 0.0))) - r.distance(p.sub(v.vec3(e, 0.0, 0.0)))
+    let dy = r.distance(p.add(v.vec3(0.0, e, 0.0))) - r.distance(p.sub(v.vec3(0.0, e, 0.0)))
+    let dz = r.distance(p.add(v.vec3(0.0, 0.0, e))) - r.distance(p.sub(v.vec3(0.0, 0.0, e)))
+    let g = v.vec3(dx, dy, dz)
+    let l = g.length()
+    if !is_finite(l) || l <= 1e-12 { return v.vec3(0.0, 1.0, 0.0) }
+    return g.scale(1.0 / l)
+}
+
+// ===========================================================================
+// Milestone 02 — Mechanical Clearance Assembly (Extending Deck + Lift Lock + 2 Pocket Doors)
+// One single source of dimensions & motion for drawing, collision, and clearance!
+// ===========================================================================
+
+up type ClearanceAssembly = {
+    // Housing outer shell dimensions
+    shell_lo: v.Vec3 = v.Vec3 { x: -2.0, y: -0.6, z: -2.5 },
+    shell_hi: v.Vec3 = v.Vec3 { x: 4.5, y: 2.8, z: 2.5 },
+    // Extending deck (two-leg motion: slide +X 2.4m, then lift +Y 0.25m)
+    deck_half: v.Vec3 = v.Vec3 { x: 1.0, y: 0.14, z: 0.9 },
+    deck_p0: v.Vec3 = v.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    deck_p1: v.Vec3 = v.Vec3 { x: 2.4, y: 0.0, z: 0.0 },
+    deck_p2: v.Vec3 = v.Vec3 { x: 2.4, y: 0.25, z: 0.0 },
+    // Two pocket doors sliding outward along +-Z into recessed pockets
+    door_half: v.Vec3 = v.Vec3 { x: 0.08, y: 1.1, z: 0.65 },
+    door_z_closed: f64 = 0.65,
+    door_z_open: f64 = 1.95,
+    door_x: f64 = 1.8,
+    door_y: f64 = 1.4,
+    // Explicit clearance margins (side, end, vertical)
+    margin: v.Vec3 = v.Vec3 { x: 0.06, y: 0.06, z: 0.06 },
+}
+
+/// Evaluates the deck center along its 2-leg motion for phase `u in [0, 1]`
+/// (`[0..0.75]` slides +X, `[0.75..1.0]` rises +Y into lock).
+up fn ClearanceAssembly.deck_pos(a: *ClearanceAssembly, u_in: f64) -> v.Vec3 {
+    let u = math.clamp_f64(u_in, 0.0, 1.0)
+    if u <= 0.75 {
+        return a.deck_p0.lerp(a.deck_p1, u / 0.75)
+    }
+    return a.deck_p1.lerp(a.deck_p2, (u - 0.75) / 0.25)
+}
+
+/// Evaluates left (+Z) and right (-Z) pocket door centers for `open_u in [0, 1]`.
+up fn ClearanceAssembly.door_pos(a: *ClearanceAssembly, open_u: f64, side_sign: f64) -> v.Vec3 {
+    let z = a.door_z_closed + (a.door_z_open - a.door_z_closed) * math.clamp_f64(open_u, 0.0, 1.0)
+    return v.vec3(a.door_x, a.door_y, z * side_sign)
+}
+
+/// Builds the housing `FieldRecipe` subtracting the EXACT UNION of the two deck sweep legs
+/// and both pocket-door sweeps (preserving the supporting walls instead of hollowing the whole AABB!).
+up fn ClearanceAssembly.build_housing_recipe(a: *ClearanceAssembly, alloc: mem.Allocator, cut_mat: i32) -> FieldRecipe {
+    var rec = FieldRecipe.new(alloc)
+    let ctr = a.shell_lo.add(a.shell_hi).scale(0.5)
+    let half = a.shell_hi.sub(a.shell_lo).scale(0.5)
+    // Solid outer housing
+    _ = rec.add(FieldOp {
+        prim: PrimKind.OrientedBox, combine: CombineKind.Union, mat: 1,
+        p0: ctr, p1: half, radius: 0.04,
+    })
+    // Subtract Leg 1 of deck sweep (horizontal slide)
+    let dh = a.deck_half.add(a.margin)
+    _ = rec.add(FieldOp {
+        prim: PrimKind.SweptBox, combine: CombineKind.Cut, mat: 1, cut_mat: cut_mat,
+        p0: a.deck_p0, p1: a.deck_p1, p2: dh, radius: 0.0,
+    })
+    // Subtract Leg 2 of deck sweep (vertical lift lock)
+    _ = rec.add(FieldOp {
+        prim: PrimKind.SweptBox, combine: CombineKind.Cut, mat: 1, cut_mat: cut_mat,
+        p0: a.deck_p1, p1: a.deck_p2, p2: dh, radius: 0.0,
+    })
+    // Subtract Left & Right pocket-door sweeps
+    let drh = a.door_half.add(a.margin)
+    _ = rec.add(FieldOp {
+        prim: PrimKind.SweptBox, combine: CombineKind.Cut, mat: 1, cut_mat: cut_mat,
+        p0: a.door_pos(0.0, 1.0), p1: a.door_pos(1.0, 1.0), p2: drh, radius: 0.0,
+    })
+    _ = rec.add(FieldOp {
+        prim: PrimKind.SweptBox, combine: CombineKind.Cut, mat: 1, cut_mat: cut_mat,
+        p0: a.door_pos(0.0, -1.0), p1: a.door_pos(1.0, -1.0), p2: drh, radius: 0.0,
+    })
+    return rec
+}
+
+/// Checks clearance of the moving deck & doors against `housing` at 120 Hz across the entire stroke.
+/// Returns the minimum signed distance of any moving part corner inside the housing (`> 0` = clear, `<= 0` = collision!).
+up fn ClearanceAssembly.verify_120hz(a: *ClearanceAssembly, housing: *FieldRecipe) -> f64 {
+    var min_d = INF_D
+    loop step in 0..121 {
+        let u = (step as f64) / 120.0
+        // Check all 8 corners of deck
+        let dp = a.deck_pos(u)
+        loop cx in 0..2 {
+            let sx = if cx == 0 { -a.deck_half.x } else { a.deck_half.x }
+            loop cy in 0..2 {
+                let sy = if cy == 0 { -a.deck_half.y } else { a.deck_half.y }
+                loop cz in 0..2 {
+                    let sz = if cz == 0 { -a.deck_half.z } else { a.deck_half.z }
+                    let d = housing.distance(dp.add(v.vec3(sx, sy, sz)))
+                    if d < min_d { min_d = d }
+                }
+            }
+        }
+        // Check both pocket doors (center + extremes)
+        loop side in 0..2 {
+            let sgn = if side == 0 { 1.0 } else { -1.0 }
+            let drp = a.door_pos(u, sgn)
+            let d0 = housing.distance(drp)
+            let d1 = housing.distance(drp.add(v.vec3(a.door_half.x, a.door_half.y, a.door_half.z * sgn)))
+            let d2 = housing.distance(drp.add(v.vec3(-a.door_half.x, -a.door_half.y, -a.door_half.z * sgn)))
+            if d0 < min_d { min_d = d0 }
+            if d1 < min_d { min_d = d1 }
+            if d2 < min_d { min_d = d2 }
+        }
+    }
+    return min_d
+}
+
+/// Also exposes `clearance.carve` static box-difference wrapper for fast axis-aligned cuts.
+up fn carve_static_boxes(parts: *vec.Vec[pw.Body], lo: v.Vec3, hi: v.Vec3, cut_lo: v.Vec3, cut_hi: v.Vec3) {
+    clearance.carve(parts, lo, hi, cut_lo, cut_hi)
+}

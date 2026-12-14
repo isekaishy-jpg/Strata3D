@@ -1,0 +1,95 @@
+// Benchmark comparing BVH frustum culling and raycasting against brute-force scans.
+use kit.strata3d.meshopt
+use kit.strata3d.render
+use kit.strata3d.spatial
+use kit.strata3d.world
+use kit.math.linalg as v
+use std.fmt
+use std.mem
+use std.time
+use std.vec
+
+up fn main() -> i64 {
+    var w = world.World.new()
+    defer w.destroy()
+
+    let unit_b = meshopt.Bounds {
+        lo: v.vec3(-0.5, -0.5, -0.5),
+        hi: v.vec3(0.5, 0.5, 0.5),
+        center: v.Vec3 {},
+        extents: v.vec3(0.5, 0.5, 0.5),
+        sphere: meshopt.Sphere { center: v.Vec3 {}, radius: 0.8660254 },
+    }
+
+    // 16 x 16 x 16 = 4096 entities spread across a 64m cube
+    loop gz in 0..16 {
+        loop gy in 0..16 {
+            loop gx in 0..16 {
+                let e = w.spawn("prop")
+                _ = w.set_position(e, v.vec3((gx - 8) as f64 * 4.0, (gy - 8) as f64 * 4.0, (gz - 8) as f64 * 4.0))
+                _ = w.set_mesh(e, world.MeshComponent { asset_id: 1, local_bounds: unit_b })
+            }
+        }
+    }
+    _ = w.update_transforms()
+
+    let t_b0 = time.now_ticks()
+    var bvh = spatial.Bvh.new()
+    defer bvh.destroy()
+    bvh.build_from_world(&w)
+    let build_us = time.elapsed_us(t_b0, time.now_ticks())
+
+    let cam = render.look_at(v.vec3(-35.0, 5.0, -35.0), v.vec3(0.0, 0.0, 0.0), 1.2)
+    var frustum = spatial.Frustum.from_camera(cam, 16.0 / 9.0, 0.0)
+
+    // Frustum culling benchmark (200 iterations)
+    var bvh_out = vec.Vec.new[i32](&mem.heap)
+    defer bvh_out.free()
+    bvh_out.reserve(4096)
+    let t_f0 = time.now_ticks()
+    loop _ in 0..200 {
+        bvh.query_frustum(&frustum, &bvh_out)
+    }
+    let bvh_frustum_us = time.elapsed_us(t_f0, time.now_ticks())
+
+    var bf_count: i64 = 0
+    let t_f1 = time.now_ticks()
+    loop _ in 0..200 {
+        bf_count = 0
+        loop i in 0..w.slots.len {
+            if frustum.contains_aabb(w.slots.ptr[i].world_bounds.lo, w.slots.ptr[i].world_bounds.hi) {
+                bf_count += 1
+            }
+        }
+    }
+    let bf_frustum_us = time.elapsed_us(t_f1, time.now_ticks())
+    assert(bvh_out.len == bf_count)
+
+    // Raycast benchmark (500 rays)
+    let ray = spatial.Ray.new(v.vec3(-40.0, 0.1, 0.1), v.vec3(1.0, 0.0, 0.0))
+    var r_out = vec.Vec.new[i32](&mem.heap)
+    defer r_out.free()
+    let t_r0 = time.now_ticks()
+    loop _ in 0..500 {
+        bvh.query_ray(ray, 200.0, &r_out)
+    }
+    let bvh_ray_us = time.elapsed_us(t_r0, time.now_ticks())
+
+    var bf_hits: i64 = 0
+    let t_r1 = time.now_ticks()
+    loop _ in 0..500 {
+        bf_hits = 0
+        loop i in 0..w.slots.len {
+            if spatial.ray_aabb(ray, w.slots.ptr[i].world_bounds.lo, w.slots.ptr[i].world_bounds.hi, 200.0) != null {
+                bf_hits += 1
+            }
+        }
+    }
+    let bf_ray_us = time.elapsed_us(t_r1, time.now_ticks())
+    assert(r_out.len == bf_hits)
+
+    fmt.println("BVH build (4096 entities): {} us", build_us)
+    fmt.println("Frustum cull (200x, visible={}): BVH={} us vs BruteForce={} us", bf_count, bvh_frustum_us, bf_frustum_us)
+    fmt.println("Raycast (500x, hits={}): BVH={} us vs BruteForce={} us", bf_hits, bvh_ray_us, bf_ray_us)
+    return 0
+}

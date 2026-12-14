@@ -1,0 +1,234 @@
+// Triplanar mapping, procedural UV generation/unwrapping, and procedural
+// detailing utilities for Strata3D meshes.
+use kit.strata3d.geometry
+use kit.strata3d.meshopt
+use kit.math.linalg as v
+use std.math
+
+let INV_TWO_PI: f64 = 0.15915494309189533577
+let INV_PI: f64 = 0.31830988618379067154
+
+fn atan_unit(x: f64) -> f64 {
+    let x2 = x * x
+    return x * (0.99997726 + x2 * (-0.33262347 + x2 * (0.19354346 + x2 * (-0.11643287 + x2 * (0.05265332 - 0.01172120 * x2)))))
+}
+
+fn atan2_f64(y: f64, x: f64) -> f64 {
+    let pi = 3.14159265358979323846
+    let half_pi = 1.57079632679489661923
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    let ax = math.abs_f64(x)
+    let ay = math.abs_f64(y)
+    var a = if ax >= ay { atan_unit(ay / ax) } else { half_pi - atan_unit(ax / ay) }
+    if x < 0.0 { a = pi - a }
+    return if y < 0.0 { -a } else { a }
+}
+
+fn acos_f64(x: f64) -> f64 {
+    var c = x
+    if c > 1.0 { c = 1.0 }
+    if c < -1.0 { c = -1.0 }
+    return atan2_f64(math.sqrt(1.0 - c * c), c)
+}
+
+// Returns normalized triplanar blend weights (wx + wy + wz = 1) for a surface normal.
+up fn triplanar_weights(normal: v.Vec3, sharpness: f64) -> v.Vec3 {
+    let p = if sharpness < 1.0 { 1.0 } else { sharpness }
+    let wx = math.pow_f64(math.abs_f64(normal.x), p)
+    let wy = math.pow_f64(math.abs_f64(normal.y), p)
+    let wz = math.pow_f64(math.abs_f64(normal.z), p)
+    let sum = wx + wy + wz
+    if sum < 1e-12 { return v.vec3(0.0, 1.0, 0.0) }
+    return v.vec3(wx / sum, wy / sum, wz / sum)
+}
+
+fn project_faces(mesh: *geometry.Mesh, scale: f64, face_depth: f64) {
+    let s = if scale > 1e-9 { scale } else { 1.0 }
+    let nt = mesh.indices.len / 3
+    if nt == 0 { return }
+
+    // Unshare vertices where different triangles pick different projection planes
+    var out = geometry.Mesh.new()
+    out.vertices.reserve(nt * 3)
+    out.indices.reserve(nt * 3)
+    let verts = mesh.vertices.ptr
+    let idx = mesh.indices.ptr
+
+    loop t in 0..nt {
+        let v0 = verts[idx[3 * t]]
+        let v1 = verts[idx[3 * t + 1]]
+        let v2 = verts[idx[3 * t + 2]]
+        let fnrm = if face_depth > 0.0 { v0.point().add(v1.point()).add(v2.point()) } else { v1.point().sub(v0.point()).cross(v2.point().sub(v0.point())) }
+        let ax = math.abs_f64(fnrm.x)
+        let ay = math.abs_f64(fnrm.y)
+        let az = math.abs_f64(fnrm.z)
+
+        var tri_v: [3]geometry.Vertex = [v0, v1, v2]
+        var base = out.vertices.len as u32
+        loop k in 0..3 {
+            var vx = tri_v[k]
+            var factor = s
+            if face_depth > 0.0 {
+                let axis = if ay >= ax && ay >= az { 1 } else if ax >= az { 0 } else { 2 }
+                let depth = math.abs_f64(vx.position[axis] as f64)
+                if depth < face_depth { factor *= depth/face_depth }
+            }
+            let px = vx.position[0] as f64 * factor
+            let py = vx.position[1] as f64 * factor
+            let pz = vx.position[2] as f64 * factor
+            if ay >= ax && ay >= az {
+                vx.uv = [px as f32, pz as f32]
+            } else if ax >= ay && ax >= az {
+                vx.uv = [pz as f32, py as f32]
+            } else {
+                vx.uv = [px as f32, py as f32]
+            }
+            out.vertices.push(vx)
+        }
+        out.indices.push(base)
+        out.indices.push(base + 1)
+        out.indices.push(base + 2)
+    }
+
+    // Re-weld vertices that share position, normal, and newly projected UV
+    _ = meshopt.weld_vertices(&out, meshopt.WeldConfig {})
+    meshopt.generate_tangents(&out)
+    meshopt.recompute_aabb(&out)
+
+    mesh.vertices.free()
+    mesh.indices.free()
+    mesh.vertices = out.vertices
+    mesh.indices = out.indices
+    mesh.lo = out.lo
+    mesh.hi = out.hi
+}
+
+// Planar projection along each triangle's dominant normal.
+up fn box_project(mesh: *geometry.Mesh, scale: f64) { project_faces(mesh,scale,0.0) }
+
+// For origin-centered boxes with recesses, choose faces by position so the
+// same art extends into a bore. Pull UVs toward the center below face_depth.
+up fn recessed_box(mesh: *geometry.Mesh, scale: f64, face_depth: f64) {
+    project_faces(mesh,scale,face_depth)
+}
+
+// Cylindrical UV unwrapping around `axis_dir` through `center`.
+up fn cylindrical_project(mesh: *geometry.Mesh, center: v.Vec3, axis_dir: v.Vec3, scale_v: f64) {
+    if mesh.vertices.len == 0 || axis_dir.length() < 1e-8 { return }
+    let n = axis_dir.normalize()
+    let ref = if math.abs_f64(n.y) < 0.9 { v.vec3(0.0, 1.0, 0.0) } else { v.vec3(1.0, 0.0, 0.0) }
+    let u_ax = ref.cross(n).normalize()
+    let w_ax = n.cross(u_ax)
+    let sv = if scale_v > 1e-9 { scale_v } else { 1.0 }
+
+    loop i in 0..mesh.vertices.len {
+        let d = mesh.vertices.ptr[i].point().sub(center)
+        let x = d.dot(u_ax)
+        let z = d.dot(w_ax)
+        let y = d.dot(n)
+        let angle = atan2_f64(z, x)
+        let u_coord = angle * INV_TWO_PI + 0.5
+        mesh.vertices.ptr[i].uv = [u_coord as f32, (y * sv) as f32]
+    }
+    meshopt.generate_tangents(mesh)
+}
+
+// Spherical UV unwrapping around `center`.
+up fn spherical_project(mesh: *geometry.Mesh, center: v.Vec3) {
+    if mesh.vertices.len == 0 { return }
+    loop i in 0..mesh.vertices.len {
+        let d = mesh.vertices.ptr[i].point().sub(center)
+        let l = d.length()
+        if l < 1e-12 {
+            mesh.vertices.ptr[i].uv = [0.5 as f32, 0.5 as f32]
+            continue
+        }
+        let dir = d.scale(1.0 / l)
+        var cy = dir.y
+        if cy > 1.0 { cy = 1.0 }
+        if cy < -1.0 { cy = -1.0 }
+        let u_coord = atan2_f64(dir.z, dir.x) * INV_TWO_PI + 0.5
+        let v_coord = acos_f64(cy) * INV_PI
+        mesh.vertices.ptr[i].uv = [u_coord as f32, v_coord as f32]
+    }
+    meshopt.generate_tangents(mesh)
+}
+
+// ===========================================================================
+// Procedural Detailing Utilities
+// ===========================================================================
+
+// Duplicates `src` `count` times along `step_offset`, appending all copies into `dst`.
+up fn array_linear(dst: *geometry.Mesh, src: *geometry.Mesh, step_offset: v.Vec3, count: i64) {
+    if count <= 0 || src.vertices.len == 0 || src.indices.len == 0 { return }
+    loop c in 0..count {
+        let off = step_offset.scale(c as f64)
+        let base = dst.vertices.len as u32
+        loop i in 0..src.vertices.len {
+            var vx = src.vertices.ptr[i]
+            vx.position[0] = (vx.position[0] as f64 + off.x) as f32
+            vx.position[1] = (vx.position[1] as f64 + off.y) as f32
+            vx.position[2] = (vx.position[2] as f64 + off.z) as f32
+            dst.vertices.push(vx)
+        }
+        loop i in 0..src.indices.len {
+            dst.indices.push(base + src.indices.ptr[i])
+        }
+    }
+    meshopt.recompute_aabb(dst)
+}
+
+// Duplicates `src` `count` times radially around the Y axis through `center`.
+up fn array_radial_y(dst: *geometry.Mesh, src: *geometry.Mesh, center: v.Vec3, count: i64) {
+    if count <= 0 || src.vertices.len == 0 || src.indices.len == 0 { return }
+    let step = 6.2831853071795864769 / count as f64
+    loop c in 0..count {
+        let a = c as f64 * step
+        let ca = math.cos(a)
+        let sa = math.sin(a)
+        let base = dst.vertices.len as u32
+        loop i in 0..src.vertices.len {
+            var vx = src.vertices.ptr[i]
+            let rx = vx.position[0] as f64 - center.x
+            let ry = vx.position[1] as f64 - center.y
+            let rz = vx.position[2] as f64 - center.z
+            vx.position = [
+                (center.x + ca * rx + sa * rz) as f32,
+                (center.y + ry) as f32,
+                (center.z - sa * rx + ca * rz) as f32,
+            ]
+            let nx = vx.normal[0] as f64
+            let ny = vx.normal[1] as f64
+            let nz = vx.normal[2] as f64
+            vx.normal = [(ca * nx + sa * nz) as f32, ny as f32, (-sa * nx + ca * nz) as f32]
+            let tx = vx.tangent[0] as f64
+            let ty = vx.tangent[1] as f64
+            let tz = vx.tangent[2] as f64
+            vx.tangent = [(ca * tx + sa * tz) as f32, ty as f32, (-sa * tx + ca * tz) as f32, vx.tangent[3]]
+            dst.vertices.push(vx)
+        }
+        loop i in 0..src.indices.len {
+            dst.indices.push(base + src.indices.ptr[i])
+        }
+    }
+    meshopt.recompute_aabb(dst)
+}
+
+// Applies smooth multi-frequency trigonometric surface relief along vertex normals
+// and recomputes normals, tangents, and AABB.
+up fn displace_relief(mesh: *geometry.Mesh, amplitude: f64, frequency: f64) {
+    if mesh.vertices.len == 0 || amplitude == 0.0 { return }
+    loop i in 0..mesh.vertices.len {
+        var vx = &mesh.vertices.ptr[i]
+        let px = vx.position[0] as f64 * frequency
+        let py = vx.position[1] as f64 * frequency
+        let pz = vx.position[2] as f64 * frequency
+        let h = amplitude * (math.sin(px) * math.cos(py) * math.sin(pz))
+        vx.position[0] = (vx.position[0] as f64 + vx.normal[0] as f64 * h) as f32
+        vx.position[1] = (vx.position[1] as f64 + vx.normal[1] as f64 * h) as f32
+        vx.position[2] = (vx.position[2] as f64 + vx.normal[2] as f64 * h) as f32
+    }
+    meshopt.generate_normals(mesh, 60.0)
+    meshopt.generate_tangents(mesh)
+    meshopt.recompute_aabb(mesh)
+}
