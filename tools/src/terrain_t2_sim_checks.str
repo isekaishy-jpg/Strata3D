@@ -5,9 +5,9 @@
 //! - Decoupled LOD0 CollisionNeighborhood immune to 200m free-camera visual LOD shifts
 //! - Real kit.nav multi-layer over/under arch routing + tunnel block/reopen
 //! - Bounded 512m ChunkStreamer soak across 14+ chunk boundaries & hysteresis oscillation
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_world as tw
-use kit.strata3d.terrain_sim as ts
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.terrain_sim as ts
 use kit.math.linalg as v
 use kit.physics.pogo
 use kit.physics.world as pw

@@ -1,7 +1,7 @@
 //! Bake the static opaque batches once into a light-space height texture.
 // Sun rays have direction (-1.25,1,-0.82). Keep this transform in sync with tide.glsl.
-use kit.strata3d.geometry
-use kit.strata3d.material
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
 use std.math
 use kit.math.linalg as v
 

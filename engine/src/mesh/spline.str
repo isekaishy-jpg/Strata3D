@@ -1,0 +1,483 @@
+// Spline evaluation, rotation-minimizing frames, profile extrusion, sweeping,
+// and enhanced surface of revolution for Strata3D procedural modelling.
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.meshopt
+use kit.math.linalg as v
+use std.math
+use std.mem
+use std.vec
+
+let TWO_PI: f64 = 6.2831853071795864769
+
+up type CubicBezier = {
+    p0: v.Vec3,
+    p1: v.Vec3,
+    p2: v.Vec3,
+    p3: v.Vec3,
+}
+
+up fn CubicBezier.eval(self: *CubicBezier, t: f64) -> v.Vec3 {
+    let u = 1.0 - t
+    let uu = u * u
+    let tt = t * t
+    return self.p0.scale(uu * u).add(self.p1.scale(3.0 * uu * t)).add(self.p2.scale(3.0 * u * tt)).add(self.p3.scale(tt * t))
+}
+
+up fn CubicBezier.tangent(self: *CubicBezier, t: f64) -> v.Vec3 {
+    let u = 1.0 - t
+    let d = self.p1.sub(self.p0).scale(3.0 * u * u).add(self.p2.sub(self.p1).scale(6.0 * u * t)).add(self.p3.sub(self.p2).scale(3.0 * t * t))
+    let l = d.length()
+    return if l > 1e-12 { d.scale(1.0 / l) } else { v.vec3(1.0, 0.0, 0.0) }
+}
+
+up fn CubicBezier.sample(self: *CubicBezier, steps: i64) -> vec.Vec[v.Vec3] {
+    var out = vec.Vec.new[v.Vec3](&mem.heap)
+    let n = if steps < 1 { 1 } else { steps }
+    out.reserve(n + 1)
+    loop i in 0..(n + 1) {
+        out.push(self.eval(i as f64 / n as f64))
+    }
+    return out
+}
+
+// Uniform Catmull-Rom interpolation on four control points for t in [0, 1].
+up fn catmull_rom_point(p0: v.Vec3, p1: v.Vec3, p2: v.Vec3, p3: v.Vec3, t: f64) -> v.Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let a = p1.scale(2.0)
+    let b = p2.sub(p0).scale(t)
+    let c = p0.scale(2.0).sub(p1.scale(5.0)).add(p2.scale(4.0)).sub(p3).scale(t2)
+    let d = p1.scale(3.0).sub(p0).sub(p2.scale(3.0)).add(p3).scale(t3)
+    return a.add(b).add(c).add(d).scale(0.5)
+}
+
+fn clamp_idx(i: i64, n: i64, closed: bool) -> i64 {
+    if closed {
+        var r = i % n
+        if r < 0 { r += n }
+        return r
+    }
+    if i < 0 { return 0 }
+    if i >= n { return n - 1 }
+    return i
+}
+
+// Samples a Catmull-Rom spline passing through `ctrl` points.
+up fn catmull_rom_sample(ctrl: []v.Vec3, steps_per_seg: i64, closed: bool) -> vec.Vec[v.Vec3] {
+    var out = vec.Vec.new[v.Vec3](&mem.heap)
+    let n = ctrl.len
+    if n < 2 {
+        loop i in 0..n { out.push(ctrl[i]) }
+        return out
+    }
+    let steps = if steps_per_seg < 1 { 1 } else { steps_per_seg }
+    let segs = if closed { n } else { n - 1 }
+    out.reserve(segs * steps + 1)
+    loop s in 0..segs {
+        let p0 = ctrl[clamp_idx(s - 1, n, closed)]
+        let p1 = ctrl[clamp_idx(s, n, closed)]
+        let p2 = ctrl[clamp_idx(s + 1, n, closed)]
+        let p3 = ctrl[clamp_idx(s + 2, n, closed)]
+        loop k in 0..steps {
+            out.push(catmull_rom_point(p0, p1, p2, p3, k as f64 / steps as f64))
+        }
+    }
+    if !closed {
+        out.push(ctrl[n - 1])
+    }
+    return out
+}
+
+up fn polyline_length(pts: []v.Vec3, closed: bool) -> f64 {
+    if pts.len < 2 { return 0.0 }
+    var total = 0.0
+    loop i in 1..pts.len {
+        total += pts[i].sub(pts[i - 1]).length()
+    }
+    if closed {
+        total += pts[0].sub(pts[pts.len - 1]).length()
+    }
+    return total
+}
+
+// ===========================================================================
+// Rotation-Minimizing Frames (Parallel Transport / Bishop Frames)
+// ===========================================================================
+
+up type Frame = {
+    pos: v.Vec3,
+    tangent: v.Vec3,
+    right: v.Vec3,
+    binormal: v.Vec3,
+    dist: f64,
+}
+
+fn safe_norm(a: v.Vec3, fallback: v.Vec3) -> v.Vec3 {
+    let l = a.length()
+    return if l > 1e-12 { a.scale(1.0 / l) } else { fallback }
+}
+
+up fn compute_frames(path: []v.Vec3, closed: bool) -> vec.Vec[Frame] {
+    var out = vec.Vec.new[Frame](&mem.heap)
+    let n = path.len
+    if n < 2 { return out }
+    out.reserve(n)
+
+    // Initial tangent and orthogonal basis
+    let t0 = if closed {
+        safe_norm(path[1].sub(path[n - 1]), v.vec3(0.0, 0.0, 1.0))
+    } else {
+        safe_norm(path[1].sub(path[0]), v.vec3(0.0, 0.0, 1.0))
+    }
+    let ref = if math.abs_f64(t0.y) < 0.9 { v.vec3(0.0, 1.0, 0.0) } else { v.vec3(1.0, 0.0, 0.0) }
+    var right = safe_norm(ref.cross(t0), v.vec3(1.0, 0.0, 0.0))
+    var binorm = t0.cross(right)
+    out.push(Frame { pos: path[0], tangent: t0, right: right, binormal: binorm, dist: 0.0 })
+
+    var prev_t = t0
+    var dist = 0.0
+    loop i in 1..n {
+        dist += path[i].sub(path[i - 1]).length()
+        let ti = if i + 1 < n {
+            safe_norm(path[i + 1].sub(path[i - 1]), prev_t)
+        } else if closed {
+            safe_norm(path[0].sub(path[i - 1]), prev_t)
+        } else {
+            safe_norm(path[i].sub(path[i - 1]), prev_t)
+        }
+        // Double-reflection / parallel transport step to minimize frame twist
+        let axis = prev_t.cross(ti)
+        let al = axis.length()
+        if al > 1e-9 {
+            let k = axis.scale(1.0 / al)
+            var cos_a = prev_t.dot(ti)
+            if cos_a > 1.0 { cos_a = 1.0 }
+            if cos_a < -1.0 { cos_a = -1.0 }
+            let sin_a = math.sqrt(if 1.0 - cos_a * cos_a > 0.0 { 1.0 - cos_a * cos_a } else { 0.0 })
+            // Rodrigues rotation of `right` around `k` by angle (cos_a, sin_a)
+            right = right.scale(cos_a).add(k.cross(right).scale(sin_a)).add(k.scale(k.dot(right) * (1.0 - cos_a)))
+        }
+        // Re-orthonormalize
+        right = safe_norm(right.sub(ti.scale(ti.dot(right))), v.vec3(1.0, 0.0, 0.0))
+        binorm = ti.cross(right)
+        out.push(Frame { pos: path[i], tangent: ti, right: right, binormal: binorm, dist: dist })
+        prev_t = ti
+    }
+    return out
+}
+
+// ===========================================================================
+// 2D Ear-Clipping Triangulation (for concave/convex profile caps)
+// ===========================================================================
+
+fn cross2d(a: v.Vec2, b: v.Vec2, c: v.Vec2) -> f64 {
+    return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn point_in_tri2d(p: v.Vec2, a: v.Vec2, b: v.Vec2, c: v.Vec2) -> bool {
+    let c1 = cross2d(a, b, p)
+    let c2 = cross2d(b, c, p)
+    let c3 = cross2d(c, a, p)
+    return c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
+}
+
+// Returns CCW-ordered triangle index triples into `poly`.
+fn triangulate_poly2d(poly: []v.Vec2) -> vec.Vec[i64] {
+    var tris = vec.Vec.new[i64](&mem.heap)
+    let n = poly.len
+    if n < 3 { return tris }
+
+    // Signed area to ensure CCW working order
+    var area2 = 0.0
+    loop i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        area2 += a.x * b.y - b.x * a.y
+    }
+    var ring = vec.Vec.new[i64](&mem.heap)
+    defer ring.free()
+    if area2 >= 0.0 {
+        loop i in 0..n { ring.push(i) }
+    } else {
+        loop i in 0..n { ring.push(n - 1 - i) }
+    }
+
+    var guard: i64 = 0
+    let max_iter = n * n + 4
+    loop ring.len > 3 && guard < max_iter {
+        guard += 1
+        var clipped = false
+        let m = ring.len
+        loop i in 0..m {
+            let ip = ring.ptr[(i + m - 1) % m]
+            let ic = ring.ptr[i]
+            let inext = ring.ptr[(i + 1) % m]
+            let a = poly[ip]
+            let b = poly[ic]
+            let c = poly[inext]
+            if cross2d(a, b, c) <= 1e-10 { continue }
+            var inside = false
+            loop j in 0..m {
+                let idx = ring.ptr[j]
+                if idx == ip || idx == ic || idx == inext { continue }
+                if point_in_tri2d(poly[idx], a, b, c) {
+                    inside = true
+                    break
+                }
+            }
+            if !inside {
+                tris.push(ip)
+                tris.push(ic)
+                tris.push(inext)
+                // Remove i from ring
+                loop k in i..(m - 1) { ring.ptr[k] = ring.ptr[k + 1] }
+                ring.len -= 1
+                clipped = true
+                break
+            }
+        }
+        if !clipped { break }
+    }
+    if ring.len == 3 {
+        tris.push(ring.ptr[0])
+        tris.push(ring.ptr[1])
+        tris.push(ring.ptr[2])
+    }
+    return tris
+}
+
+// ===========================================================================
+// Profile Extrusion & Sweeping
+// ===========================================================================
+
+// Extrudes a closed 2D profile (XY plane) along Z from -depth*0.5 to +depth*0.5.
+// Supports arbitrary simple polygons (including concave shapes) via ear-clipping caps.
+up fn extrude_profile(mesh: *geometry.Mesh, profile: []v.Vec2, depth: f64, cap_ends: bool) {
+    let n = profile.len
+    if n < 3 || depth <= 0.0 { return }
+    let hz = depth * 0.5
+
+    // Determine winding so side normals always point outward
+    var area2 = 0.0
+    loop i in 0..n {
+        let a = profile[i]
+        let b = profile[(i + 1) % n]
+        area2 += a.x * b.y - b.x * a.y
+    }
+    let flip = area2 < 0.0
+
+    // Side walls (hard-edged per segment for crisp profiles)
+    var perim = 0.0
+    loop i in 0..n {
+        let i0 = if flip { n - 1 - i } else { i }
+        let i1 = if flip { n - 1 - ((i + 1) % n) } else { (i + 1) % n }
+        let p0 = profile[i0]
+        let p1 = profile[i1]
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let seg_len = math.sqrt(dx * dx + dy * dy)
+        if seg_len < 1e-10 { continue }
+        let nx = dy / seg_len
+        let ny = -dx / seg_len
+        let nrm = v.vec3(nx, ny, 0.0)
+        let tan = v.vec3(dx / seg_len, dy / seg_len, 0.0)
+
+        let v0 = mesh.add(v.vec3(p0.x, p0.y, -hz), nrm, tan, perim, 0.0)
+        let v1 = mesh.add(v.vec3(p1.x, p1.y, -hz), nrm, tan, perim + seg_len, 0.0)
+        let v2 = mesh.add(v.vec3(p1.x, p1.y, hz), nrm, tan, perim + seg_len, depth)
+        let v3 = mesh.add(v.vec3(p0.x, p0.y, hz), nrm, tan, perim, depth)
+        mesh.face(v0, v1, v2)
+        mesh.face(v0, v2, v3)
+        perim += seg_len
+    }
+
+    if cap_ends {
+        var cap_tris = triangulate_poly2d(profile)
+        defer cap_tris.free()
+        let base_front = mesh.vertices.len as u32
+        loop i in 0..n {
+            let p = profile[i]
+            _ = mesh.add(v.vec3(p.x, p.y, hz), v.vec3(0.0, 0.0, 1.0), v.vec3(1.0, 0.0, 0.0), p.x, p.y)
+        }
+        let base_back = mesh.vertices.len as u32
+        loop i in 0..n {
+            let p = profile[i]
+            _ = mesh.add(v.vec3(p.x, p.y, -hz), v.vec3(0.0, 0.0, -1.0), v.vec3(-1.0, 0.0, 0.0), -p.x, p.y)
+        }
+        loop t in 0..(cap_tris.len / 3) {
+            let a = cap_tris.ptr[3 * t] as u32
+            let b = cap_tris.ptr[3 * t + 1] as u32
+            let c = cap_tris.ptr[3 * t + 2] as u32
+            mesh.face(base_front + a, base_front + b, base_front + c)
+            mesh.face(base_back + a, base_back + c, base_back + b)
+        }
+    }
+}
+
+// Sweeps a closed 2D profile along a 3D path using rotation-minimizing frames.
+up fn sweep_profile(mesh: *geometry.Mesh, path: []v.Vec3, profile: []v.Vec2, closed_path: bool, cap_ends: bool) {
+    let pn = profile.len
+    if path.len < 2 || pn < 3 { return }
+    var frames = compute_frames(path, closed_path)
+    defer frames.free()
+    let fn_cnt = frames.len
+    if fn_cnt < 2 { return }
+
+    // Ensure CCW profile orientation
+    var area2 = 0.0
+    loop i in 0..pn {
+        let a = profile[i]
+        let b = profile[(i + 1) % pn]
+        area2 += a.x * b.y - b.x * a.y
+    }
+    let flip = area2 < 0.0
+
+    // Precompute profile perimeter U coordinates
+    var u_coords = vec.Vec.new[f64](&mem.heap)
+    defer u_coords.free()
+    var perim = 0.0
+    u_coords.push(0.0)
+    loop i in 0..pn {
+        let i0 = if flip { pn - 1 - i } else { i }
+        let i1 = if flip { pn - 1 - ((i + 1) % pn) } else { (i + 1) % pn }
+        let dx = profile[i1].x - profile[i0].x
+        let dy = profile[i1].y - profile[i0].y
+        perim += math.sqrt(dx * dx + dy * dy)
+        u_coords.push(perim)
+    }
+
+    let ring_stride = (pn + 1) as u32
+    let rings = if closed_path { fn_cnt + 1 } else { fn_cnt }
+    let base_v = mesh.vertices.len as u32
+
+    loop r in 0..rings {
+        let fi = if r < fn_cnt { r } else { 0 }
+        let fr = frames.ptr[fi]
+        let v_coord = if r < fn_cnt { fr.dist } else { polyline_length(path, true) }
+        loop j in 0..(pn + 1) {
+            let jj = j % pn
+            let idx = if flip { pn - 1 - jj } else { jj }
+            let idx_prev = if flip { pn - 1 - ((jj + pn - 1) % pn) } else { (jj + pn - 1) % pn }
+            let idx_next = if flip { pn - 1 - ((jj + 1) % pn) } else { (jj + 1) % pn }
+            let p2 = profile[idx]
+            let d1x = p2.x - profile[idx_prev].x
+            let d1y = p2.y - profile[idx_prev].y
+            let d2x = profile[idx_next].x - p2.x
+            let d2y = profile[idx_next].y - p2.y
+            let n2x = d1y + d2y
+            let n2y = -(d1x + d2x)
+            let nl = math.sqrt(n2x * n2x + n2y * n2y)
+            let nx = if nl > 1e-10 { n2x / nl } else { 1.0 }
+            let ny = if nl > 1e-10 { n2y / nl } else { 0.0 }
+
+            let world_p = fr.pos.add(fr.right.scale(p2.x)).add(fr.binormal.scale(p2.y))
+            let world_n = safe_norm(fr.right.scale(nx).add(fr.binormal.scale(ny)), fr.right)
+            _ = mesh.add(world_p, world_n, fr.tangent, u_coords.ptr[j], v_coord)
+        }
+        if r > 0 {
+            let cur = base_v + (r as u32) * ring_stride
+            let prev = cur - ring_stride
+            loop j in 0..pn {
+                let ju = j as u32
+                mesh.face(prev + ju, prev + ju + 1, cur + ju + 1)
+                mesh.face(prev + ju, cur + ju + 1, cur + ju)
+            }
+        }
+    }
+
+    // End caps for open paths
+    if !closed_path && cap_ends {
+        var cap_tris = triangulate_poly2d(profile)
+        defer cap_tris.free()
+        let f0 = frames.ptr[0]
+        let f1 = frames.ptr[fn_cnt - 1]
+        let b0 = mesh.vertices.len as u32
+        loop i in 0..pn {
+            let p2 = profile[i]
+            let wp = f0.pos.add(f0.right.scale(p2.x)).add(f0.binormal.scale(p2.y))
+            _ = mesh.add(wp, f0.tangent.scale(-1.0), f0.right.scale(-1.0), p2.x, p2.y)
+        }
+        let b1 = mesh.vertices.len as u32
+        loop i in 0..pn {
+            let p2 = profile[i]
+            let wp = f1.pos.add(f1.right.scale(p2.x)).add(f1.binormal.scale(p2.y))
+            _ = mesh.add(wp, f1.tangent, f1.right, p2.x, p2.y)
+        }
+        loop t in 0..(cap_tris.len / 3) {
+            let a = cap_tris.ptr[3 * t] as u32
+            let b = cap_tris.ptr[3 * t + 1] as u32
+            let c = cap_tris.ptr[3 * t + 2] as u32
+            mesh.face(b0 + a, b0 + c, b0 + b)
+            mesh.face(b1 + a, b1 + b, b1 + c)
+        }
+    }
+}
+
+// ===========================================================================
+// Improved Surface of Revolution (partial sweep, arc-length V, smooth/creased)
+// ===========================================================================
+
+// Revolves a 2D (radius, axial_height) profile around `axis_dir` by `angle_rad`
+// (use TWO_PI for a full 360-degree solid). Automatically recomputes normals with
+// `crease_angle_deg` so smooth curves stay silky while sharp rims stay crisp.
+up fn revolve(
+    mesh: *geometry.Mesh,
+    center: v.Vec3,
+    axis_dir: v.Vec3,
+    profile: []v.Vec2,
+    steps: i64,
+    angle_rad: f64,
+    crease_angle_deg: f64,
+) {
+    if steps < 3 || profile.len < 2 || axis_dir.length() < 1e-8 || angle_rad <= 0.0 { return }
+    let full = angle_rad >= TWO_PI - 1e-4
+    let sweep = if full { TWO_PI } else { angle_rad }
+    let n = axis_dir.normalize()
+    let ref = if math.abs_f64(n.y) < 0.9 { v.vec3(0.0, 1.0, 0.0) } else { v.vec3(1.0, 0.0, 0.0) }
+    let u = ref.cross(n).normalize()
+    let w = n.cross(u)
+
+    var v_len = 0.0
+    var temp = geometry.Mesh.new()
+    defer temp.destroy()
+
+    loop j in 1..profile.len {
+        let q0 = profile[j - 1]
+        let q1 = profile[j]
+        let dr = q1.x - q0.x
+        let dy = q1.y - q0.y
+        let seg = math.sqrt(dr * dr + dy * dy)
+        if seg < 1e-10 { continue }
+        let v0_c = v_len
+        let v1_c = v_len + seg
+        v_len = v1_c
+
+        loop k in 0..2 {
+            let q = if k == 0 { q0 } else { q1 }
+            let vc = if k == 0 { v0_c } else { v1_c }
+            loop i in 0..(steps + 1) {
+                let frac = i as f64 / steps as f64
+                let a = if full && i == steps { 0.0 } else { frac * sweep }
+                let radial = u.scale(math.cos(a)).add(w.scale(math.sin(a)))
+                let pos = center.add(n.scale(q.y)).add(radial.scale(q.x))
+                let norm = safe_norm(radial.scale(dy).sub(n.scale(dr)), radial)
+                let id = temp.add(pos, norm, n.cross(radial), frac, vc)
+                if k == 1 && i > 0 {
+                    let prev = id - (steps + 1) as u32
+                    if q0.x > 1e-9 { temp.face(prev - 1, prev, id) }
+                    if q1.x > 1e-9 { temp.face(prev - 1, id, id - 1) }
+                }
+            }
+        }
+    }
+
+    if crease_angle_deg > 0.0 {
+        meshopt.generate_normals(&temp, crease_angle_deg)
+    }
+    meshopt.generate_tangents(&temp)
+
+    let base = mesh.vertices.len as u32
+    loop i in 0..temp.vertices.len { mesh.vertices.push(temp.vertices.ptr[i]) }
+    loop i in 0..temp.indices.len { mesh.indices.push(base + temp.indices.ptr[i]) }
+    meshopt.recompute_aabb(mesh)
+}

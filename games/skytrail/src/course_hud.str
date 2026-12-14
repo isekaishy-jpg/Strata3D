@@ -1,45 +1,119 @@
-//! Skytrail's course HUD (gate progress over the flight), split from the engine's hud module.
-use kit.strata3d.canvas
+//! Skytrail's HUD: title, gate progress, prompts and the two HUD buttons, as kit.ui draw commands
+//! in canvas units on the shared label layer. Each label keeps its own slot.
+use kit.strata3d.ui.layer as layer
+use kit.ui.draw as ui
+use kit.ui.controls as ctl
+use kit.text.font
 use flight
-use kit.strata3d.hud
+use settings
 
-fn label(p: *canvas.Canvas, y: i32, size: i32, s: str, ink: u32) {
-    let x = (p.width - (s.len as i32 * 6 - 1) * size) / 2
-    hud.text(p, x + 1, y + 2, size, s, 0x302239)
-    hud.text(p, x, y, size, s, ink)
+let TITLE: i64 = 0
+let BIG: i64 = 1
+let SCORE: i64 = 2
+let ACTION: i64 = 3
+let HELP: i64 = 4
+let FLASH: i64 = 5
+let SETTINGS: i64 = 6
+let WARNING: i64 = 7
+let HINT: i64 = 8
+up let SLOTS: i64 = 9
+
+let SHADOW: u32 = 0x302239
+
+/// Where the canvas sits in the layer: origin and size in layer units.
+up type View = { x: i32 = 0, y: i32 = 0, width: i32 = 0, height: i32 = 0 }
+
+fn spec(size: f64, weight: i32) -> font.Spec { return font.Spec { size: size, weight: weight } }
+
+fn fill(l: *layer.Layer, v: View, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+    l.list.push_solid(ctl.rect(v.x + x, v.y + y, w, h), ui.color(rgb, 255))
 }
 
-up fn draw(p: *canvas.Canvas, g: *flight.Flight, hot: bool) {
-    let mid = p.width / 2
-    let h = p.height
-    let digits = "012345678"
-    p.fill_rect(17, 16, 21, 31, 0xff7948)
-    hud.text(p, 29, 19, 2, "SKYTRAIL", 0x322542)
-    hud.text(p, 28, 17, 2, "SKYTRAIL", 0xffefd1)
-    let x = p.width - 254
+// Measures and paints one label at a canvas position, optionally over a drop shadow.
+fn text(l: *layer.Layer, v: View, slot: i64, s: str, f: font.Spec, x: i32, y: i32, ink: u32, shadow: bool) -> bool {
+    if l.measure(slot, s, f) == null { return false }
+    if shadow && !l.paint(slot, v.x + x + 1, v.y + y + 2, SHADOW) { return false }
+    return l.paint(slot, v.x + x, v.y + y, ink)
+}
+
+// Centred horizontally on the canvas; `y` is the label's top.
+fn centered(l: *layer.Layer, v: View, slot: i64, s: str, f: font.Spec, y: i32, ink: u32, shadow: bool) -> bool {
+    let m = l.measure(slot, s, f)
+    if m == null { return false }
+    let x = (v.width - m.width as i32) / 2
+    if shadow && !l.paint(slot, v.x + x + 1, v.y + y + 2, SHADOW) { return false }
+    return l.paint(slot, v.x + x, v.y + y, ink)
+}
+
+// Vertically centred in a `top`..`top+h` band.
+fn middle(l: *layer.Layer, slot: i64, s: str, f: font.Spec, top: i32, h: i32) -> i32 {
+    let m = l.measure(slot, s, f)
+    if m == null { return top }
+    return top + (h - m.height as i32) / 2
+}
+
+fn play(l: *layer.Layer, v: View, hot: bool, stripe: bool) {
+    let b = settings.button(v.width, v.height, settings.PLAY)
+    fill(l, v, b.x, b.y, b.w, b.h, if hot { 0x54375e as u32 } else { 0x241e3b as u32 })
+    if stripe { fill(l, v, b.x, b.y, 4, b.h, 0xffb142) }
+}
+
+up fn draw(l: *layer.Layer, v: View, g: *flight.Flight, hot: bool) -> bool {
+    fill(l, v, 17, 16, 4, 15, 0xff7948)
+    let title = spec(19.0, 700)
+    if !text(l, v, TITLE, "Skytrail", title, 28, middle(l, TITLE, "Skytrail", title, 16, 15), 0xffefd1, true) { return false }
+    let x = v.width - 254
     loop i in 0..flight.TOTAL {
-        let left = x + i as i32 * 16
         var color: u32 = 0x554468
         if i < g.passed {
             color = if g.collected[i] { 0xffdc64 as u32 } else { 0xe77775 as u32 }
         } else if i == g.passed { color = 0xfff7de }
-        p.fill_rect(left, 20, left + 12, 26, color)
+        fill(l, v, x + i as i32 * 16, 20, 12, 6, color)
     }
+    let b = settings.button(v.width, v.height, settings.PLAY)
     if g.finished() {
-        label(p, 62, 4, "FLIGHT COMPLETE", 0xfff2cc)
-        hud.text(p, mid - 25, 103, 3, digits[g.score..(g.score+1)], 0x322542)
-        hud.text(p, mid - 7, 103, 3, "/8", 0x322542)
-        hud.text(p, mid - 26, 101, 3, digits[g.score..(g.score+1)], 0xffe75c)
-        hud.text(p, mid - 8, 101, 3, "/8", 0xffe75c)
-        p.fill_rect(mid - 115, h - 65, mid + 115, h - 32, if hot { 0x54375e as u32 } else { 0x241e3b as u32 })
-        label(p, h - 56, 2, "FLY AGAIN", 0xfff7da)
-    } else if !g.active {
-        let action = if g.pos.z > 0.0 { "RESUME   /   SPACE" } else { "FLY   /   SPACE" }
-        p.fill_rect(mid - 115, h - 65, mid + 115, h - 32, if hot { 0x54375e as u32 } else { 0x241e3b as u32 })
-        p.fill_rect(mid - 115, h - 65, mid - 111, h - 32, 0xffb142)
-        label(p, h - 56, 2, action, 0xffea9f)
-        label(p, h - 23, 1, "MOUSE OR WASD   /   LEFT ALT RELEASES MOUSE   /   F1 SETTINGS", 0xffffff)
-    } else if g.flash > 0.0 && g.passed > 0 {
-        if g.collected[g.passed - 1] { label(p, 48, 2, "PERFECT", 0xffec72) } else { label(p, 48, 2, "MISSED", 0xffc5ae) }
+        if !centered(l, v, BIG, "Flight complete", spec(34.0, 700), 52, 0xfff2cc, true) { return false }
+        // Two labels would share one baseline; one "n/8" string keeps the score a single run.
+        let score = ["0/8","1/8","2/8","3/8","4/8","5/8","6/8","7/8","8/8"]
+        if !centered(l, v, SCORE, score[g.score], spec(28.0, 700), 98, 0xffe75c, true) { return false }
+        play(l, v, hot, false)
+        let f = spec(18.0, 700)
+        return centered(l, v, ACTION, "Fly again", f, middle(l, ACTION, "Fly again", f, b.y, b.h), 0xfff7da, false)
     }
+    if !g.active {
+        let action = if g.pos.z > 0.0 { "Resume   /   Space" } else { "Fly   /   Space" }
+        play(l, v, hot, true)
+        let f = spec(17.0, 700)
+        if !centered(l, v, ACTION, action, f, middle(l, ACTION, action, f, b.y, b.h), 0xffea9f, false) { return false }
+        return centered(l, v, HELP, "Mouse or WASD   /   Left Alt releases the mouse   /   F1 settings",
+            spec(12.0, 400), v.height - 26, 0xffffff, true)
+    }
+    if g.flash > 0.0 && g.passed > 0 {
+        let hit = g.collected[g.passed - 1]
+        return centered(l, v, FLASH, if hit { "Perfect" } else { "Missed" }, spec(18.0, 700), 44,
+            if hit { 0xffec72 as u32 } else { 0xffc5ae as u32 }, true)
+    }
+    return true
+}
+
+/// The closed-state settings button, and the software fallback notice under it.
+up fn options(l: *layer.Layer, v: View, hot: bool, failed_gpu: bool) -> bool {
+    let b = settings.button(v.width, v.height, settings.OPTIONS)
+    fill(l, v, b.x, b.y, b.w, b.h, if hot { 0x534466 as u32 } else { 0x211e3a as u32 })
+    var i: i32 = 0
+    loop i < 3 {
+        let y = b.y + 8 + i*5
+        fill(l, v, b.x + 8, y, 17, 1, 0xffce88)
+        fill(l, v, b.x + 12 + (i%2)*6, y - 1, 3, 3, 0xffce88)
+        i += 1
+    }
+    let f = spec(12.0, 600)
+    if !text(l, v, SETTINGS, "Settings", f, b.x + 34, middle(l, SETTINGS, "Settings", f, b.y, b.h), 0xffefd1, false) { return false }
+    if !failed_gpu { return true }
+    return text(l, v, WARNING, "Vulkan unavailable   /   using software", spec(12.0, 600), 16, 43, 0xffe68c, true)
+}
+
+/// The mouse-grab hint in the lower left while flying.
+up fn hint(l: *layer.Layer, v: View, s: str) -> bool {
+    return text(l, v, HINT, s, spec(12.0, 600), 17, v.height - 24, 0xffefcd, true)
 }

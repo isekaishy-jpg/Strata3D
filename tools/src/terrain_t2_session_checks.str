@@ -3,9 +3,9 @@
 //! - Full Breakwater Reach route passing BOTH upper arch crown AND lower arch underpass at XZ=(0,16)
 //! - Shared TerrainSession real-input simulation (WASD, look+pitch clamp, jump/land, raycast edit/undo,
 //!   empty-sky edit no-op, non-repeating toggles, focus-loss input clear, Alt release / click recapture)
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_sim as ts
-use kit.strata3d.terrain_session as sess
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_sim as ts
+use kit.strata3d.terrain.terrain_session as sess
 use kit.math.linalg as v
 use std.math
 use std.mem

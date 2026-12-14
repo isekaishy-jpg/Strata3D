@@ -21,4 +21,4 @@ foreach ($source in "flat.vert", "flat.frag", "mesh.vert", "mesh.frag", "inciden
         Remove-Item -LiteralPath $file
     }
 }
-[IO.File]::WriteAllText((Join-Path $PSScriptRoot '../engine/src/shaders.str'), ($lines -join "`n") + "`n")
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot '../engine/src/gpu/shaders.str'), ($lines -join "`n") + "`n")

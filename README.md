@@ -93,7 +93,7 @@ Set `STRATA_HOME` to the Strata checkout (the folder containing `target/release/
 
 ## Using the engine in your own game
 
-The engine is the Strata kit `strata3d`. A game is a project of its own that depends on it:
+The engine is the Strata kit `strata3d`. A game is a project of its own that uses it from a checkout of this repository, as a dev dependency:
 
 ```toml
 # strata.toml
@@ -103,8 +103,8 @@ version = "0.1.0"
 entry = "src/main.str"
 kind = "gui"
 
-[dependencies]
-strata3d = "0.1.0"
+[dev-dependencies]
+strata3d = "../Strata3D/engine"   # the engine's folder, relative to this manifest
 ```
 
 Implement `host.Game` and hand it to the host, which owns the window, input, timing and presentation:
@@ -119,7 +119,7 @@ up fn main() -> i64 {
 }
 ```
 
-Install the engine into your kit store with `.\publish.ps1` before building the game. During engine development, `.\publish.ps1 -Replace` swaps a changed build of the same version. `build.ps1` does this automatically for the bundled games. Strata's upcoming development-dependency manifests will let a game use the engine's source directly, without this step.
+The game builds against the engine's sources as they are, so engine changes need no install step. A package with dev dependencies can't be installed or packed, so to ship a game, depend on a released engine instead: install it into your kit store with `.\publish.ps1`, and declare it under `[dependencies]` as `strata3d = "0.1.0"`.
 
 The [engine guide](engine/README.md) covers the host, rendering, the UI overlay, materials and lighting, and asset building. [Skytrail's source](games/skytrail/src) is a compact reference game.
 
@@ -134,7 +134,7 @@ The [engine guide](engine/README.md) covers the host, rendering, the UI overlay,
 | `build.ps1`, `publish.ps1` | Builds, runs, tests and publishes |
 | `terrain.ps1`, `jobs.ps1` | Terrain and job-runtime verification |
 
-The repository root is the engine's Strata workspace (`engine` and `tools`). Each game builds from its own folder against the published engine.
+The repository root is the engine's Strata workspace (`engine` and `tools`). Each game builds from its own folder and uses the engine folder as a dev dependency, with nothing to publish.
 
 ## Testing
 
@@ -152,4 +152,3 @@ The test suites run without a GPU. `gpu` needs a Vulkan device, and checks each 
 
 - **Shadows:** directional first, then spot lights, with the cost of shadow-map updates measured.
 - **Temporal rendering:** motion vectors and history, then temporally stable AO and indirect light, and temporal AA compared against MSAA.
-- **Development dependencies:** once Strata ships development-dependency manifests, games will use the engine's source directly, without publishing.

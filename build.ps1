@@ -21,9 +21,10 @@ if (!$compiler -and !$env:STRATA_HOME) {
 if (!$compiler) { throw "Set STRATA_HOME to a built Strata checkout or put strata.exe on PATH." }
 
 # Layout: the repository root is the engine workspace (engine/ = the kit "strata3d", tools/), and
-# every game under games/ is a project of its own that depends on the published engine kit. Game
-# actions publish the engine first (publish.ps1 -Replace), then run inside the game's folder, so
-# an engine edit reaches the game with no extra step. A game absent from the checkout is reported.
+# every game under games/ is a project of its own that uses the engine from its folder
+# ([dev-dependencies] strata3d = "../../engine"), so an engine edit reaches every game with nothing
+# to publish. Game actions run inside the game's folder. A game absent from the checkout is reported.
+# "publish" installs the engine into the kit store, for projects that depend on a released version.
 $root = $PSScriptRoot
 $profileDir = if ($DebugBuild) { "debug" } else { "release" }
 $dbg = @(); if ($DebugBuild) { $dbg = @("--debug") }
@@ -36,11 +37,9 @@ function Publish-Engine {
     powershell -ExecutionPolicy Bypass -File (Join-Path $root "publish.ps1") -Replace
     if ($LASTEXITCODE -ne 0) { throw "Publishing the engine failed." }
 }
-$script:published = $false
 function In-Game([string]$game, [scriptblock]$work) {
     $dir = Join-Path $root "games/$game"
     if (-not (Test-Path (Join-Path $dir "strata.toml"))) { throw "games/$game is not in this checkout." }
-    if (-not $script:published) { Publish-Engine; $script:published = $true }
     Push-Location $dir
     try { & $work } finally { Pop-Location }
 }
@@ -112,6 +111,8 @@ try {
                 if ($Action -eq "workshop-build" -and -not $DebugBuild) { Copy-Item -LiteralPath (Join-Path $root "build/release/Workshop.exe") -Destination (Join-Path $root "build/Workshop.exe") -Force }
             } elseif ($programs.ContainsKey($Action)) {
                 $p = $programs[$Action]
+                # Previews save screenshots under the game's docs folder, which is ignored and may not exist yet.
+                if ($Action -like "*preview") { New-Item -ItemType Directory -Force -Path (Join-Path $root "games/$($p[0])/docs") | Out-Null }
                 In-Game $p[0] { Invoke-Strata (@("run", "src/$($p[1])") + $dbg) }
             } else { throw "Unknown action $Action" }
         }

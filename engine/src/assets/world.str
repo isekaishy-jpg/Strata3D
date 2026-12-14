@@ -1,0 +1,690 @@
+//! Lightweight data-oriented scene and entity infrastructure for Strata3D.
+//! Independent of Vulkan. Uses generational entity handles, intrusive hierarchy
+//! links (zero per-entity heap allocations), dirty transform propagation with
+//! reused scratch memory, mesh/material-override/light/camera components, and
+//! reusable scene prefabs.
+
+use kit.strata3d.core.material
+use kit.strata3d.mesh.meshopt
+use kit.math.linalg as v
+use std.math
+use std.mem
+use std.vec
+
+up type Entity = {
+    index: u32 = 0,
+    generation: u32 = 0,
+}
+
+up let INVALID_ENTITY: Entity = Entity { index: 0, generation: 0 }
+
+up fn entity_eq(a: Entity, b: Entity) -> bool {
+    return a.index == b.index && a.generation == b.generation
+}
+
+up type Transform = {
+    position: v.Vec3 = v.Vec3 {},
+    // Unit quaternion (x, y, z, w)
+    rotation: [4]f64 = [0.0, 0.0, 0.0, 1.0],
+    scale: v.Vec3 = v.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+}
+
+up type LightKind: u8 = | Directional = 0 | Point = 1 | Spot = 2
+
+up type LightComponent = {
+    kind: LightKind = LightKind.Point,
+    color: v.Vec3 = v.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+    intensity: f64 = 1.0,
+    radius: f64 = 6.0,
+    inner_cos: f64 = 0.92,
+    outer_cos: f64 = 0.78,
+}
+
+up type CameraComponent = {
+    focal: f64 = 1.2,
+    near: f64 = 0.15,
+    far: f64 = 250.0,
+    primary: bool = false,
+}
+
+up type MeshComponent = {
+    asset_id: u32 = 0,
+    part_index: i32 = 0,
+    has_override: bool = false,
+    material_override: material.Surface = material.Surface {},
+    local_bounds: meshopt.Bounds = meshopt.Bounds {},
+}
+
+up type EntitySlot = {
+    alive: bool = false,
+    generation: u32 = 1,
+    active: bool = true,
+    visible: bool = true,
+    dirty: bool = true,
+    name: [32]u8 = [0; 32],
+    name_len: u8 = 0,
+
+    // Intrusive hierarchy links (-1 = none)
+    parent: i32 = -1,
+    first_child: i32 = -1,
+    next_sibling: i32 = -1,
+    prev_sibling: i32 = -1,
+
+    local: Transform = Transform {},
+    // Column-major 4x4 world matrix
+    world: [16]f64 = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ],
+    world_bounds: meshopt.Bounds = meshopt.Bounds {},
+
+    has_mesh: bool = false,
+    mesh: MeshComponent = MeshComponent {},
+    has_light: bool = false,
+    light: LightComponent = LightComponent {},
+    has_camera: bool = false,
+    camera: CameraComponent = CameraComponent {},
+}
+
+up type World = {
+    slots: vec.Vec[EntitySlot],
+    free_list: vec.Vec[u32],
+    // Pre-allocated scratch stack for zero-allocation dirty propagation & traversal
+    scratch: vec.Vec[i32],
+    alive_count: i64 = 0,
+}
+
+up type PrefabNode = {
+    parent_idx: i32 = -1,
+    name: [32]u8 = [0; 32],
+    name_len: u8 = 0,
+    local: Transform = Transform {},
+    active: bool = true,
+    visible: bool = true,
+    has_mesh: bool = false,
+    mesh: MeshComponent = MeshComponent {},
+    has_light: bool = false,
+    light: LightComponent = LightComponent {},
+    has_camera: bool = false,
+    camera: CameraComponent = CameraComponent {},
+}
+
+up type Prefab = {
+    nodes: vec.Vec[PrefabNode],
+}
+
+// ===========================================================================
+// Quaternion & Matrix Math
+// ===========================================================================
+
+up fn identity_mat4() -> [16]f64 {
+    return [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+up fn quat_identity() -> [4]f64 {
+    return [0.0, 0.0, 0.0, 1.0]
+}
+
+up fn quat_normalize(q: [4]f64) -> [4]f64 {
+    let l = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+    if l < 1e-12 { return quat_identity() }
+    let inv = 1.0 / l
+    return [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+up fn quat_from_axis_angle(axis: v.Vec3, radians: f64) -> [4]f64 {
+    let l = axis.length()
+    if l < 1e-12 { return quat_identity() }
+    let a = axis.scale(1.0 / l)
+    let half = radians * 0.5
+    let s = math.sin(half)
+    let c = math.cos(half)
+    return [a.x * s, a.y * s, a.z * s, c]
+}
+
+up fn quat_mul(a: [4]f64, b: [4]f64) -> [4]f64 {
+    return quat_normalize([
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ])
+}
+
+/// Yaw (Y) then Pitch (X) then Roll (Z), matching Strata3D (+X right, +Y up, +Z forward).
+up fn quat_from_euler(pitch: f64, yaw: f64, roll: f64) -> [4]f64 {
+    let qy = quat_from_axis_angle(v.vec3(0.0, 1.0, 0.0), yaw)
+    let qx = quat_from_axis_angle(v.vec3(1.0, 0.0, 0.0), pitch)
+    let qz = quat_from_axis_angle(v.vec3(0.0, 0.0, 1.0), roll)
+    return quat_mul(quat_mul(qy, qx), qz)
+}
+
+up fn transform_to_mat4(t: Transform) -> [16]f64 {
+    let q = quat_normalize(t.rotation)
+    let x = q[0]
+    let y = q[1]
+    let z = q[2]
+    let w = q[3]
+    let xx = x * x
+    let yy = y * y
+    let zz = z * z
+    let xy = x * y
+    let xz = x * z
+    let yz = y * z
+    let wx = w * x
+    let wy = w * y
+    let wz = w * z
+
+    return [
+        (1.0 - 2.0 * (yy + zz)) * t.scale.x,
+        (2.0 * (xy + wz)) * t.scale.x,
+        (2.0 * (xz - wy)) * t.scale.x,
+        0.0,
+
+        (2.0 * (xy - wz)) * t.scale.y,
+        (1.0 - 2.0 * (xx + zz)) * t.scale.y,
+        (2.0 * (yz + wx)) * t.scale.y,
+        0.0,
+
+        (2.0 * (xz + wy)) * t.scale.z,
+        (2.0 * (yz - wx)) * t.scale.z,
+        (1.0 - 2.0 * (xx + yy)) * t.scale.z,
+        0.0,
+
+        t.position.x, t.position.y, t.position.z, 1.0,
+    ]
+}
+
+up fn mat4_mul(a: [16]f64, b: [16]f64) -> [16]f64 {
+    var out: [16]f64 = [0.0; 16]
+    loop col in 0..4 {
+        loop row in 0..4 {
+            var sum = 0.0
+            loop k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k]
+            }
+            out[col * 4 + row] = sum
+        }
+    }
+    return out
+}
+
+up fn mat4_point(m: [16]f64, p: v.Vec3) -> v.Vec3 {
+    return v.vec3(
+        m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+        m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+        m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+    )
+}
+
+/// Converts a column-major 4x4 world matrix into the 3 row-major affine rows of `material.Instance`.
+up fn mat4_to_instance(m: [16]f64, surf: material.Surface) -> material.Instance {
+    return material.Instance {
+        x: [m[0] as f32, m[4] as f32, m[8] as f32, m[12] as f32],
+        y: [m[1] as f32, m[5] as f32, m[9] as f32, m[13] as f32],
+        z: [m[2] as f32, m[6] as f32, m[10] as f32, m[14] as f32],
+        surface: surf,
+    }
+}
+
+/// Exact world-space AABB and bounding sphere of a local `meshopt.Bounds` transformed by `m`.
+up fn transform_bounds(b: meshopt.Bounds, m: [16]f64) -> meshopt.Bounds {
+    let lc = b.center
+    let le = b.extents
+    let wc = mat4_point(m, lc)
+    let wx = math.abs_f64(m[0]) * le.x + math.abs_f64(m[4]) * le.y + math.abs_f64(m[8]) * le.z
+    let wy = math.abs_f64(m[1]) * le.x + math.abs_f64(m[5]) * le.y + math.abs_f64(m[9]) * le.z
+    let wz = math.abs_f64(m[2]) * le.x + math.abs_f64(m[6]) * le.y + math.abs_f64(m[10]) * le.z
+    let ext = v.vec3(wx, wy, wz)
+    let sx = math.sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2])
+    let sy = math.sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6])
+    let sz = math.sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10])
+    var max_s = sx
+    if sy > max_s { max_s = sy }
+    if sz > max_s { max_s = sz }
+    return meshopt.Bounds {
+        lo: wc.sub(ext),
+        hi: wc.add(ext),
+        center: wc,
+        extents: ext,
+        sphere: meshopt.Sphere {
+            center: mat4_point(m, b.sphere.center),
+            radius: b.sphere.radius * max_s,
+        },
+    }
+}
+
+fn set_inline_name(dst: *[32]u8, dst_len: *u8, name: str) {
+    let n = if name.len > 32 { 32 } else { name.len }
+    loop i in 0..32 { dst.*[i] = if i < n { name[i] } else { 0 as u8 } }
+    dst_len.* = n as u8
+}
+
+// ===========================================================================
+// World Lifecycle & Entity Operations
+// ===========================================================================
+
+up fn World.new() -> World {
+    var scratch = vec.Vec.new[i32](&mem.heap)
+    scratch.reserve(128)
+    return World {
+        slots: vec.Vec.new[EntitySlot](&mem.heap),
+        free_list: vec.Vec.new[u32](&mem.heap),
+        scratch: scratch,
+        alive_count: 0,
+    }
+}
+
+up fn World.destroy(w: *World) {
+    w.slots.free()
+    w.free_list.free()
+    w.scratch.free()
+    w.alive_count = 0
+}
+
+up fn World.clear(w: *World) {
+    w.slots.len = 0
+    w.free_list.len = 0
+    w.scratch.len = 0
+    w.alive_count = 0
+}
+
+up fn World.alive(w: *World, e: Entity) -> bool {
+    if e.generation == 0 { return false }
+    let idx = e.index as i64
+    if idx < 0 || idx >= w.slots.len { return false }
+    let s = &w.slots.ptr[idx]
+    return s.alive && s.generation == e.generation
+}
+
+up fn World.slot_of(w: *World, e: Entity) -> ?*EntitySlot {
+    if !w.alive(e) { return null }
+    return &w.slots.ptr[e.index as i64]
+}
+
+up fn World.entity_at(w: *World, idx: i32) -> Entity {
+    if idx < 0 || (idx as i64) >= w.slots.len { return INVALID_ENTITY }
+    let s = &w.slots.ptr[idx as i64]
+    if !s.alive { return INVALID_ENTITY }
+    return Entity { index: idx as u32, generation: s.generation }
+}
+
+up fn World.spawn(w: *World, name: str) -> Entity {
+    var idx: u32 = 0
+    var gen: u32 = 1
+    if w.free_list.len > 0 {
+        idx = w.free_list.ptr[w.free_list.len - 1]
+        w.free_list.len -= 1
+        gen = w.slots.ptr[idx as i64].generation
+        w.slots.ptr[idx as i64] = EntitySlot { alive: true, generation: gen }
+    } else {
+        idx = w.slots.len as u32
+        w.slots.push(EntitySlot { alive: true, generation: 1 })
+    }
+    let s = &w.slots.ptr[idx as i64]
+    set_inline_name(&s.name, &s.name_len, name)
+    w.alive_count += 1
+    return Entity { index: idx, generation: gen }
+}
+
+fn unlink_from_parent(w: *World, idx: i32) {
+    let s = &w.slots.ptr[idx as i64]
+    let p = s.parent
+    if p < 0 { return }
+    let prev = s.prev_sibling
+    let next = s.next_sibling
+    if prev >= 0 {
+        w.slots.ptr[prev as i64].next_sibling = next
+    } else {
+        w.slots.ptr[p as i64].first_child = next
+    }
+    if next >= 0 {
+        w.slots.ptr[next as i64].prev_sibling = prev
+    }
+    s.parent = -1
+    s.prev_sibling = -1
+    s.next_sibling = -1
+}
+
+fn mark_subtree_dirty(w: *World, root_idx: i32) {
+    w.scratch.len = 0
+    w.scratch.push(root_idx)
+    loop w.scratch.len > 0 {
+        let cur = w.scratch.ptr[w.scratch.len - 1]
+        w.scratch.len -= 1
+        let s = &w.slots.ptr[cur as i64]
+        s.dirty = true
+        var ch = s.first_child
+        loop ch >= 0 {
+            if !w.slots.ptr[ch as i64].dirty {
+                w.scratch.push(ch)
+            }
+            ch = w.slots.ptr[ch as i64].next_sibling
+        }
+    }
+}
+
+/// Sets `child`'s parent to `parent` (pass `INVALID_ENTITY` to detach to root).
+/// Rejects self-parenting and hierarchy cycles.
+up fn World.set_parent(w: *World, child: Entity, parent: Entity) -> bool {
+    if !w.alive(child) { return false }
+    let cidx = child.index as i32
+    if parent.generation == 0 {
+        unlink_from_parent(w, cidx)
+        mark_subtree_dirty(w, cidx)
+        return true
+    }
+    if !w.alive(parent) { return false }
+    let pidx = parent.index as i32
+    if cidx == pidx { return false }
+    // Cycle detection: walk up from `parent` to verify `child` is not an ancestor
+    var anc = pidx
+    var guard: i64 = 0
+    loop anc >= 0 && guard <= w.slots.len {
+        if anc == cidx { return false }
+        anc = w.slots.ptr[anc as i64].parent
+        guard += 1
+    }
+    if w.slots.ptr[cidx as i64].parent == pidx { return true }
+    unlink_from_parent(w, cidx)
+    let first = w.slots.ptr[pidx as i64].first_child
+    w.slots.ptr[cidx as i64].parent = pidx
+    w.slots.ptr[cidx as i64].next_sibling = first
+    w.slots.ptr[cidx as i64].prev_sibling = -1
+    if first >= 0 {
+        w.slots.ptr[first as i64].prev_sibling = cidx
+    }
+    w.slots.ptr[pidx as i64].first_child = cidx
+    mark_subtree_dirty(w, cidx)
+    return true
+}
+
+/// Destroys `e` and all its descendants, bumping generations so stale handles fail `alive()`.
+up fn World.destroy_entity(w: *World, e: Entity) -> bool {
+    if !w.alive(e) { return false }
+    let root = e.index as i32
+    unlink_from_parent(w, root)
+
+    w.scratch.len = 0
+    w.scratch.push(root)
+    loop w.scratch.len > 0 {
+        let cur = w.scratch.ptr[w.scratch.len - 1]
+        w.scratch.len -= 1
+        let s = &w.slots.ptr[cur as i64]
+        if !s.alive { continue }
+        var ch = s.first_child
+        loop ch >= 0 {
+            let next = w.slots.ptr[ch as i64].next_sibling
+            w.scratch.push(ch)
+            ch = next
+        }
+        s.alive = false
+        s.parent = -1
+        s.first_child = -1
+        s.next_sibling = -1
+        s.prev_sibling = -1
+        s.generation = s.generation +% (1 as u32)
+        if s.generation == 0 { s.generation = 1 }
+        w.free_list.push(cur as u32)
+        w.alive_count -= 1
+    }
+    return true
+}
+
+up fn World.set_transform(w: *World, e: Entity, t: Transform) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.local = t
+    mark_subtree_dirty(w, e.index as i32)
+    return true
+}
+
+up fn World.set_position(w: *World, e: Entity, pos: v.Vec3) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.local.position = pos
+    mark_subtree_dirty(w, e.index as i32)
+    return true
+}
+
+up fn World.set_rotation(w: *World, e: Entity, rot: [4]f64) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.local.rotation = quat_normalize(rot)
+    mark_subtree_dirty(w, e.index as i32)
+    return true
+}
+
+up fn World.set_scale(w: *World, e: Entity, sc: v.Vec3) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.local.scale = sc
+    mark_subtree_dirty(w, e.index as i32)
+    return true
+}
+
+up fn World.set_mesh(w: *World, e: Entity, m: MeshComponent) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.has_mesh = true
+    s.mesh = m
+    s.dirty = true
+    return true
+}
+
+up fn World.set_material_override(w: *World, e: Entity, surf: material.Surface) -> bool {
+    let s = w.slot_of(e)
+    if s == null || !s.has_mesh { return false }
+    s.mesh.has_override = true
+    s.mesh.material_override = surf
+    return true
+}
+
+up fn World.set_light(w: *World, e: Entity, l: LightComponent) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.has_light = true
+    s.light = l
+    return true
+}
+
+up fn World.set_camera(w: *World, e: Entity, c: CameraComponent) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.has_camera = true
+    s.camera = c
+    return true
+}
+
+up fn World.set_visible(w: *World, e: Entity, vis: bool) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.visible = vis
+    return true
+}
+
+up fn World.set_active(w: *World, e: Entity, act: bool) -> bool {
+    let s = w.slot_of(e)
+    if s == null { return false }
+    s.active = act
+    return true
+}
+
+/// Propagates all dirty local transforms to world matrices and world bounds.
+/// Zero heap allocations per frame. Returns the number of entities updated.
+up fn World.update_transforms(w: *World) -> i64 {
+    var updated: i64 = 0
+    // Traverse from every root down; only recompute dirty subtrees.
+    w.scratch.len = 0
+    loop i in 0..w.slots.len {
+        let s = &w.slots.ptr[i]
+        if s.alive && s.parent < 0 {
+            w.scratch.push(i as i32)
+        }
+    }
+    loop w.scratch.len > 0 {
+        let idx = w.scratch.ptr[w.scratch.len - 1]
+        w.scratch.len -= 1
+        let s = &w.slots.ptr[idx as i64]
+        if s.dirty {
+            let lm = transform_to_mat4(s.local)
+            if s.parent >= 0 {
+                s.world = mat4_mul(w.slots.ptr[s.parent as i64].world, lm)
+            } else {
+                s.world = lm
+            }
+            if s.has_mesh {
+                s.world_bounds = transform_bounds(s.mesh.local_bounds, s.world)
+            }
+            s.dirty = false
+            updated += 1
+        }
+        var ch = s.first_child
+        loop ch >= 0 {
+            w.scratch.push(ch)
+            ch = w.slots.ptr[ch as i64].next_sibling
+        }
+    }
+    return updated
+}
+
+up fn World.effectively_active(w: *World, e: Entity) -> bool {
+    if !w.alive(e) { return false }
+    var cur = e.index as i32
+    var guard: i64 = 0
+    loop cur >= 0 && guard <= w.slots.len {
+        if !w.slots.ptr[cur as i64].active { return false }
+        cur = w.slots.ptr[cur as i64].parent
+        guard += 1
+    }
+    return true
+}
+
+up fn World.effectively_visible(w: *World, e: Entity) -> bool {
+    if !w.alive(e) { return false }
+    var cur = e.index as i32
+    var guard: i64 = 0
+    loop cur >= 0 && guard <= w.slots.len {
+        let s = &w.slots.ptr[cur as i64]
+        if !s.active || !s.visible { return false }
+        cur = s.parent
+        guard += 1
+    }
+    return true
+}
+
+/// Zero-allocation structural `std.iter.Iterator[Entity]` over direct children of an entity.
+up type ChildIter = {
+    world: *World,
+    next_idx: i32,
+}
+
+up fn ChildIter.next(it: *ChildIter) -> ?Entity {
+    if it.next_idx < 0 || (it.next_idx as i64) >= it.world.slots.len { return null }
+    let idx = it.next_idx
+    let s = &it.world.slots.ptr[idx as i64]
+    it.next_idx = s.next_sibling
+    if !s.alive { return null }
+    return Entity { index: idx as u32, generation: s.generation }
+}
+
+/// Returns a zero-allocation iterator over the direct children of `e` (`loop c in w.children(e)`).
+up fn World.children(w: *World, e: Entity) -> ChildIter {
+    let s = w.slot_of(e)
+    let first: i32 = if s != null { s.first_child } else { -1 }
+    return ChildIter { world: w, next_idx: first }
+}
+
+up fn World.world_position(w: *World, e: Entity) -> v.Vec3 {
+    let s = w.slot_of(e)
+    if s == null { return v.Vec3 {} }
+    return v.vec3(s.world[12], s.world[13], s.world[14])
+}
+
+up fn World.world_forward(w: *World, e: Entity) -> v.Vec3 {
+    let s = w.slot_of(e)
+    if s == null { return v.vec3(0.0, 0.0, 1.0) }
+    let d = v.vec3(s.world[8], s.world[9], s.world[10])
+    let l = d.length()
+    return if l > 1e-12 { d.scale(1.0 / l) } else { v.vec3(0.0, 0.0, 1.0) }
+}
+
+// ===========================================================================
+// Reusable Scene Prefabs
+// ===========================================================================
+
+up fn Prefab.new() -> Prefab {
+    return Prefab { nodes: vec.Vec.new[PrefabNode](&mem.heap) }
+}
+
+up fn Prefab.destroy(p: *Prefab) {
+    p.nodes.free()
+}
+
+up fn Prefab.add_node(p: *Prefab, parent_idx: i32, name: str, local: Transform) -> i32 {
+    var node = PrefabNode { parent_idx: parent_idx, local: local }
+    set_inline_name(&node.name, &node.name_len, name)
+    let id = p.nodes.len as i32
+    p.nodes.push(node)
+    return id
+}
+
+/// Instantiates all nodes of `prefab` into `w` under `parent` with `root_transform` applied to root nodes.
+/// Returns the first spawned root entity (or `INVALID_ENTITY` if empty).
+up fn World.instantiate(w: *World, prefab: *Prefab, parent: Entity, root_transform: Transform) -> Entity {
+    if prefab.nodes.len == 0 { return INVALID_ENTITY }
+    var spawned = vec.Vec.new[Entity](&mem.heap)
+    defer spawned.free()
+    spawned.reserve(prefab.nodes.len)
+
+    var first_root = INVALID_ENTITY
+    loop i in 0..prefab.nodes.len {
+        let pn = &prefab.nodes.ptr[i]
+        let name_s = if pn.name_len > 0 { pn.name[0..(pn.name_len as i64)] } else { "" }
+        let e = w.spawn(name_s)
+        spawned.push(e)
+        let s = &w.slots.ptr[e.index as i64]
+        s.active = pn.active
+        s.visible = pn.visible
+        s.local = pn.local
+        s.has_mesh = pn.has_mesh
+        s.mesh = pn.mesh
+        s.has_light = pn.has_light
+        s.light = pn.light
+        s.has_camera = pn.has_camera
+        s.camera = pn.camera
+        s.dirty = true
+    }
+
+    loop i in 0..prefab.nodes.len {
+        let pn = &prefab.nodes.ptr[i]
+        let e = spawned.ptr[i]
+        if pn.parent_idx >= 0 && (pn.parent_idx as i64) < spawned.len {
+            _ = w.set_parent(e, spawned.ptr[pn.parent_idx as i64])
+        } else {
+            if first_root.generation == 0 { first_root = e }
+            // Compose root_transform with prefab root's local transform
+            let s = &w.slots.ptr[e.index as i64]
+            s.local = Transform {
+                position: root_transform.position.add(s.local.position),
+                rotation: quat_mul(root_transform.rotation, s.local.rotation),
+                scale: v.vec3(
+                    root_transform.scale.x * s.local.scale.x,
+                    root_transform.scale.y * s.local.scale.y,
+                    root_transform.scale.z * s.local.scale.z,
+                ),
+            }
+            if parent.generation != 0 {
+                _ = w.set_parent(e, parent)
+            }
+        }
+    }
+    return first_root
+}

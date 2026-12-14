@@ -1,9 +1,9 @@
 //! Milestones 03 & 04 checks: Hermite QEF + bisection extraction of closed sphere, sharp box,
 //! hollow bore, fractional cell offset, independent topology audit (0 open / 0 nonmanifold edges),
 //! Lipschitz-safe macro-block pruning savings vs unpruned parity, and unknown-Lipschitz safety.
-use kit.strata3d.geometry
-use kit.strata3d.sdf_field as sf
-use kit.strata3d.sdf_extract as se
+use kit.strata3d.core.geometry
+use kit.strata3d.terrain.sdf_field as sf
+use kit.strata3d.terrain.sdf_extract as se
 use kit.math.linalg as v
 use std.mem
 

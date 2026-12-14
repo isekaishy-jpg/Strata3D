@@ -1,9 +1,9 @@
 //! Milestones 01 & 02 checks: composable field recipe, Lipschitz propagation under anisotropic
 //! scaling, explicit cut-face provenance, sdf.Volume & solid.Shape adapters, and 120 Hz
 //! mechanical clearance verification (both valid pocket AND intentionally undersized failure!).
-use kit.strata3d.sdf_field as sf
-use kit.strata3d.sdf
-use kit.strata3d.solid
+use kit.strata3d.terrain.sdf_field as sf
+use kit.strata3d.mesh.sdf
+use kit.strata3d.mesh.solid
 use kit.math.linalg as v
 use std.math
 use std.mem

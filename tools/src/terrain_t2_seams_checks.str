@@ -1,11 +1,11 @@
 //! Terrain 2 — Section 3 & Section 7 seam, unequal-LOD stitching, order-independence,
 //! and multi-material submesh verification suite.
-use kit.strata3d.geometry
-use kit.strata3d.sdf_field as sf
-use kit.strata3d.sdf_extract as se
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_world as tw
-use kit.strata3d.terrain_sim as ts
+use kit.strata3d.core.geometry
+use kit.strata3d.terrain.sdf_field as sf
+use kit.strata3d.terrain.sdf_extract as se
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.terrain_sim as ts
 use kit.jobs.pool as jp
 use kit.math.linalg as v
 use std.math

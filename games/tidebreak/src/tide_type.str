@@ -1,5 +1,5 @@
 //! The same packed curves drive the display and the depth-tested station names.
-use kit.strata3d.outlines
+use kit.strata3d.ui.outlines
 use kit.text.label
 use kit.text.font
 use kit.text.slug

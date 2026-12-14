@@ -1,15 +1,16 @@
 //! Two instanced unit meshes, a coastline mesh and one baked sun map.
-use kit.strata3d.material
-use kit.strata3d.geometry
-use kit.strata3d.vulkan
-use kit.strata3d.texture
+use kit.strata3d.ui.gpu as sgpu
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.core.texture
 use kit.math.linalg as v
 use std.math
 use std.vec
 use std.mem
 use tide_shadow
-use kit.strata3d.outlines
-use kit.strata3d.overlay
+use kit.strata3d.ui.outlines
+use kit.strata3d.gpu.overlay
 use kit.ui.draw as ui
 
 up let TAU = 6.283185307179586
@@ -156,7 +157,7 @@ up fn Art.sign(a: *Art,c: u32,x: f64,y: f64,z: f64,size: f64,s: str) {
     loop i in 0..s.len {
         let glyph = a.book.find((7200 as u64+s[i] as u64) as ui.ImageId)
         if glyph == null { pen += 0.4*width continue }
-        overlay.world_shape(&a.lettering,glyph,v.vec3(pen,y-em*0.35,z),
+        sgpu.world_shape(&a.lettering,glyph,v.vec3(pen,y-em*0.35,z),
             v.vec3(width,0.0,0.0),v.vec3(0.0,-em,0.0),c | 0xff000000)
         pen += (glyph.info.advance_x as f64+0.035)*width
     }
@@ -208,6 +209,6 @@ up fn Art.begin_frame(a: *Art) {
 up fn Art.submit(a: *Art,g: *vulkan.Gpu) -> bool {
     var ridge = [material.Instance { surface:material.Surface { base_color:[0.065,0.117,0.14],specular_roughness:0.95,maps:a.maps } }]
     let sent = g.enqueue(a.ridge,ridge[0..1]) && g.enqueue(a.cube,a.boxes.ptr[0..a.boxes.len]) && g.enqueue(a.pipe,a.tubes.ptr[0..a.tubes.len])
-    let signs = g.world_outlines(&a.book,a.lettering.ptr[0..a.lettering.len])
+    let signs = sgpu.world_outlines(g,&a.book,a.lettering.ptr[0..a.lettering.len])
     return sent && signs
 }

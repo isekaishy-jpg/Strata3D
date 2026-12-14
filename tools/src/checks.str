@@ -1,37 +1,37 @@
-use kit.strata3d.render
-use kit.strata3d.geometry
-use kit.strata3d.clearance
-use kit.strata3d.meshopt
-use kit.strata3d.simplify
-use kit.strata3d.lod
-use kit.strata3d.asset
-use kit.strata3d.atlas
-use kit.strata3d.cache
-use kit.strata3d.gltf
-use kit.strata3d.spline
-use kit.strata3d.uv
+use kit.strata3d.render.render
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.clearance
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.mesh.simplify
+use kit.strata3d.mesh.lod
+use kit.strata3d.assets.asset
+use kit.strata3d.mesh.atlas
+use kit.strata3d.assets.cache
+use kit.strata3d.assets.gltf
+use kit.strata3d.mesh.spline
+use kit.strata3d.mesh.uv
 use std.fs
 use std.math
 use std.mem
 use std.vec
-use kit.strata3d.solid
-use kit.strata3d.model
-use kit.strata3d.sdf
-use kit.strata3d.material
-use kit.strata3d.texture
-use kit.strata3d.texasset
-use kit.strata3d.world
-use kit.strata3d.sceneio
-use kit.strata3d.spatial
-use kit.strata3d.physics
+use kit.strata3d.mesh.solid
+use kit.strata3d.mesh.model
+use kit.strata3d.mesh.sdf
+use kit.strata3d.core.material
+use kit.strata3d.core.texture
+use kit.strata3d.assets.texasset
+use kit.strata3d.assets.world
+use kit.strata3d.assets.sceneio
+use kit.strata3d.physics.spatial
+use kit.strata3d.physics.physics
 use kit.physics.world as pworld
 use kit.physics.pogo
 use kit.media.png
-use kit.strata3d.lighting
+use kit.strata3d.core.lighting
 use kit.math.linalg as v
-use kit.strata3d.clock
-use kit.strata3d.camera as cam_motion
-use kit.strata3d.host
+use kit.strata3d.core.clock
+use kit.strata3d.core.camera as cam_motion
+use kit.strata3d.render.host
 use kit.window.run
 
 // Compile-time GPU ABI layout invariants (CPU <-> GLSL std430 / vertex input).

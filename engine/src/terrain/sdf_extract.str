@@ -1,0 +1,900 @@
+//! Milestones 03 & 04 — High-quality Dual Contouring / Surface Nets extraction with
+//! bounded root refinement, regularized QEF sharp-corner solver, conservative macro-block
+//! empty-space pruning (Lipschitz-safe), and an independent mesh topology auditor.
+//!
+//! Pure Strata, explicit scratch/budget limits, zero global mutable state.
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.sdf
+use kit.strata3d.terrain.sdf_field as sf
+use kit.math.linalg as v
+use std.math
+use std.mem
+use std.vec
+
+up type ExtractConfig = {
+    origin: v.Vec3 = v.Vec3 {},
+    cell_size: f64 = 0.5,
+    nx: i64 = 16,
+    ny: i64 = 16,
+    nz: i64 = 16,
+    // Optional canonical emission bounds (in cell indices) so ghost cells are sampled for
+    // neighbor continuity without emitting duplicate quads across chunk seams!
+    emit_x0: i64 = 0,
+    emit_x1: i64 = -1, // <0 defaults to nx
+    emit_z0: i64 = 0,
+    emit_z1: i64 = -1, // <0 defaults to nz
+    // Optional world-ownership mode for tiled extraction (see `OwnerMap`). When set, `emit_*`
+    // ranges are ignored and every quad is emitted by exactly one tile under one global rule.
+    owners: ?*OwnerMap = null,
+    // Optional per-lattice-column sampling band (see `ColumnBand`)
+    band: ?*ColumnBand = null,
+    lipschitz: f64 = 1.0,       // >0 enables safe macro-block pruning; 0.0 = unknown (no pruning!)
+    use_hermite: bool = true,   // true = regularized QEF + bisection; false = fast centroid
+    refine_steps: i64 = 3,      // bounded bisection steps along sign-changing edges
+    enable_pruning: bool = true,
+    max_evals: i64 = 2000000,   // hard sample budget
+}
+
+/// Per-cell-column ownership for tiled terrain extraction (`nx * nz` entries, row-major by z).
+///
+/// `keys[c]` names the tile that contains cell column `c`; `vol[c]` is nonzero when that tile is
+/// meshed volumetrically. Columns in heightfield tiles are not dual-contoured: every cell in such
+/// a column collapses onto the column's lower lattice node `(x_i, z_k)`, which is exactly where
+/// the heightfield tile places its own vertex. A quad around lattice edge `e` is emitted by the
+/// tile of the column at `e`'s lower xz node when that tile is volumetric; otherwise by the first
+/// volumetric column among `(i-1,k)`, `(i,k-1)`, `(i-1,k-1)` that touches `e`. Quads whose cells
+/// are all heightfield belong to the heightfield tiles. Every tile evaluates the same rule, so
+/// shared seam vertices and faces agree without exchanging data.
+up type OwnerMap = {
+    keys: vec.Vec[i64],
+    vol: vec.Vec[u8],
+    self_key: i64 = 0,
+}
+
+up fn OwnerMap.destroy(o: *OwnerMap) {
+    o.keys.free()
+    o.vol.free()
+}
+
+/// Returns the owning tile key for an edge whose lower xz node is column `(ix, iz)`, or -1 when
+/// every touching column is heightfield. `use_xm`/`use_zm` say whether the edge's quad touches
+/// the `ix - 1` / `iz - 1` columns.
+fn edge_owner(o: *OwnerMap, nx: i64, ix: i64, iz: i64, use_xm: bool, use_zm: bool) -> i64 {
+    let c = iz * nx + ix
+    if o.vol.ptr[c] != 0 { return o.keys.ptr[c] }
+    if use_xm && o.vol.ptr[c - 1] != 0 { return o.keys.ptr[c - 1] }
+    if use_zm && o.vol.ptr[c - nx] != 0 { return o.keys.ptr[c - nx] }
+    if use_xm && use_zm && o.vol.ptr[c - nx - 1] != 0 { return o.keys.ptr[c - nx - 1] }
+    return -1
+}
+
+/// Emits quad `(c0, c1, c2, c3)` (reversed when `flip`), dropping triangles made degenerate by
+/// collapsed heightfield cells. A quad that collapses onto two opposite corners has no area and
+/// emits nothing (emitting both halves would create a back-to-back fin).
+fn emit_quad(m: *geometry.Mesh, c0: u32, c1: u32, c2: u32, c3: u32, flip: bool) -> i64 {
+    if c0 == c2 || c1 == c3 { return 0 }
+    var n: i64 = 0
+    if c0 != c1 && c1 != c2 {
+        if flip { m.face(c0, c2, c1) } else { m.face(c0, c1, c2) }
+        n += 1
+    }
+    if c2 != c3 && c3 != c0 {
+        if flip { m.face(c0, c3, c2) } else { m.face(c0, c2, c3) }
+        n += 1
+    }
+    return n
+}
+
+/// Inclusive lattice-node y range `[lo[c], hi[c]]` per lattice column `c = iz * (nx + 1) + ix`
+/// outside which the caller guarantees the field's sign: negative below, positive above, with no
+/// sign change on any lattice edge that leaves the band. Nodes outside are not evaluated.
+/// Bands must be a function of world data only, so tiles agree on shared lattice nodes.
+up type ColumnBand = {
+    lo: vec.Vec[i32],
+    hi: vec.Vec[i32],
+}
+
+up fn ColumnBand.destroy(b: *ColumnBand) {
+    b.lo.free()
+    b.hi.free()
+}
+
+up type ExtractStats = {
+    succeeded: bool = true,
+    budget_exhausted: bool = false,
+    distance_evals: i64 = 0,
+    pruned_blocks: i64 = 0,
+    total_blocks: i64 = 0,
+    surface_cells: i64 = 0,
+    qef_fallbacks: i64 = 0,
+    tri_count: i64 = 0,
+}
+
+type Qef = {
+    ax: v.Vec3 = v.Vec3 {}, ay: v.Vec3 = v.Vec3 {}, az: v.Vec3 = v.Vec3 {},
+    rhs: v.Vec3 = v.Vec3 {},
+}
+
+fn Qef.add(q: *Qef, p: v.Vec3, n: v.Vec3) {
+    q.ax = q.ax.add(n.scale(n.x))
+    q.ay = q.ay.add(n.scale(n.y))
+    q.az = q.az.add(n.scale(n.z))
+    q.rhs = q.rhs.add(n.scale(n.dot(p)))
+}
+
+fn Qef.solve(q: *Qef, centroid: v.Vec3, fallback_out: *bool) -> v.Vec3 {
+    let reg = 0.015
+    var a0 = q.ax; var a1 = q.ay; var a2 = q.az
+    a0.x += reg; a1.y += reg; a2.z += reg
+    let b = q.rhs.add(centroid.scale(reg))
+    let c = a1.cross(a2)
+    let det = a0.dot(c)
+    if !sf.is_finite(det) || math.abs_f64(det) < 1e-8 {
+        fallback_out.* = true
+        return centroid
+    }
+    let p = v.vec3(c.dot(b), a2.cross(a0).dot(b), a0.cross(a1).dot(b)).scale(1.0 / det)
+    if !sf.is_finite_v3(p) || p.x < -0.05 || p.y < -0.05 || p.z < -0.05 || p.x > 1.05 || p.y > 1.05 || p.z > 1.05 {
+        fallback_out.* = true
+        return centroid
+    }
+    fallback_out.* = false
+    return v.vec3(math.clamp_f64(p.x, 0.0, 1.0), math.clamp_f64(p.y, 0.0, 1.0), math.clamp_f64(p.z, 0.0, 1.0))
+}
+
+/// Normalized field gradient from a 4-tap tetrahedral stencil (same accuracy order as 6-tap
+/// central differences, two fewer evaluations).
+fn sample_grad(vol: sdf.Volume, p: v.Vec3, e: f64, evals: *i64) -> v.Vec3 {
+    // Taps sit at distance `e` from `p` (not e*sqrt(3)), matching the reach of central differences:
+    // a wider stencil straddles sub-cell features such as thin tunnel roofs and skews the QEF.
+    let t = e * 0.5773502691896258
+    let a = vol.distance(p.add(v.vec3(t, -t, -t)))
+    let b = vol.distance(p.add(v.vec3(-t, -t, t)))
+    let c = vol.distance(p.add(v.vec3(-t, t, -t)))
+    let d = vol.distance(p.add(v.vec3(t, t, t)))
+    evals.* += 4
+    let g = v.vec3(a - b - c + d, -a - b + c + d, -a + b - c + d)
+    let l = g.length()
+    if !sf.is_finite(l) || l <= 1e-12 { return v.vec3(0.0, 1.0, 0.0) }
+    return g.scale(1.0 / l)
+}
+
+/// Bounded bisection refinement along sign-changing edge `[pa, pb]` (da <= 0 != db <= 0).
+fn refine_crossing(vol: sdf.Volume, pa: v.Vec3, pb: v.Vec3, da_in: f64, db_in: f64, steps: i64, evals: *i64) -> f64 {
+    var t0 = 0.0; var t1 = 1.0
+    var d0 = da_in; var d1 = db_in
+    let in0 = d0 <= 0.0
+    // Start with linear bracket
+    var tm = if math.abs_f64(d0 - d1) > 1e-12 { math.clamp_f64(d0 / (d0 - d1), 0.0, 1.0) } else { 0.5 }
+    loop _ in 0..steps {
+        let pm = pa.lerp(pb, tm)
+        let dm = vol.distance(pm)
+        evals.* += 1
+        if !sf.is_finite(dm) { break }
+        if (dm <= 0.0) == in0 { t0 = tm; d0 = dm } else { t1 = tm; d1 = dm }
+        tm = 0.5 * (t0 + t1)
+    }
+    return tm
+}
+
+fn triplanar_uv(p: v.Vec3, n: v.Vec3) -> [2]f64 {
+    let ax = math.abs_f64(n.x); let ay = math.abs_f64(n.y); let az = math.abs_f64(n.z)
+    if ay >= ax && ay >= az { return [p.x * 0.25, p.z * 0.25] }
+    if ax >= az { return [p.z * 0.25, p.y * 0.25] }
+    return [p.x * 0.25, p.y * 0.25]
+}
+
+fn make_tangent(n: v.Vec3) -> v.Vec3 {
+    let up_ref = if math.abs_f64(n.y) < 0.9 { v.vec3(0.0, 1.0, 0.0) } else { v.vec3(1.0, 0.0, 0.0) }
+    return up_ref.cross(n).normalize()
+}
+
+/// Cell corner `c` has local offset `(c & 1, (c >> 1) & 1, (c >> 2) & 1)`. Cell edges are
+/// numbered 0..3 along X (offset `(e & 1, e >> 1)` in y,z), 4..7 along Y (offset in x,z) and
+/// 8..11 along Z (offset in x,y).
+fn edge_corner_a(e: i64) -> i64 {
+    if e < 4 { return ((e & 1) << 1) | ((e >> 1) << 2) }
+    if e < 8 { let k = e - 4; return (k & 1) | ((k >> 1) << 2) }
+    let k = e - 8
+    return (k & 1) | ((k >> 1) << 1)
+}
+
+fn edge_corner_b(e: i64) -> i64 {
+    let a = edge_corner_a(e)
+    if e < 4 { return a | 1 }
+    if e < 8 { return a | 2 }
+    return a | 4
+}
+
+fn uf_find(par: *[12]i64, e: i64) -> i64 {
+    var x = e
+    loop par.*[x] != x { x = par.*[x] }
+    return x
+}
+
+fn uf_union(par: *[12]i64, a: i64, b: i64) {
+    let ra = uf_find(par, a)
+    let rb = uf_find(par, b)
+    if ra != rb { par.*[rb] = ra }
+}
+
+/// Groups a cell's sign-changing edges into surface patches. Edges are joined when the surface
+/// connects them across a cell face. A face with four crossings is resolved by the asymptotic
+/// decider, which depends only on that face's corner values, so both cells sharing the face
+/// make the same choice. One vertex per patch keeps the dual mesh manifold where a single vertex
+/// per cell would pinch two sheets together.
+fn group_patches(cv: *[8]f64, par: *[12]i64) {
+    let face_c = [[0 as i64, 2, 6, 4], [1 as i64, 3, 7, 5], [0 as i64, 1, 5, 4], [2 as i64, 3, 7, 6], [0 as i64, 1, 3, 2], [4 as i64, 5, 7, 6]]
+    let face_e = [[4 as i64, 10, 6, 8], [5 as i64, 11, 7, 9], [0 as i64, 9, 2, 8], [1 as i64, 11, 3, 10], [0 as i64, 5, 1, 4], [2 as i64, 7, 3, 6]]
+    loop e in 0..12 { par.*[e] = e }
+    loop f in 0..6 {
+        var ins = [false; 4]
+        loop k in 0..4 { ins[k] = cv.*[face_c[f][k]] <= 0.0 }
+        var crossing: i64 = 0
+        var first: i64 = -1
+        loop k in 0..4 {
+            if ins[k] != ins[(k + 1) % 4] {
+                crossing += 1
+                if first < 0 { first = face_e[f][k] } else if crossing == 2 { uf_union(par, first, face_e[f][k]) }
+            }
+        }
+        if crossing != 4 { continue }
+        // Ambiguous face: corners alternate. Inside corners are connected when the bilinear
+        // saddle is inside, i.e. when the product of inside values >= product of outside values.
+        let a = cv.*[face_c[f][0]]; let b = cv.*[face_c[f][1]]
+        let c = cv.*[face_c[f][2]]; let d = cv.*[face_c[f][3]]
+        let inside_connected = if ins[0] { a * c >= b * d } else { b * d >= a * c }
+        // Isolated corners: the pair NOT connected through the face. Each isolated corner k
+        // joins its two incident face edges (k - 1) and k.
+        let iso0 = if ins[0] == inside_connected { 1 as i64 } else { 0 as i64 }
+        loop m in 0..2 {
+            let k = iso0 + 2 * m
+            uf_union(par, face_e[f][(k + 3) % 4], face_e[f][k])
+        }
+    }
+}
+
+fn cell_edge_vid(cell_rec: *vec.Vec[i32], edge_vid: *vec.Vec[i32], cell: i64, e: i64) -> i32 {
+    let r = cell_rec.ptr[cell]
+    if r < 0 { return -1 }
+    return edge_vid.ptr[(r as i64) * 12 + e]
+}
+
+/// Ownership-mode emission (see `OwnerMap`): visits every sign-changing lattice edge whose four
+/// cells lie inside the sampled block and emits its quad only when this tile owns it.
+fn emit_owned(
+    om: *OwnerMap, cfg: ExtractConfig,
+    vals: *vec.Vec[f64], sampled: *vec.Vec[u8], cell_vid: *vec.Vec[i32], edge_vid: *vec.Vec[i32],
+    out_mesh: *geometry.Mesh,
+) -> i64 {
+    let nx = cfg.nx; let ny = cfg.ny; let nz = cfg.nz
+    let vx = nx + 1; let vy = ny + 1
+    var tris: i64 = 0
+    // X-aligned edges: lower node column (ix, iz); quad cells (ix, iy-1..iy, iz-1..iz)
+    loop iz in 1..nz {
+        loop iy in 1..ny {
+            loop ix in 0..nx {
+                let v0 = (iz * vy + iy) * vx + ix
+                let v1 = v0 + 1
+                if sampled.ptr[v0] == 0 || sampled.ptr[v1] == 0 { continue }
+                let in0 = vals.ptr[v0] <= 0.0
+                if in0 == (vals.ptr[v1] <= 0.0) { continue }
+                if edge_owner(om, nx, ix, iz, false, true) != om.self_key { continue }
+                let c0 = cell_edge_vid(cell_vid, edge_vid, ((iz - 1) * ny + (iy - 1)) * nx + ix, 3)
+                let c1 = cell_edge_vid(cell_vid, edge_vid, ((iz - 1) * ny + iy) * nx + ix, 2)
+                let c2 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + iy) * nx + ix, 0)
+                let c3 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + (iy - 1)) * nx + ix, 1)
+                if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 { continue }
+                tris += emit_quad(out_mesh, c0 as u32, c1 as u32, c2 as u32, c3 as u32, !in0)
+            }
+        }
+    }
+    // Y-aligned edges: node column (ix, iz); quad cells (ix-1..ix, iy, iz-1..iz)
+    loop iz in 1..nz {
+        loop iy in 0..ny {
+            loop ix in 1..nx {
+                let v0 = (iz * vy + iy) * vx + ix
+                let v1 = (iz * vy + (iy + 1)) * vx + ix
+                if sampled.ptr[v0] == 0 || sampled.ptr[v1] == 0 { continue }
+                let in0 = vals.ptr[v0] <= 0.0
+                if in0 == (vals.ptr[v1] <= 0.0) { continue }
+                if edge_owner(om, nx, ix, iz, true, true) != om.self_key { continue }
+                let c0 = cell_edge_vid(cell_vid, edge_vid, ((iz - 1) * ny + iy) * nx + (ix - 1), 7)
+                let c1 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + iy) * nx + (ix - 1), 5)
+                let c2 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + iy) * nx + ix, 4)
+                let c3 = cell_edge_vid(cell_vid, edge_vid, ((iz - 1) * ny + iy) * nx + ix, 6)
+                if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 { continue }
+                tris += emit_quad(out_mesh, c0 as u32, c1 as u32, c2 as u32, c3 as u32, !in0)
+            }
+        }
+    }
+    // Z-aligned edges: lower node column (ix, iz); quad cells (ix-1..ix, iy-1..iy, iz)
+    loop iz in 0..nz {
+        loop iy in 1..ny {
+            loop ix in 1..nx {
+                let v0 = (iz * vy + iy) * vx + ix
+                let v1 = ((iz + 1) * vy + iy) * vx + ix
+                if sampled.ptr[v0] == 0 || sampled.ptr[v1] == 0 { continue }
+                let in0 = vals.ptr[v0] <= 0.0
+                if in0 == (vals.ptr[v1] <= 0.0) { continue }
+                if edge_owner(om, nx, ix, iz, true, false) != om.self_key { continue }
+                let c0 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + (iy - 1)) * nx + (ix - 1), 11)
+                let c1 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + (iy - 1)) * nx + ix, 10)
+                let c2 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + iy) * nx + ix, 8)
+                let c3 = cell_edge_vid(cell_vid, edge_vid, (iz * ny + iy) * nx + (ix - 1), 9)
+                if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 { continue }
+                tris += emit_quad(out_mesh, c0 as u32, c1 as u32, c2 as u32, c3 as u32, !in0)
+            }
+        }
+    }
+    return tris
+}
+
+/// Extracts an indexed mesh from `vol` over `[origin, origin + (nx, ny, nz) * cell_size]`
+/// into `out_mesh`, using Lipschitz-safe 4x4x4 macro-block empty-space pruning, cached
+/// lattice evaluations, bounded root refinement, and regularized QEF vertex placement.
+up fn extract_volume(alloc: mem.Allocator, vol: sdf.Volume, cfg: ExtractConfig, out_mesh: *geometry.Mesh) -> ExtractStats {
+    var st = ExtractStats { succeeded: true }
+    if cfg.nx <= 0 || cfg.ny <= 0 || cfg.nz <= 0 || !sf.is_finite(cfg.cell_size) || cfg.cell_size <= 1e-6 {
+        st.succeeded = false; return st
+    }
+
+    let vx = cfg.nx + 1; let vy = cfg.ny + 1; let vz = cfg.nz + 1
+    let v_total = vx * vy * vz
+    let c_total = cfg.nx * cfg.ny * cfg.nz
+
+    // Flat cached lattice values (`sampled` tag avoids duplicate evaluations at shared corners!)
+    var vals = vec.Vec.new[f64](alloc); defer vals.free()
+    var sampled = vec.Vec.new[u8](alloc); defer sampled.free()
+    var cell_vid = vec.Vec.new[i32](alloc); defer cell_vid.free()
+    loop _ in 0..v_total { vals.push(0.0); sampled.push(0) }
+    var edge_vid = vec.Vec.new[i32](alloc); defer edge_vid.free() // 12 vertex ids per surface cell
+    loop _ in 0..c_total { cell_vid.push(-1) }
+    // Ownership mode: one shared vertex per heightfield column (cells collapse onto its node)
+    let om = cfg.owners
+    let band = cfg.band
+    if band != null {
+        if band.lo.len != vx * vz || band.hi.len != vx * vz { st.succeeded = false; return st }
+    }
+    var node_vid = vec.Vec.new[i32](alloc); defer node_vid.free()
+    if om != null {
+        if om.keys.len != cfg.nx * cfg.nz || om.vol.len != cfg.nx * cfg.nz {
+            st.succeeded = false; return st
+        }
+        loop _ in 0..(cfg.nx * cfg.nz) { node_vid.push(-1) }
+    }
+
+    let h = cfg.cell_size
+    let bsz: i64 = 4
+    let bx_n = (cfg.nx + bsz - 1) / bsz
+    let by_n = (cfg.ny + bsz - 1) / bsz
+    let bz_n = (cfg.nz + bsz - 1) / bsz
+    let can_prune = cfg.enable_pruning && cfg.lipschitz > 0.0 && sf.is_finite(cfg.lipschitz)
+
+    // 1. Macro-block sparse pass: prune empty/interior blocks safely using Lipschitz bound!
+    loop bz in 0..bz_n {
+        loop by in 0..by_n {
+            loop bx in 0..bx_n {
+                st.total_blocks += 1
+                let x0 = bx * bsz; let x1 = if x0 + bsz < cfg.nx { x0 + bsz } else { cfg.nx }
+                let y0 = by * bsz; let y1 = if y0 + bsz < cfg.ny { y0 + bsz } else { cfg.ny }
+                let z0 = bz * bsz; let z1 = if z0 + bsz < cfg.nz { z0 + bsz } else { cfg.nz }
+
+                if can_prune {
+                    let cx = cfg.origin.x + ((x0 + x1) as f64) * 0.5 * h
+                    let cy = cfg.origin.y + ((y0 + y1) as f64) * 0.5 * h
+                    let cz = cfg.origin.z + ((z0 + z1) as f64) * 0.5 * h
+                    let d_ctr = vol.distance(v.vec3(cx, cy, cz))
+                    st.distance_evals += 1
+                    let hx = ((x1 - x0) as f64) * 0.5 * h
+                    let hy = ((y1 - y0) as f64) * 0.5 * h
+                    let hz = ((z1 - z0) as f64) * 0.5 * h
+                    let half_diag = math.sqrt(hx * hx + hy * hy + hz * hz) * cfg.lipschitz + 1e-4
+                    if sf.is_finite(d_ctr) && math.abs_f64(d_ctr) > half_diag {
+                        st.pruned_blocks += 1
+                        continue
+                    }
+                }
+
+                // Sample all lattice corners in this active macro-block (cached!)
+                loop iz in z0..(z1 + 1) {
+                    loop iy in y0..(y1 + 1) {
+                        loop ix in x0..(x1 + 1) {
+                            let vi = (iz * vy + iy) * vx + ix
+                            if sampled.ptr[vi] == 0 && band != null {
+                                let bc = iz * vx + ix
+                                let blo = band.lo.ptr[bc] as i64
+                                let bhi = band.hi.ptr[bc] as i64
+                                if iy < blo {
+                                    vals.ptr[vi] = -((blo - iy) as f64) * h
+                                    sampled.ptr[vi] = 1
+                                } else if iy > bhi {
+                                    vals.ptr[vi] = ((iy - bhi) as f64) * h
+                                    sampled.ptr[vi] = 1
+                                }
+                            }
+                            if sampled.ptr[vi] == 0 {
+                                if st.distance_evals >= cfg.max_evals {
+                                    st.budget_exhausted = true; st.succeeded = false; return st
+                                }
+                                let wp = v.vec3(cfg.origin.x + (ix as f64) * h, cfg.origin.y + (iy as f64) * h, cfg.origin.z + (iz as f64) * h)
+                                vals.ptr[vi] = vol.distance(wp)
+                                sampled.ptr[vi] = 1
+                                st.distance_evals += 1
+                            }
+                        }
+                    }
+                }
+
+                // Process cells in this active macro-block
+                loop iz in z0..z1 {
+                    loop iy in y0..y1 {
+                        loop ix in x0..x1 {
+                            var cv = [0.0; 8]
+                            var mask: u32 = 0
+                            loop c in 0..8 {
+                                let cx_i = ix + (c & 1)
+                                let cy_i = iy + ((c >> 1) & 1)
+                                let cz_i = iz + ((c >> 2) & 1)
+                                let d = vals.ptr[(cz_i * vy + cy_i) * vx + cx_i]
+                                cv[c] = d
+                                if d <= 0.0 { mask = mask | (1 << (c as u32)) }
+                            }
+                            if mask == 0 || mask == 255 { continue }
+                            if st.distance_evals >= cfg.max_evals {
+                                st.budget_exhausted = true; st.succeeded = false; return st
+                            }
+
+                            st.surface_cells += 1
+                            let cell_orig = v.vec3(cfg.origin.x + (ix as f64) * h, cfg.origin.y + (iy as f64) * h, cfg.origin.z + (iz as f64) * h)
+                            if om != null {
+                                let col = iz * cfg.nx + ix
+                                if om.vol.ptr[col] == 0 {
+                                    if node_vid.ptr[col] < 0 {
+                                        // Height of the column's single crossing on its vertical node edge
+                                        // (callers that know the exact height may re-pin it afterwards).
+                                        var ny_p = cell_orig.y + 0.5 * h
+                                        loop jy in 0..cfg.ny {
+                                            let a = (iz * vy + jy) * vx + ix
+                                            let b = a + vx
+                                            if sampled.ptr[a] == 0 || sampled.ptr[b] == 0 { continue }
+                                            if (vals.ptr[a] <= 0.0) != (vals.ptr[b] <= 0.0) {
+                                                let da = vals.ptr[a]; let db = vals.ptr[b]
+                                                let t = if math.abs_f64(da - db) > 1e-12 { math.clamp_f64(da / (da - db), 0.0, 1.0) } else { 0.5 }
+                                                ny_p = cfg.origin.y + ((jy as f64) + t) * h
+                                                break
+                                            }
+                                        }
+                                        let np = v.vec3(cell_orig.x, ny_p, cell_orig.z)
+                                        let nn = sample_grad(vol, np, h * 0.25, &st.distance_evals)
+                                        let nuv = triplanar_uv(np, nn)
+                                        node_vid.ptr[col] = out_mesh.add(np, nn, make_tangent(nn), nuv[0], nuv[1]) as i32
+                                    }
+                                    cell_vid.ptr[(iz * cfg.ny + iy) * cfg.nx + ix] = (edge_vid.len / 12) as i32
+                                    loop _ in 0..12 { edge_vid.push(node_vid.ptr[col]) }
+                                    continue
+                                }
+                            }
+                            let grad_eps = h * 0.25
+                            var crosses = [false; 12]
+                            var pl_e = [v.Vec3 {}; 12]
+                            var g_e = [v.Vec3 {}; 12]
+                            loop e in 0..12 {
+                                let a = edge_corner_a(e)
+                                let b = edge_corner_b(e)
+                                if (cv[a] <= 0.0) == (cv[b] <= 0.0) { continue }
+                                crosses[e] = true
+                                let pa_l = v.vec3((a & 1) as f64, ((a >> 1) & 1) as f64, ((a >> 2) & 1) as f64)
+                                let pb_l = v.vec3((b & 1) as f64, ((b >> 1) & 1) as f64, ((b >> 2) & 1) as f64)
+                                let t = if cfg.use_hermite && cfg.refine_steps > 0 {
+                                    refine_crossing(vol, cell_orig.add(pa_l.scale(h)), cell_orig.add(pb_l.scale(h)), cv[a], cv[b], cfg.refine_steps, &st.distance_evals)
+                                } else {
+                                    if math.abs_f64(cv[a] - cv[b]) > 1e-12 { math.clamp_f64(cv[a] / (cv[a] - cv[b]), 0.0, 1.0) } else { 0.5 }
+                                }
+                                pl_e[e] = pa_l.lerp(pb_l, t)
+                                if cfg.use_hermite {
+                                    g_e[e] = sample_grad(vol, cell_orig.add(pl_e[e].scale(h)), grad_eps, &st.distance_evals)
+                                }
+                            }
+                            var par = [0 as i64; 12]
+                            group_patches(&cv, &par)
+
+                            let rec = (edge_vid.len / 12) as i32
+                            loop _ in 0..12 { edge_vid.push(-1) }
+                            var patch_vid = [-1 as i32; 12]
+                            loop e in 0..12 {
+                                if !crosses[e] { continue }
+                                let root = uf_find(&par, e)
+                                if patch_vid[root] < 0 {
+                                    var sum = v.Vec3 {}
+                                    var gsum = v.Vec3 {}
+                                    var qef = Qef {}
+                                    var cnt = 0.0
+                                    loop e2 in 0..12 {
+                                        if !crosses[e2] || uf_find(&par, e2) != root { continue }
+                                        sum = sum.add(pl_e[e2])
+                                        cnt += 1.0
+                                        if cfg.use_hermite { qef.add(pl_e[e2], g_e[e2]); gsum = gsum.add(g_e[e2]) }
+                                    }
+                                    let centroid = if cnt > 0.0 { sum.scale(1.0 / cnt) } else { v.vec3(0.5, 0.5, 0.5) }
+                                    var used_fb = false
+                                    let raw_p = if cfg.use_hermite { qef.solve(centroid, &used_fb) } else { centroid }
+                                    if used_fb { st.qef_fallbacks += 1 }
+                                    // Strict interior clamp keeps dual vertices off lattice faces, so they never
+                                    // coincide with a neighbour's vertex or with a collapsed heightfield node.
+                                    let loc_p = v.vec3(
+                                        math.clamp_f64(raw_p.x, 0.02, 0.98),
+                                        math.clamp_f64(raw_p.y, 0.02, 0.98),
+                                        math.clamp_f64(raw_p.z, 0.02, 0.98),
+                                    )
+                                    let wp = cell_orig.add(loc_p.scale(h))
+                                    // Hermite mode already sampled the gradient at every crossing of this
+                                    // patch; their average is the vertex normal at no extra cost.
+                                    let gl = gsum.length()
+                                    let nrm = if cfg.use_hermite && gl > 1e-9 { gsum.scale(1.0 / gl) } else { sample_grad(vol, wp, grad_eps, &st.distance_evals) }
+                                    let uv = triplanar_uv(wp, nrm)
+                                    patch_vid[root] = out_mesh.add(wp, nrm, make_tangent(nrm), uv[0], uv[1]) as i32
+                                }
+                                edge_vid.ptr[(rec as i64) * 12 + e] = patch_vid[root]
+                            }
+                            cell_vid.ptr[(iz * cfg.ny + iy) * cfg.nx + ix] = rec
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if om != null {
+        st.tri_count = emit_owned(om, cfg, &vals, &sampled, &cell_vid, &edge_vid, out_mesh)
+        return st
+    }
+
+    // 2. Emit consistent outward-facing quads ONLY for canonically owned edges in [ex0..ex1) x [ez0..ez1)
+    let ex0 = if cfg.emit_x0 > 0 { cfg.emit_x0 } else { 0 as i64 }
+    let ex1 = if cfg.emit_x1 > 0 && cfg.emit_x1 <= cfg.nx { cfg.emit_x1 } else { cfg.nx }
+    let ez0 = if cfg.emit_z0 > 0 { cfg.emit_z0 } else { 0 as i64 }
+    let ez1 = if cfg.emit_z1 > 0 && cfg.emit_z1 <= cfg.nz { cfg.emit_z1 } else { cfg.nz }
+
+    // X-aligned edges (ix in ex0..ex1, iy in 1..ny, iz in max(1,ez0)..min(nz,ez1))
+    let xz0 = if ez0 > 1 { ez0 } else { 1 as i64 }
+    let xz1 = if ez1 < cfg.nz { ez1 } else { cfg.nz }
+    loop iz in xz0..xz1 {
+        loop iy in 1..cfg.ny {
+            loop ix in ex0..ex1 {
+                let v0 = (iz * vy + iy) * vx + ix
+                let v1 = v0 + 1
+                if sampled.ptr[v0] == 0 || sampled.ptr[v1] == 0 { continue }
+                let in0 = vals.ptr[v0] <= 0.0
+                let in1 = vals.ptr[v1] <= 0.0
+                if in0 == in1 { continue }
+                let c0 = cell_edge_vid(&cell_vid, &edge_vid, ((iz - 1) * cfg.ny + (iy - 1)) * cfg.nx + ix, 3)
+                let c1 = cell_edge_vid(&cell_vid, &edge_vid, ((iz - 1) * cfg.ny + iy) * cfg.nx + ix, 2)
+                let c2 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + iy) * cfg.nx + ix, 0)
+                let c3 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + (iy - 1)) * cfg.nx + ix, 1)
+                if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 { continue }
+                if in0 {
+                    out_mesh.face(c0 as u32, c1 as u32, c2 as u32)
+                    out_mesh.face(c0 as u32, c2 as u32, c3 as u32)
+                } else {
+                    out_mesh.face(c0 as u32, c2 as u32, c1 as u32)
+                    out_mesh.face(c0 as u32, c3 as u32, c2 as u32)
+                }
+                st.tri_count += 2
+            }
+        }
+    }
+    // Y-aligned edges (ix in max(1,ex0)..min(nx,ex1), iy in 0..ny, iz in max(1,ez0)..min(nz,ez1))
+    let yx0 = if ex0 > 1 { ex0 } else { 1 as i64 }
+    let yx1 = if ex1 < cfg.nx { ex1 } else { cfg.nx }
+    loop iz in xz0..xz1 {
+        loop iy in 0..cfg.ny {
+            loop ix in yx0..yx1 {
+                let v0 = (iz * vy + iy) * vx + ix
+                let v1 = (iz * vy + (iy + 1)) * vx + ix
+                if sampled.ptr[v0] == 0 || sampled.ptr[v1] == 0 { continue }
+                let in0 = vals.ptr[v0] <= 0.0
+                let in1 = vals.ptr[v1] <= 0.0
+                if in0 == in1 { continue }
+                let c0 = cell_edge_vid(&cell_vid, &edge_vid, ((iz - 1) * cfg.ny + iy) * cfg.nx + (ix - 1), 7)
+                let c1 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + iy) * cfg.nx + (ix - 1), 5)
+                let c2 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + iy) * cfg.nx + ix, 4)
+                let c3 = cell_edge_vid(&cell_vid, &edge_vid, ((iz - 1) * cfg.ny + iy) * cfg.nx + ix, 6)
+                if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 { continue }
+                if in0 {
+                    out_mesh.face(c0 as u32, c1 as u32, c2 as u32)
+                    out_mesh.face(c0 as u32, c2 as u32, c3 as u32)
+                } else {
+                    out_mesh.face(c0 as u32, c2 as u32, c1 as u32)
+                    out_mesh.face(c0 as u32, c3 as u32, c2 as u32)
+                }
+                st.tri_count += 2
+            }
+        }
+    }
+    // Z-aligned edges (ix in max(1,ex0)..min(nx,ex1), iy in 1..ny, iz in ez0..ez1)
+    loop iz in ez0..ez1 {
+        loop iy in 1..cfg.ny {
+            loop ix in yx0..yx1 {
+                let v0 = (iz * vy + iy) * vx + ix
+                let v1 = ((iz + 1) * vy + iy) * vx + ix
+                if sampled.ptr[v0] == 0 || sampled.ptr[v1] == 0 { continue }
+                let in0 = vals.ptr[v0] <= 0.0
+                let in1 = vals.ptr[v1] <= 0.0
+                if in0 == in1 { continue }
+                let c0 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + (iy - 1)) * cfg.nx + (ix - 1), 11)
+                let c1 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + (iy - 1)) * cfg.nx + ix, 10)
+                let c2 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + iy) * cfg.nx + ix, 8)
+                let c3 = cell_edge_vid(&cell_vid, &edge_vid, (iz * cfg.ny + iy) * cfg.nx + (ix - 1), 9)
+                if c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 { continue }
+                if in0 {
+                    out_mesh.face(c0 as u32, c1 as u32, c2 as u32)
+                    out_mesh.face(c0 as u32, c2 as u32, c3 as u32)
+                } else {
+                    out_mesh.face(c0 as u32, c2 as u32, c1 as u32)
+                    out_mesh.face(c0 as u32, c3 as u32, c2 as u32)
+                }
+                st.tri_count += 2
+            }
+        }
+    }
+
+    return st
+}
+
+// ===========================================================================
+// Independent Mesh Topology Auditor (M03)
+// ===========================================================================
+
+up type AuditReport = {
+    valid: bool = true,
+    vertex_count: i64 = 0,
+    tri_count: i64 = 0,
+    nonfinite_verts: i64 = 0,
+    bad_indices: i64 = 0,
+    degenerate_tris: i64 = 0,
+    open_edges: i64 = 0,       // edges with count == 1
+    nonmanifold_edges: i64 = 0, // edges with count > 2
+}
+
+type EdgeEntry = { a: u64 = 0, b: u64 = 0, count: i32 = 0 }
+
+fn quant_pos_key(p: v.Vec3) -> u64 {
+    // Stable positional identity quantized to 1e-4m (never welds distinct sheets!)
+    let qx = (math.floor(p.x * 10000.0 + 0.5) as i64) & 0x1fffff
+    let qy = (math.floor(p.y * 10000.0 + 0.5) as i64) & 0x1fffff
+    let qz = (math.floor(p.z * 10000.0 + 0.5) as i64) & 0x1fffff
+    return ((qx as u64) << 42) | ((qy as u64) << 21) | (qz as u64)
+}
+
+/// Audits `m` independently of normal/UV vertex splits using stable positional edge hashing.
+up fn audit_mesh(alloc: mem.Allocator, m: *geometry.Mesh, require_closed: bool) -> AuditReport {
+    var rep = AuditReport {
+        valid: true,
+        vertex_count: m.vertices.len,
+        tri_count: m.indices.len / 3,
+    }
+    if m.vertices.len == 0 || m.indices.len == 0 || (m.indices.len % 3) != 0 {
+        rep.valid = false; return rep
+    }
+
+    // 1. Check finite vertex attributes
+    loop i in 0..m.vertices.len {
+        let vt = m.vertices.ptr[i]
+        if !sf.is_finite(vt.position[0] as f64) || !sf.is_finite(vt.position[1] as f64) || !sf.is_finite(vt.position[2] as f64) ||
+           !sf.is_finite(vt.normal[0] as f64) || !sf.is_finite(vt.normal[1] as f64) || !sf.is_finite(vt.normal[2] as f64) {
+            rep.nonfinite_verts += 1
+        }
+    }
+
+    // 2. Hash table for undirected positional edge incidence
+    var cap: i64 = 1024
+    loop cap < m.indices.len * 2 { cap *= 2 }
+    var tbl = vec.Vec.new[EdgeEntry](alloc); defer tbl.free()
+    loop _ in 0..cap { tbl.push(EdgeEntry {}) }
+    let mask = (cap - 1) as u64
+
+    var ti: i64 = 0
+    loop ti + 2 < m.indices.len {
+        let i0 = m.indices.ptr[ti] as i64
+        let i1 = m.indices.ptr[ti + 1] as i64
+        let i2 = m.indices.ptr[ti + 2] as i64
+        ti += 3
+        if i0 < 0 || i0 >= m.vertices.len || i1 < 0 || i1 >= m.vertices.len || i2 < 0 || i2 >= m.vertices.len {
+            rep.bad_indices += 1; continue
+        }
+        let p0 = m.vertices.ptr[i0].point()
+        let p1 = m.vertices.ptr[i1].point()
+        let p2 = m.vertices.ptr[i2].point()
+        if p1.sub(p0).cross(p2.sub(p0)).length() <= 1e-10 { rep.degenerate_tris += 1 }
+
+        let ks = [quant_pos_key(p0), quant_pos_key(p1), quant_pos_key(p2)]
+        loop e in 0..3 {
+            let ka = ks[e]; let kb = ks[(e + 1) % 3]
+            let lo = if ka < kb { ka } else { kb }
+            let hi = if ka < kb { kb } else { ka }
+            let hm1: u64 = 11400714819323198485
+            let hm2: u64 = 14029467366897019727
+            var slot = ((lo *% hm1) ^ (hi *% hm2)) & mask
+            loop {
+                let ent = &tbl.ptr[slot as i64]
+                if ent.count == 0 {
+                    ent.a = lo; ent.b = hi; ent.count = 1
+                    break
+                }
+                if ent.a == lo && ent.b == hi {
+                    ent.count += 1
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+        }
+    }
+
+    loop i in 0..cap {
+        let c = tbl.ptr[i].count
+        if c == 1 { rep.open_edges += 1 } else if c > 2 { rep.nonmanifold_edges += 1 }
+    }
+
+    rep.valid = rep.nonfinite_verts == 0 && rep.bad_indices == 0 && rep.nonmanifold_edges == 0 &&
+                (!require_closed || rep.open_edges == 0)
+    return rep
+}
+
+// ===========================================================================
+// Multi-Chunk World-Space Seam Auditor (Section 3)
+// ===========================================================================
+
+up type SeamAuditReport = {
+    valid: bool = true,
+    total_tris: i64 = 0,
+    duplicate_tris: i64 = 0,
+    nonmanifold_edges: i64 = 0,
+    unpaired_internal_edges: i64 = 0, // open edges STRICTLY inside the world XZ perimeter!
+    perimeter_edges: i64 = 0,         // legitimate open edges on the outer world boundary
+    degenerate_tris: i64 = 0,
+    seam_nonmanifold_edges: i64 = 0,  // nonmanifold edges lying on a tile plane (tiled audits only)
+}
+
+type EdgePosEntry = {
+    a: u64 = 0,
+    b: u64 = 0,
+    pa: v.Vec3 = v.Vec3 {},
+    pb: v.Vec3 = v.Vec3 {},
+    count: i32 = 0,
+}
+
+type TriKeyEntry = { k0: u64 = 0, k1: u64 = 0, k2: u64 = 0, used: u8 = 0 }
+
+fn on_world_perimeter(p: v.Vec3, world_lo_x: f64, world_hi_x: f64, world_lo_z: f64, world_hi_z: f64, tol: f64) -> bool {
+    return math.abs_f64(p.x - world_lo_x) <= tol || math.abs_f64(p.x - world_hi_x) <= tol ||
+           math.abs_f64(p.z - world_lo_z) <= tol || math.abs_f64(p.z - world_hi_z) <= tol
+}
+
+fn on_tile_plane(x: f64, tile: f64) -> bool {
+    let r = x / tile
+    return math.abs_f64(r - math.floor(r + 0.5)) * tile < 1e-3
+}
+
+/// `audit_world_seams` plus, when `tile > 0`, a count of nonmanifold edges whose endpoints both
+/// lie on one tile plane (x or z a multiple of `tile`), separating seam defects from interior ones.
+up fn audit_tiled_world(
+    alloc: mem.Allocator,
+    meshes: []*geometry.Mesh,
+    world_lo_x: f64, world_hi_x: f64,
+    world_lo_z: f64, world_hi_z: f64,
+    perimeter_tol: f64,
+    tile: f64,
+) -> SeamAuditReport {
+    var rep = SeamAuditReport { valid: true }
+    var total_idx: i64 = 0
+    loop mi in 0..meshes.len { total_idx += meshes[mi].indices.len }
+    if total_idx == 0 { rep.valid = false; return rep }
+
+    var ecap: i64 = 2048
+    loop ecap < total_idx * 2 { ecap *= 2 }
+    var etbl = vec.Vec.new[EdgePosEntry](alloc); defer etbl.free()
+    loop _ in 0..ecap { etbl.push(EdgePosEntry {}) }
+    let emask = (ecap - 1) as u64
+
+    var tcap: i64 = 2048
+    loop tcap < total_idx { tcap *= 2 }
+    var ttbl = vec.Vec.new[TriKeyEntry](alloc); defer ttbl.free()
+    loop _ in 0..tcap { ttbl.push(TriKeyEntry {}) }
+    let tmask = (tcap - 1) as u64
+
+    let hm1: u64 = 11400714819323198485
+    let hm2: u64 = 14029467366897019727
+    let hm3: u64 = 1609587929392839161
+
+    loop mi in 0..meshes.len {
+        let m = meshes[mi]
+        var ti: i64 = 0
+        loop ti + 2 < m.indices.len {
+            let p0 = m.vertices.ptr[m.indices.ptr[ti] as i64].point()
+            let p1 = m.vertices.ptr[m.indices.ptr[ti + 1] as i64].point()
+            let p2 = m.vertices.ptr[m.indices.ptr[ti + 2] as i64].point()
+            ti += 3
+            rep.total_tris += 1
+            if p1.sub(p0).cross(p2.sub(p0)).length() <= 1e-10 { rep.degenerate_tris += 1 }
+
+            let k0 = quant_pos_key(p0); let k1 = quant_pos_key(p1); let k2 = quant_pos_key(p2)
+            // Sort (k0, k1, k2) to detect duplicate or reversed triangles!
+            var s0 = k0; var s1 = k1; var s2 = k2
+            if s0 > s1 { let t = s0; s0 = s1; s1 = t }
+            if s1 > s2 { let t = s1; s1 = s2; s2 = t }
+            if s0 > s1 { let t = s0; s0 = s1; s1 = t }
+            var tslot = ((s0 *% hm1) ^ (s1 *% hm2) ^ (s2 *% hm3)) & tmask
+            loop {
+                let te = &ttbl.ptr[tslot as i64]
+                if te.used == 0 {
+                    te.k0 = s0; te.k1 = s1; te.k2 = s2; te.used = 1
+                    break
+                }
+                if te.k0 == s0 && te.k1 == s1 && te.k2 == s2 {
+                    rep.duplicate_tris += 1
+                    break
+                }
+                tslot = (tslot + 1) & tmask
+            }
+
+            let pts = [p0, p1, p2]
+            let ks = [k0, k1, k2]
+            loop e in 0..3 {
+                let ka = ks[e]; let kb = ks[(e + 1) % 3]
+                let pa = pts[e]; let pb = pts[(e + 1) % 3]
+                let lo = if ka < kb { ka } else { kb }
+                let hi = if ka < kb { kb } else { ka }
+                var slot = ((lo *% hm1) ^ (hi *% hm2)) & emask
+                loop {
+                    let ent = &etbl.ptr[slot as i64]
+                    if ent.count == 0 {
+                        ent.a = lo; ent.b = hi; ent.pa = pa; ent.pb = pb; ent.count = 1
+                        break
+                    }
+                    if ent.a == lo && ent.b == hi {
+                        ent.count += 1
+                        break
+                    }
+                    slot = (slot + 1) & emask
+                }
+            }
+        }
+    }
+
+    loop i in 0..ecap {
+        let ent = etbl.ptr[i]
+        if ent.count == 1 {
+            if on_world_perimeter(ent.pa, world_lo_x, world_hi_x, world_lo_z, world_hi_z, perimeter_tol) &&
+               on_world_perimeter(ent.pb, world_lo_x, world_hi_x, world_lo_z, world_hi_z, perimeter_tol) {
+                rep.perimeter_edges += 1
+            } else {
+                rep.unpaired_internal_edges += 1
+            }
+        } else if ent.count > 2 {
+            rep.nonmanifold_edges += 1
+            if tile > 0.0 {
+                let on_x = on_tile_plane(ent.pa.x, tile) && on_tile_plane(ent.pb.x, tile)
+                let on_z = on_tile_plane(ent.pa.z, tile) && on_tile_plane(ent.pb.z, tile)
+                if on_x || on_z { rep.seam_nonmanifold_edges += 1 }
+            }
+        }
+    }
+
+    rep.valid = rep.duplicate_tris == 0 && rep.nonmanifold_edges == 0 &&
+                rep.unpaired_internal_edges == 0 && rep.degenerate_tris == 0
+    return rep
+}
+
+/// Audits the union of `meshes` in world coordinates: detects duplicate triangles (including
+/// duplicate ghost triangles across chunk boundaries!), nonmanifold edges, degenerate triangles,
+/// and unpaired internal edges (cracks / T-junctions) strictly inside `[world_lo..world_hi]`.
+up fn audit_world_seams(
+    alloc: mem.Allocator,
+    meshes: []*geometry.Mesh,
+    world_lo_x: f64, world_hi_x: f64,
+    world_lo_z: f64, world_hi_z: f64,
+    perimeter_tol: f64,
+) -> SeamAuditReport {
+    return audit_tiled_world(alloc, meshes, world_lo_x, world_hi_x, world_lo_z, world_hi_z, perimeter_tol, 0.0)
+}

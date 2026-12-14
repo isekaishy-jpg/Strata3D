@@ -1,0 +1,208 @@
+//! Draws kit.ui draw lists on the engine's Vulkan overlay.
+//!
+//! Each frame: `overlay_list` (or `overlay_shapes` with a Slug `outlines.Book`) converts the list
+//! into the engine's overlay batch, copies dirty glyph pages of the `kit.text.atlas`, and
+//! registers an acknowledgement that runs only after the GPU has taken the frame. Keep the atlas
+//! alive until the frame is presented. World lettering goes through `world_outlines` before the
+//! overlay. Images are registered once per device with `ui_image`.
+use kit.strata3d.core.texture
+use kit.strata3d.gpu.overlay
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.ui.outlines
+use kit.text.atlas
+use kit.text.slug
+use kit.ui.draw as ui
+use kit.math.linalg as v
+use std.mem
+use std.vec
+
+// ---- acknowledgements, run after a successful submission -------------------------------------
+
+let MAX_PENDING: i64 = 64
+
+type Acks = {
+    pages: ?*atlas.Atlas = null,
+    tokens: [64]atlas.Upload = [atlas.Upload {}; 64],
+    count: i64 = 0,
+}
+
+// One overlay per frame on the owning thread, as the engine's device itself is
+threadlocal var ACKS: Acks = Acks {}
+
+fn acknowledge(ctx: *u8) {
+    let a = ctx as *Acks
+    let pages = a.pages
+    if pages != null {
+        loop i in 0..a.count { pages.ack(a.tokens[i]) }
+    }
+    a.pages = null
+    a.count = 0
+}
+
+// ---- draw list -> overlay batch -------------------------------------------------------------
+
+fn rect(r: ui.PxRect) -> overlay.Rect {
+    return overlay.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+fn plain(b: *overlay.Batch,mode: u32,key: u64,c: ui.PxRect,r: ui.PxRect,ink: u32,u: f32,t: f32,end_u: f32,end_t: f32) {
+    b.quad(mode,key,rect(c),rect(r),ink,u,t,end_u,end_t,[u,t,end_u,end_t],[0 as u32;2])
+}
+
+fn shape_region(s: *outlines.Shape) -> [4]f32 {
+    let info = &s.info
+    return [info.band_scale_x,info.band_scale_y,info.band_offset_x,info.band_offset_y]
+}
+
+fn shape_address(s: *outlines.Shape) -> [2]u32 {
+    let info = &s.info
+    return [info.band_loc_x | (info.band_loc_y << 12),info.band_max_x | (info.band_max_y << 16)]
+}
+
+// Validate and pin every referenced generation before committing any commands
+fn build(b: *overlay.Batch,list: *ui.DrawList,pages: *atlas.Atlas,book: ?*outlines.Book) -> bool {
+    b.begin(list.viewport.right,list.viewport.bottom)
+    if b.width <= 0 || b.height <= 0 || !pages.in_frame { return false }
+    if list.text_quads.len > 0 {
+        var borrowed = atlas.Batch.new(&mem.heap)
+        borrowed.quads = list.text_quads.ptr
+        borrowed.count = list.text_quads.len
+        if !borrowed.retain(pages) { return false }
+    }
+    let cmds = list.commands()
+    loop i in 0..cmds.len {
+        let cmd = &cmds[i]
+        if cmd.kind == ui.CmdKind.Text {
+            let quads = list.quads(cmd)
+            loop j in 0..quads.len {
+                let q = quads[j]
+                let r = ui.px_rect(q.left,q.top,q.right,q.bottom)
+                let color = (q.opacity as u32 << 24) | (q.rgb & 0xffffff)
+                let page = q.page
+                if page == null {
+                    plain(b,overlay.SOLID,0,cmd.clip,r,color,q.u0,q.v0,q.u1,q.v1)
+                } else {
+                    plain(b,overlay.MASK,page as u64,cmd.clip,r,color,q.u0,q.v0,q.u1,q.v1)
+                }
+            }
+        } else {
+            let color = (cmd.color.a as u32 << 24) | cmd.color.rgb
+            let mode = if cmd.kind == ui.CmdKind.Image { overlay.IMAGE } else { overlay.SOLID }
+            if mode == overlay.IMAGE && book != null {
+                let shape = book.find(cmd.image)
+                if shape != null {
+                    b.quad(overlay.OUTLINE,book.key,rect(cmd.clip),rect(cmd.bounds),color,
+                        shape.left+shape.width*cmd.u0,shape.top+shape.height*cmd.v0,
+                        shape.left+shape.width*cmd.u1,shape.top+shape.height*cmd.v1,
+                        shape_region(shape),shape_address(shape))
+                    continue
+                }
+            }
+            plain(b,mode,cmd.image as u64,cmd.clip,cmd.bounds,color,cmd.u0,cmd.v0,cmd.u1,cmd.v1)
+        }
+    }
+    return true
+}
+
+fn tables(g: *vulkan.Gpu,book: *outlines.Book) -> bool {
+    let a = &book.data
+    return g.vector_tables(book.key,a.generation,slug.TEX_WIDTH as i32,
+        a.curve_rows(),a.curve_tex.ptr as *u8,a.curve_tex.len*4,
+        a.band_rows(),a.band_tex.ptr as *u8,a.band_tex.len*4)
+}
+
+fn stage(g: *vulkan.Gpu,list: *ui.DrawList,pages: *atlas.Atlas,book: ?*outlines.Book) -> bool {
+    let b = g.overlay_batch()
+    if !build(b,list,pages,book) { return false }
+    loop i in 0..b.spans.len {
+        let span = &b.spans.ptr[i]
+        if span.mode == overlay.OUTLINE && (book == null || !tables(g,book)) { return false }
+        if span.mode == overlay.IMAGE && !g.has_ui_image(span.key) { return false }
+    }
+    // A new device may see already acknowledged pages. A stale generation
+    // must never be drawn with the old image, even when an atlas is replaced.
+    loop i in 0..pages.count as i64 {
+        if !g.mask_page(i as u64,pages.width as u32,pages.height as u32) { return false }
+        let gen = g.mask_generation(i as u64)
+        let region = atlas.Region { page:i as i32,generation:gen,x:1,y:1,width:1,height:1 }
+        if !pages.valid(region) {
+            var pending = atlas.Upload {}
+            if !pages.pending(i as i32,&pending) || pending.bounds.left != 0 || pending.bounds.top != 0 ||
+                pending.bounds.right != pages.width || pending.bounds.bottom != pages.height { pages.invalidate_uploads() }
+        }
+    }
+    ACKS.pages = pages
+    ACKS.count = 0
+    loop i in 0..pages.count as i64 {
+        var u = atlas.Upload {}
+        if !pages.pending(i as i32,&u) { continue }
+        if ACKS.count >= MAX_PENDING { return false }
+        let r = u.bounds
+        let data = u.data_of()
+        if !g.mask_copy(i as u64,overlay.Rect { left:r.left,top:r.top,right:r.right,bottom:r.bottom },
+                &data[0],u.stride as i64,u.generation) { return false }
+        u.data = null
+        ACKS.tokens[ACKS.count] = u
+        ACKS.count += 1
+    }
+    g.on_overlay_submitted(acknowledge,(&ACKS) as *u8)
+    return true
+}
+
+// ---- public API -------------------------------------------------------------------------------
+
+/// Stages this frame's overlay from `list`, drawing images that have a Slug outline in `book` as
+/// vector shapes. The list and all source texels are copied now; keep `pages` alive until the
+/// frame is presented so the acknowledgement can run.
+up fn overlay_shapes(g: *vulkan.Gpu,list: *ui.DrawList,pages: *atlas.Atlas,book: ?*outlines.Book) -> bool {
+    g.clear_ui()
+    if stage(g,list,pages,book) { return true }
+    g.clear_ui()
+    ACKS.pages = null
+    ACKS.count = 0
+    return false
+}
+
+up fn overlay_list(g: *vulkan.Gpu,list: *ui.DrawList,pages: *atlas.Atlas) -> bool {
+    return overlay_shapes(g,list,pages,null)
+}
+
+/// Registers an immutable straight-alpha RGBA image under a kit.ui image id, once per device.
+up fn ui_image_filtered(g: *vulkan.Gpu,id: ui.ImageId,pixels: *texture.Pixels,filter: overlay.Filter) -> bool {
+    return g.ui_image_filtered(id as u64,pixels,filter)
+}
+
+up fn ui_image(g: *vulkan.Gpu,id: ui.ImageId,pixels: *texture.Pixels) -> bool {
+    return g.ui_image(id as u64,pixels)
+}
+
+up fn has_ui_image(g: *vulkan.Gpu,id: ui.ImageId) -> bool {
+    return g.has_ui_image(id as u64)
+}
+
+/// Stages world-space lettering for `book`'s shapes (see `world_shape`), before the overlay.
+up fn world_outlines(g: *vulkan.Gpu,book: *outlines.Book,vertices: []overlay.WorldVertex) -> bool {
+    if vertices.len == 0 { return true }
+    if vertices.len%6 != 0 || g.overlay_batch().spans.len != 0 || !tables(g,book) { return false }
+    return g.world_shapes(vertices)
+}
+
+fn world_point(p: v.Vec3,u: f32,t: f32,ink: u32,s: *outlines.Shape) -> overlay.WorldVertex {
+    return overlay.WorldVertex { vertex:overlay.Vertex { x:p.x as f32,y:p.y as f32,u:u,v:t,ink:ink,
+        region:shape_region(s),address:shape_address(s) },z:p.z as f32 }
+}
+
+/// Appends one shape as two world-space triangles. Origin is the baseline for fonts. The input
+/// axes describe one unit of outline space, so labels stay attached to their plane as the camera
+/// moves.
+up fn world_shape(dst: *vec.Vec[overlay.WorldVertex],s: *outlines.Shape,origin: v.Vec3,right: v.Vec3,down: v.Vec3,ink: u32) {
+    let p = origin.add(right.scale(s.left as f64)).add(down.scale(s.top as f64))
+    let dx = right.scale(s.width as f64)
+    let dy = down.scale(s.height as f64)
+    let a = world_point(p,s.left,s.top,ink,s)
+    let b = world_point(p.add(dx),s.left+s.width,s.top,ink,s)
+    let c = world_point(p.add(dx).add(dy),s.left+s.width,s.top+s.height,ink,s)
+    let d = world_point(p.add(dy),s.left,s.top+s.height,ink,s)
+    dst.push(a) dst.push(b) dst.push(c)
+    dst.push(c) dst.push(d) dst.push(a)
+}

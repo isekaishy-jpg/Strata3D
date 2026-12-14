@@ -5,11 +5,10 @@ use tide_art as art
 use tide_type
 use kit.math.linalg as v
 use std.math
-use kit.strata3d.render
-use kit.strata3d.clock
-use kit.strata3d.display
-use kit.strata3d.lighting
-
+use kit.strata3d.render.render
+use kit.strata3d.core.clock
+use kit.strata3d.gpu.display
+use kit.strata3d.core.lighting
 fn cable(a: *art.Art,p: v.Vec3,q: v.Vec3,drop: f64,d: f64) {
     var prev = p
     loop i in 1..17 {

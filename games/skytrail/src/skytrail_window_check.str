@@ -1,14 +1,15 @@
 // Windowed Skytrail on Vulkan: settings panel, VSync, fullscreen, resize, minimise, backend switching.
 use kit.window.run
-use kit.strata3d.host
-use kit.strata3d.render
-use kit.strata3d.display
+use kit.strata3d.render.host
+use kit.strata3d.render.render
+use kit.strata3d.gpu.display
 use game
 use std.io
 use std.mem
 
 up fn main() -> i64 {
     var sky = game.Skytrail {}
+    defer sky.free()
     var h = host.Host { game: &sky, config: run.WindowConfig { visible: false, width: 800, height: 450 } }
     let app = run.App.new(&mem.heap) catch { return 1 }
     defer app.free()
@@ -22,11 +23,13 @@ up fn main() -> i64 {
     loop i in 0..24 {
         if i == 6 { h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.KeyDown(run.F1,0,false) }) }
         if i == 8 {
-            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,530,98) })
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,522,107) })
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseUp(run.MouseButton.Left,522,107) })
             assert(sky.panel.window_tab)
         }
         if i == 10 {
-            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,540,245) })
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,409,234) })
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseUp(run.MouseButton.Left,409,234) })
             assert(!h.renderer.vsync)
         }
         if i == 12 || i == 14 {
@@ -34,7 +37,8 @@ up fn main() -> i64 {
             assert(app.is_fullscreen(h.id) == (i == 12))
         }
         if i == 16 {
-            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,410,204) })
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,407,195) })
+            h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseUp(run.MouseButton.Left,407,195) })
             assert(app.window_size(h.id).w == 960)
         }
         if i == 18 {
@@ -47,7 +51,7 @@ up fn main() -> i64 {
         }
         h.dirty = true
         h.frame(&cx)
-        assert(h.native && !h.failed && !h.renderer.failed_gpu)
+        assert(h.native && !h.failed && !h.renderer.failed_gpu && sky.ui_ok)
     }
     let gpu = h.renderer.gpu
     if gpu == null { return 2 }

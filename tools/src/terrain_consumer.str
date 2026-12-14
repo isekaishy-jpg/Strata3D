@@ -1,9 +1,9 @@
 //! Milestone 12 — Minimal Public-API Terrain Consumer (`terrain_consumer.str`).
 //! Authors a coastal world, carves a tunnel, bakes & reloads `.sterr`, queries & walks
 //! on real `TriMesh` via `pogo.Controller.tick_scene`, edits + undoes, exports GLB, and cleans up.
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_world as tw
-use kit.strata3d.terrain_sim as ts
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.terrain_sim as ts
 use kit.math.linalg as v
 use kit.physics.world as pw
 use kit.physics.pogo

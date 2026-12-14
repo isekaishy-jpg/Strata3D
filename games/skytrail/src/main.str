@@ -1,9 +1,10 @@
 use kit.window.run
-use kit.strata3d.host
+use kit.strata3d.render.host
 use game
 
 up fn main() -> i64 {
     var sky = game.Skytrail {}
+    defer sky.free()
     return host.play(&sky, run.WindowConfig {
         title: "Skytrail  /  Strata3D",
         width: 1280, height: 720,

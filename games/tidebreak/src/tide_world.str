@@ -5,12 +5,11 @@ use kit.math.linalg as v
 use std.math
 use std.vec
 use std.mem
-use kit.strata3d.clock
-use kit.strata3d.camera
-use kit.strata3d.clearance
-use kit.strata3d.physics as phys
-use kit.strata3d.world
-
+use kit.strata3d.core.clock
+use kit.strata3d.core.camera
+use kit.strata3d.mesh.clearance
+use kit.strata3d.physics.physics as phys
+use kit.strata3d.assets.world
 up let CELL = 0
 up let SOCKET = 1
 up let BOARD = 2

@@ -1,0 +1,57 @@
+//! Fixed-tick camera positions. Capture BEFORE each simulation step, then
+//! sample with the clock's remainder. Orientation always comes from live input.
+use kit.math.linalg as v
+use std.math
+
+up type Motion = {
+    previous: v.Vec3 = v.Vec3 {},
+    valid: bool = false,
+}
+
+up fn Motion.capture(m: *Motion, eye: v.Vec3) {
+    m.previous = eye
+    m.valid = true
+}
+
+/// Discard a discontinuous interval on teleport, mode switch or respawn.
+up fn Motion.cut(m: *Motion) { m.valid = false }
+
+up fn Motion.sample(m: *Motion, current: v.Vec3, alpha: f64) -> v.Vec3 {
+    if !m.valid || alpha >= 1.0 { return current }
+    return m.previous.lerp(current, math.max_f64(0.0, alpha))
+}
+
+/// Standalone snapshots default to the current pose. Host-driven draws also
+/// request intermediate frames while there is motion to interpolate.
+up type Frame = { alpha: f64 = 1.0, moving: bool = false }
+
+up fn Frame.eye(f: *Frame, m: *Motion, current: v.Vec3) -> v.Vec3 {
+    if m.valid {
+        let d = current.sub(m.previous)
+        if d.dot(d) > 1e-16 { f.moving = true }
+    }
+    return m.sample(current, f.alpha)
+}
+
+// ---- The view camera (re-exported by `render` as `render.Camera` / `render.look_at`)
+
+up type Camera = {
+    eye: v.Vec3 = v.Vec3 {},
+    right: v.Vec3 = v.Vec3 { x: 1.0 },
+    vertical: v.Vec3 = v.Vec3 { y: 1.0 },
+    forward: v.Vec3 = v.Vec3 { z: 1.0 },
+    focal: f64 = 1.0, // focal length in units of image height
+    near: f64 = 0.2,
+}
+
+up fn look_at(eye: v.Vec3, target: v.Vec3, focal: f64) -> Camera {
+    let dir = target.sub(eye).normalize()
+    let axis = if dir.y > 0.999 || dir.y < -0.999 { v.vec3(0.0, 0.0, 1.0) } else { v.vec3(0.0, 1.0, 0.0) }
+    let side = axis.cross(dir).normalize()
+    return Camera { eye: eye, right: side, vertical: dir.cross(side), forward: dir, focal: focal }
+}
+
+up fn Camera.view(c: *Camera, point: v.Vec3) -> v.Vec3 {
+    let d = point.sub(c.eye)
+    return v.vec3(d.dot(c.right), d.dot(c.vertical), d.dot(c.forward))
+}

@@ -1,0 +1,127 @@
+//! The engine's layer rules, checked against its sources (engine/src/<layer>/<module>.str).
+//!
+//! Imports point down the layers only:
+//!
+//!   core      nothing else
+//!   mesh      core
+//!   assets    core, mesh
+//!   gpu       core
+//!   ui        core, gpu                  (kit.ui and kit.text rendering: draw lists, labels, Slug)
+//!   render    core, mesh, assets, gpu
+//!   physics   core, mesh, assets        (never gpu or render: physics stays headless)
+//!   terrain   any layer
+//!
+//! Every engine module lives in a layer folder and imports engine modules by their full path
+//! (`use kit.strata3d.<layer>.<module>`), never by a bare sibling name.
+use std.fmt
+use std.fs
+use std.mem
+use std.str as sutil
+
+fn in_list(name: str, a: str, b: str, c: str, d: str) -> bool {
+    return sutil.eq(name, a) || sutil.eq(name, b) || sutil.eq(name, c) || sutil.eq(name, d)
+}
+
+fn is_layer(name: str) -> bool {
+    return in_list(name, "core", "mesh", "assets", "gpu") || in_list(name, "ui", "render", "physics", "terrain")
+}
+
+/// May a module in layer `from` import from layer `to`?
+fn allowed(from: str, to: str) -> bool {
+    if sutil.eq(from, to) || sutil.eq(from, "terrain") { return true }
+    if sutil.eq(from, "mesh") { return sutil.eq(to, "core") }
+    if sutil.eq(from, "assets") { return in_list(to, "core", "mesh", "core", "core") }
+    if sutil.eq(from, "gpu") { return sutil.eq(to, "core") }
+    if sutil.eq(from, "ui") { return in_list(to, "core", "gpu", "core", "core") }
+    if sutil.eq(from, "render") { return in_list(to, "core", "mesh", "assets", "gpu") }
+    if sutil.eq(from, "physics") { return in_list(to, "core", "mesh", "assets", "core") }
+    return false // core imports no other layer
+}
+
+/// The engine layer a `use` line imports from, "" if it imports no engine module, or "!bare" for an
+/// import without a dotted path (a bare sibling name, the style the engine no longer uses).
+fn imported_layer(line_in: str) -> str {
+    var line = sutil.trim(line_in)
+    if sutil.starts_with(line, "test ") { line = sutil.trim(line[5..line.len]) }
+    if sutil.starts_with(line, "up ") { line = sutil.trim(line[3..line.len]) }
+    if !sutil.starts_with(line, "use ") { return "" }
+    let path = sutil.trim(line[4..line.len])
+    let prefix = "kit.strata3d."
+    if sutil.starts_with(path, prefix) {
+        let rest = path[prefix.len..path.len]
+        let dot = sutil.find_byte(rest, '.')
+        if dot == null { return "!bare" }
+        return rest[0..dot]
+    }
+    if sutil.find_byte(path, '.') == null { return "!bare" }
+    return ""
+}
+
+/// Why `line` (in a module of layer `from`) breaks the rules, or "" when it is fine.
+fn violation(from: str, line: str) -> str {
+    let to = imported_layer(line)
+    if to.len == 0 { return "" }
+    if sutil.eq(to, "!bare") { return "imports without a full kit.strata3d path" }
+    if !is_layer(to) { return "imports an unknown layer" }
+    if !allowed(from, to) { return "imports a layer above its own" }
+    return ""
+}
+
+fn engine_root() -> str {
+    if fs.is_dir("engine/src") { return "engine/src" }
+    if fs.is_dir("../engine/src") { return "../engine/src" }
+    return ""
+}
+
+test "the layer rules accept downward imports and reject upward, unknown and bare ones" {
+    assert(violation("render", "use kit.strata3d.gpu.vulkan").len == 0)
+    assert(violation("physics", "use kit.strata3d.mesh.meshopt as mo").len == 0)
+    assert(violation("terrain", "up use kit.strata3d.render.render").len == 0)
+    assert(violation("core", "use kit.math.linalg as v").len == 0)
+    assert(violation("physics", "use kit.strata3d.render.render").len > 0)
+    assert(violation("gpu", "use kit.strata3d.assets.texasset").len > 0)
+    assert(violation("ui", "use kit.strata3d.gpu.vulkan").len == 0)
+    assert(violation("gpu", "use kit.strata3d.ui.outlines").len > 0)
+    assert(violation("render", "use kit.strata3d.ui.layer").len > 0)
+    assert(violation("core", "use kit.strata3d.mesh.sdf").len > 0)
+    assert(violation("mesh", "use kit.strata3d.widgets.button").len > 0)
+    assert(violation("mesh", "use geometry").len > 0)
+    assert(violation("mesh", "test use kit.strata3d.render.canvas").len > 0)
+}
+
+test "every engine module sits in a layer folder and imports only from the layers it may use" {
+    let root = engine_root()
+    assert(root.len > 0)
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    var problems: i64 = 0
+    var modules: i64 = 0
+    let top = fs.list_dir(root, &arena) catch { panic("cannot list engine/src") }
+    loop i in 0..top.len {
+        let e = top.ptr[i]
+        if !e.is_dir {
+            if sutil.ends_with(e.name, ".str") { fmt.println("engine/src/{} is not in a layer folder", e.name); problems += 1 }
+            continue
+        }
+        if !is_layer(e.name) { fmt.println("engine/src/{} is not a known layer", e.name); problems += 1; continue }
+        let dir = fmt.format(&arena, "{}/{}", root, e.name)
+        let files = fs.list_dir(dir, &arena) catch { panic("cannot list a layer folder") }
+        loop j in 0..files.len {
+            let f = files.ptr[j]
+            if f.is_dir || !sutil.ends_with(f.name, ".str") { continue }
+            modules += 1
+            let text = fs.read_file(fmt.format(&arena, "{}/{}", dir, f.name), &arena) catch { panic("cannot read a module") }
+            var n: i64 = 0
+            loop line in sutil.lines(text) {
+                n += 1
+                let why = violation(e.name, line)
+                if why.len > 0 {
+                    fmt.println("{}/{}:{} {}: {}", e.name, f.name, n, why, sutil.trim(line))
+                    problems += 1
+                }
+            }
+        }
+    }
+    assert(modules >= 50)
+    assert(problems == 0)
+}

@@ -1,0 +1,143 @@
+//! Automatic Level-of-Detail (LOD) chain generation and screen-space error selection.
+//! Builds a chain of progressively simplified, cache-optimized meshes with tracked
+//! world-space geometric error and selects the coarsest level meeting a pixel-error budget.
+
+use kit.math.linalg as v
+use std.mem
+use std.vec
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.mesh.simplify
+up type LodLevel = {
+    mesh: geometry.Mesh,
+    geometric_error: f64 = 0.0,
+    normalized_error: f64 = 0.0,
+    triangles: i64 = 0,
+}
+
+up type LodChain = {
+    levels: vec.Vec[LodLevel],
+    bounds: meshopt.Bounds = meshopt.Bounds {},
+}
+
+up type LodConfig = {
+    ratios: [4]f64 = [1.0, 0.5, 0.25, 0.12],
+    count: i64 = 4,
+    max_error: f64 = 0.08,
+    lock_borders: bool = true,
+    optimize_levels: bool = true,
+}
+
+fn clone_mesh(src: *geometry.Mesh) -> geometry.Mesh {
+    var out = geometry.Mesh.new()
+    out.vertices.reserve(src.vertices.len)
+    out.indices.reserve(src.indices.len)
+    loop i in 0..src.vertices.len { out.vertices.push(src.vertices.ptr[i]) }
+    loop i in 0..src.indices.len { out.indices.push(src.indices.ptr[i]) }
+    out.lo = src.lo
+    out.hi = src.hi
+    return out
+}
+
+/// Build an automatic LOD chain from `src`. Level 0 is an optimized copy of `src`
+/// (error 0.0); levels 1..count are progressively simplified via QEM.
+up fn LodChain.build(src: *geometry.Mesh, cfg: LodConfig) -> LodChain {
+    var levels = vec.Vec.new[LodLevel](&mem.heap)
+    let bounds = meshopt.compute_bounds(src)
+    let count = if cfg.count < 1 { 1 } else if cfg.count > 4 { 4 } else { cfg.count }
+
+    // Level 0: full-detail base mesh
+    var base = clone_mesh(src)
+    if cfg.optimize_levels {
+        _ = meshopt.optimize_mesh(&base, meshopt.OptimizeConfig {})
+    }
+    levels.push(LodLevel {
+        mesh: base,
+        geometric_error: 0.0,
+        normalized_error: 0.0,
+        triangles: base.indices.len / 3,
+    })
+
+    var prev_err: f64 = 0.0
+    var prev_tris = base.indices.len / 3
+
+    loop k in 1..count {
+        let ratio = cfg.ratios[k]
+        var res = simplify.simplify(src, simplify.SimplifyConfig {
+            target_ratio: ratio,
+            max_error: cfg.max_error,
+            lock_borders: cfg.lock_borders,
+        })
+        if res.result_triangles == 0 {
+            res.mesh.destroy()
+            break
+        }
+        if cfg.optimize_levels {
+            _ = meshopt.optimize_mesh(&res.mesh, meshopt.OptimizeConfig {
+                weld: false,
+                optimize_cache: true,
+                optimize_fetch: true,
+            })
+        }
+        // Keep geometric error monotonically non-decreasing across coarser levels
+        var g_err = res.max_geometric_error
+        if g_err < prev_err { g_err = prev_err }
+        if g_err == 0.0 && res.result_triangles < prev_tris {
+            // Ensure a tiny positive error when geometry changed with exact planar collapses
+            g_err = 1.0e-5 * bounds.sphere.radius
+        }
+        prev_err = g_err
+        prev_tris = res.result_triangles
+        levels.push(LodLevel {
+            mesh: res.mesh,
+            geometric_error: g_err,
+            normalized_error: res.normalized_error,
+            triangles: res.result_triangles,
+        })
+    }
+
+    return LodChain { levels: levels, bounds: bounds }
+}
+
+up fn LodChain.destroy(c: *LodChain) {
+    loop i in 0..c.levels.len {
+        c.levels.ptr[i].mesh.destroy()
+    }
+    c.levels.free()
+}
+
+/// Project a world-space geometric error into screen-space pixels at `distance`.
+up fn project_error_px(geometric_error: f64, distance: f64, viewport_height: f64, focal: f64) -> f64 {
+    let d = if distance < 1.0e-4 { 1.0e-4 } else { distance }
+    return (geometric_error * viewport_height * focal) / d
+}
+
+/// Select the coarsest LOD level whose projected screen-space error does not exceed
+/// `max_pixel_error`. Uses conservative distance to the scaled bounding sphere.
+up fn LodChain.select(
+    c: *LodChain,
+    camera_eye: v.Vec3,
+    object_center: v.Vec3,
+    object_scale: f64,
+    viewport_height: f64,
+    focal: f64,
+    max_pixel_error: f64,
+) -> i64 {
+    if c.levels.len <= 1 { return 0 }
+    let s = if object_scale <= 0.0 { 1.0 } else { object_scale }
+    let world_center = object_center.add(c.bounds.sphere.center.scale(s))
+    let dist_center = world_center.sub(camera_eye).length()
+    let dist = dist_center - c.bounds.sphere.radius * s
+    if dist <= 0.01 { return 0 }
+
+    var chosen: i64 = 0
+    loop k in 1..c.levels.len {
+        let px_err = project_error_px(c.levels.ptr[k].geometric_error * s, dist, viewport_height, focal)
+        if px_err <= max_pixel_error {
+            chosen = k
+        } else {
+            break
+        }
+    }
+    return chosen
+}

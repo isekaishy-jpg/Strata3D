@@ -1,0 +1,126 @@
+//! Jobs 2 engine integration: the terrain executor behind `TerrainSession`.
+//!
+//! `TerrainSession.init` uses `ExecMode.Async` by default (`init_with` picks another). Async is the
+//! performant choice: the frame never waits for chunk builds, so the slowest streaming steps
+//! roughly halve on the same worker budget. Every mode keeps exactly one worker budget per session.
+//!
+//! - `ExecMode.Pool`: the original private worker pool and the synchronous `ChunkStreamer`.
+//! - `ExecMode.Runtime`: the same synchronous streamer, edits and region builds, with their
+//!   parallel loops on a kit.jobs runtime's Mid class. Identical output to the pool.
+//! - `ExecMode.Async`: streaming by `jobs_terrain.AsyncTerrain`.
+//!   - Builds run on Mid from recipe snapshots.
+//!   - Batches are committed on the session's thread inside `step`, within a per-frame item and
+//!     time budget.
+//!   - GPU publication is two-phase with rollback: fresh slots, swapped only when every upload and
+//!     the flush succeed.
+//!
+//! The thread that creates the session owns the runtime and must be the one that steps it.
+//! Collision and navigation read the world on that thread, where commits happen, so they always see
+//! a coherent set. Teardown shuts the runtime down (cancelling queued builds, delivering every
+//! batch) before the world is destroyed.
+//!
+//! This module installs the executor on a world and returns the session's hooks, and so does not
+//! depend on the session type (the session imports it).
+use kit.strata3d.terrain.terrain_sim as ts
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.terrain.terrain_async as jt
+use kit.jobs.pool as jp
+use kit.jobs.runtime as rtm
+use kit.math.linalg as v
+use std.mem
+
+up type ExecMode: u8 =
+    | Pool = 0      // the private pool and the synchronous streamer
+    | Runtime = 1   // the synchronous streamer on a runtime
+    | Async = 2     // asynchronous streaming on a runtime (the default)
+
+/// Parses `pool`, `runtime` or `async` (as given to `TerrainLab.exe --exec=...`).
+up fn parse_mode(s: str) -> ?ExecMode {
+    if s.len == 4 && s[0] == 'p' && s[1] == 'o' && s[2] == 'o' && s[3] == 'l' { return ExecMode.Pool }
+    if s.len == 7 && s[0] == 'r' && s[1] == 'u' && s[2] == 'n' && s[3] == 't' && s[4] == 'i' && s[5] == 'm' && s[6] == 'e' { return ExecMode.Runtime }
+    if s.len == 5 && s[0] == 'a' && s[1] == 's' && s[2] == 'y' && s[3] == 'n' && s[4] == 'c' { return ExecMode.Async }
+    return null
+}
+
+/// What the session stores: its streaming step (null: the built-in streamer), its teardown and
+/// their context.
+up type Hooks = {
+    step: ?fn(*u8, *ts.TerrainWorld, v.Vec3, ?*vulkan.Gpu) -> bool = null,
+    teardown: ?fn(*u8, *ts.TerrainWorld) = null,
+    ctx: ?*u8 = null,
+}
+
+type Exec = {
+    rt: *rtm.Runtime,
+    mode: ExecMode,
+    at: jt.AsyncTerrain,
+    frames: i64 = 0,
+}
+
+// The session's per-frame streaming step in Async mode: commit (and upload) what arrived, plan more
+fn async_step(ctx: *u8, w: *ts.TerrainWorld, focus: v.Vec3, gpu: ?*vulkan.Gpu) -> bool {
+    let e = ctx as *Exec
+    e.frames += 1
+    e.at.gpu = gpu
+    _ = e.at.frame(w, focus)
+    return true // a failed GPU publication is rolled back and retried, never fatal here
+}
+
+fn teardown(ctx: *u8, w: *ts.TerrainWorld) {
+    let e = ctx as *Exec
+    // delivers every in-flight batch (each dropped chunk cleaned up exactly once), then joins
+    _ = e.rt.shutdown(30000, rtm.ShutdownMode.CancelPending) catch { rtm.DrainReport {} }
+    e.at.destroy()
+    jt.detach_runtime(w)
+    _ = e.rt.destroy()
+    mem.free_array[Exec](&mem.heap, e, 1)
+}
+
+/// Installs `mode`'s executor on `w` (call it before the world's first build, on the session's
+/// thread). `Pool` gives the world a private pool and empty hooks. A runtime that cannot start
+/// falls back to `Pool`. The returned hooks belong in the session (`exec_step` etc.).
+up fn install(w: *ts.TerrainWorld, view_radius_chunks: i32, mode: ExecMode) -> Hooks {
+    if mode != ExecMode.Pool {
+        let rt = rtm.Runtime.create(&mem.heap, rtm.Config { budget: jp.default_workers(), max_owner_backlog: 512 }) catch {
+            w.pool = jp.Pool.new(&mem.heap, jp.default_workers())
+            return Hooks {}
+        }
+        jt.attach_runtime(w, rt)
+        let e = mem.alloc_array[Exec](&mem.heap, 1)
+        e.* = Exec {
+            rt: rt, mode: mode,
+            at: jt.AsyncTerrain.new(rt, jt.AsyncConfig {
+                view_radius_chunks: view_radius_chunks,
+                max_batches_in_flight: 4,
+                max_targets_per_batch: 4,
+                commits_per_frame: 2,
+                commit_budget_ns: 2000000,
+            }),
+        }
+        var h = Hooks { teardown: teardown, ctx: e as *u8 }
+        if mode == ExecMode.Async { h.step = async_step }
+        return h
+    }
+    w.pool = jp.Pool.new(&mem.heap, jp.default_workers())
+    return Hooks {}
+}
+
+/// The mode a session's hooks run (`Pool` when there are none).
+up fn mode_of(h_ctx: ?*u8) -> ExecMode {
+    if h_ctx == null { return ExecMode.Pool }
+    return (h_ctx as *Exec).mode
+}
+
+/// The runtime behind a session's hooks, if any (for metrics and tests).
+up fn runtime_of(h_ctx: ?*u8) -> ?*rtm.Runtime {
+    if h_ctx == null { return null }
+    return (h_ctx as *Exec).rt
+}
+
+/// The async streamer behind a session's hooks, if the mode is `Async`.
+up fn async_of(h_ctx: ?*u8) -> ?*jt.AsyncTerrain {
+    if h_ctx == null { return null }
+    let e = h_ctx as *Exec
+    if e.mode != ExecMode.Async { return null }
+    return &e.at
+}

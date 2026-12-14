@@ -1,4 +1,4 @@
-use kit.strata3d.clock
+use kit.strata3d.core.clock
 use kit.math.linalg as v
 
 up let TOTAL: i64 = 8

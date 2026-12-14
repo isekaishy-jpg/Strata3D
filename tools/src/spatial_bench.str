@@ -1,8 +1,8 @@
 // Benchmark comparing BVH frustum culling and raycasting against brute-force scans.
-use kit.strata3d.meshopt
-use kit.strata3d.render
-use kit.strata3d.spatial
-use kit.strata3d.world
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.render.render
+use kit.strata3d.physics.spatial
+use kit.strata3d.assets.world
 use kit.math.linalg as v
 use std.fmt
 use std.mem

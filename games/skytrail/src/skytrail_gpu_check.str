@@ -1,6 +1,6 @@
 // Explicit hardware test of Skytrail on Vulkan: scene parity with the CPU renderer, backend
 // switching from the options panel, flight and resize. Run with build.ps1 gpu.
-use kit.strata3d.render
+use kit.strata3d.render.render
 use kit.math.linalg as v
 use std.io
 use std.mem
@@ -29,12 +29,15 @@ up fn main() -> i64 {
     io.println_i64(changed)
     assert(changed < 3600)
     var sky = game.Skytrail {}
+    defer sky.free()
     sky.flight.toggle()
     sky.options()
-    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left,420,150) }, &r)
+    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left,423,156) }, &r)
+    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseUp(run.MouseButton.Left,423,156) }, &r)
     assert(r.backend() == render.Backend.Software)
     sky.draw(&r)
-    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left,525,150) }, &r)
+    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left,522,156) }, &r)
+    sky.event(run.Event { window: 1, mods: 0, kind: run.EventKind.MouseUp(run.MouseButton.Left,522,156) }, &r)
     assert(r.backend() == render.Backend.Vulkan)
     sky.draw(&r)
     sky.options()
@@ -43,7 +46,7 @@ up fn main() -> i64 {
         loop i in 0..12 { sky.flight.tick(0.0,0.0) }
         if frame == 40 { assert(r.resize(640,450)) }
         sky.draw(&r)
-        assert(!r.failed_gpu)
+        assert(!r.failed_gpu && sky.ui_ok)
     }
     assert(sky.flight.passed >= 3)
     io.println("Vulkan switching, flight and resize passed")

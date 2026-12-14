@@ -1,0 +1,447 @@
+//! Milestone 05 — Deterministic seeded landscape generation, geological strata, hydraulic/
+//! thermal erosion with halo consistency, authoring stamps (flatten pads, graded spline trails),
+//! and the Breakwater Reach coastal hydro survey proof scene + alternate inland & compact recipes.
+//!
+//! Pure Strata, zero Win32/GPU/filesystem dependencies. Metres, Y-up, XZ horizontal.
+use kit.strata3d.terrain.sdf_field as sf
+use kit.math.linalg as v
+use std.math
+use std.mem
+use std.vec
+
+// Material slot IDs (stable across CSG, extraction, bake, and Vulkan rendering)
+up let MAT_GRASS: i32 = 0
+up let MAT_CLIFF: i32 = 1
+up let MAT_BORED_ROCK: i32 = 2
+up let MAT_SOIL: i32 = 3
+up let MAT_SCREE: i32 = 4
+up let MAT_SHORELINE: i32 = 5
+up let MAT_PATH: i32 = 6
+up let MAT_RUST_STEEL: i32 = 7
+
+up type TerrainStyle: u8 =
+    | BreakwaterReach = 0
+    | InlandHighland = 1
+    | CompactFixture = 2
+
+up type PadStamp = {
+    x: f64 = 0.0,
+    z: f64 = 0.0,
+    radius: f64 = 6.0,
+    falloff: f64 = 4.0,
+    target_y: f64 = 4.0,
+    mat: i32 = MAT_PATH,
+    active: bool = true,
+}
+
+up type PaintStamp = {
+    x: f64 = 0.0,
+    z: f64 = 0.0,
+    radius: f64 = 3.0,
+    mat: i32 = MAT_PATH,
+    active: bool = true,
+}
+
+up type TrailPoint = {
+    pos: v.Vec3 = v.Vec3 {},
+    width: f64 = 2.6,
+    falloff: f64 = 3.2,
+}
+
+up type TerrainRecipe = {
+    alloc: mem.Allocator,
+    style: TerrainStyle = TerrainStyle.BreakwaterReach,
+    seed: u64 = 104729,
+    sea_level: f64 = 0.0,
+    world_half: f64 = 256.0,   // 512m x 512m usable ground
+    chunk_size: f64 = 32.0,    // 16 x 16 chunks
+    pads: vec.Vec[PadStamp],
+    paint_stamps: vec.Vec[PaintStamp],
+    trail: vec.Vec[TrailPoint],
+    vol_ops: sf.FieldRecipe,   // 3D volumetric additions & cuts (arch, tunnel, cave, culvert, edits)
+}
+
+up fn TerrainRecipe.destroy(r: *TerrainRecipe) {
+    r.pads.free()
+    r.paint_stamps.free()
+    r.trail.free()
+    r.vol_ops.destroy()
+}
+
+// ===========================================================================
+// Deterministic 2D Value Noise & fBm (negative-coordinate safe!)
+// ===========================================================================
+
+fn hash2i(ix: i64, iz: i64, seed: u64) -> f64 {
+    let m1: u64 = 0x9e3779b97f4a7c15
+    let m2: u64 = 0xbf58476d1ce4e5b9
+    let m3: u64 = 0x94d049bb133111eb
+    var h: u64 = seed ^ ((ix as u64) *% m1) ^ ((iz as u64) *% m2)
+    h = (h ^ (h >> 30)) *% m2
+    h = (h ^ (h >> 27)) *% m3
+    h = h ^ (h >> 31)
+    return ((h >> 11) as f64) * (1.0 / 9007199254740992.0)
+}
+
+fn smoothstep(t_in: f64) -> f64 {
+    let t = math.clamp_f64(t_in, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+}
+
+up fn noise2(x: f64, z: f64, seed: u64) -> f64 {
+    let ix = math.floor(x) as i64
+    let iz = math.floor(z) as i64
+    let fx = smoothstep(x - (ix as f64))
+    let fz = smoothstep(z - (iz as f64))
+    let v00 = hash2i(ix, iz, seed)
+    let v10 = hash2i(ix + 1, iz, seed)
+    let v01 = hash2i(ix, iz + 1, seed)
+    let v11 = hash2i(ix + 1, iz + 1, seed)
+    let a = v00 + (v10 - v00) * fx
+    let b = v01 + (v11 - v01) * fx
+    return (a + (b - a) * fz) * 2.0 - 1.0
+}
+
+up fn fbm2(x: f64, z: f64, seed: u64, octaves: i64) -> f64 {
+    var sum = 0.0
+    var amp = 0.5
+    var freq = 1.0
+    var norm = 0.0
+    loop o in 0..octaves {
+        sum += noise2(x * freq, z * freq, seed +% ((o as u64) *% 7919)) * amp
+        norm += amp
+        amp *= 0.5
+        freq *= 2.03
+    }
+    return if norm > 1e-9 { sum / norm } else { 0.0 }
+}
+
+// ===========================================================================
+// Base Elevation, Geological Strata & Ordered Stamp Application
+// ===========================================================================
+
+fn seg_dist_2d(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64, out_t: *f64) -> f64 {
+    let abx = bx - ax; let abz = bz - az
+    let l2 = abx * abx + abz * abz
+    let t = if l2 > 1e-12 { math.clamp_f64(((px - ax) * abx + (pz - az) * abz) / l2, 0.0, 1.0) } else { 0.0 }
+    out_t.* = t
+    let dx = px - (ax + abx * t); let dz = pz - (az + abz * t)
+    return math.sqrt(dx * dx + dz * dz)
+}
+
+/// Evaluates raw natural elevation (before stamps) for `(x, z)`.
+up fn TerrainRecipe.raw_height(r: *TerrainRecipe, x: f64, z: f64) -> f64 {
+    if r.style == TerrainStyle.CompactFixture {
+        let base = 2.0 + 1.2 * math.sin(x * 0.06) + 0.8 * math.cos(z * 0.07)
+        let n = fbm2(x * 0.04, z * 0.04, r.seed, 3) * 1.4
+        return base + n
+    }
+    if r.style == TerrainStyle.InlandHighland {
+        let broad = 10.0 + fbm2(x * 0.008, z * 0.008, r.seed, 4) * 18.0
+        let ridge = (1.0 - math.abs_f64(noise2(x * 0.018, z * 0.018, r.seed +% 31))) * 9.0
+        let strata = math.sin(broad * 0.7) * 0.45
+        return broad + ridge + strata
+    }
+
+    // Breakwater Reach: coastal inlet along (-10..+20, -25..+5) surrounded by rising headlands,
+    // sheltered grassy west shelf, and sloped coastal strata!
+    let inlet_dx = (x - 4.0) / 28.0
+    let inlet_dz = (z + 12.0) / 24.0
+    let inlet_r = math.sqrt(inlet_dx * inlet_dx + inlet_dz * inlet_dz)
+    let coast_basin = if inlet_r < 1.2 {
+        -3.2 * (1.0 - smoothstep(inlet_r / 1.2))
+    } else {
+        0.0
+    }
+    // Broad coastal headland rise toward +Z and +X/-X
+    let headland = 3.6 + 0.055 * (z + 20.0) + 0.025 * math.abs_f64(x)
+    let macro_n = fbm2(x * 0.012, z * 0.012, r.seed, 4) * 6.5
+    let detail_n = fbm2(x * 0.055, z * 0.055, r.seed +% 97, 2) * 0.65
+    // Gently sloping coastal sedimentary strata
+    let h0 = headland + coast_basin + macro_n + detail_n
+    let strata = math.sin((h0 + x * 0.08) * 1.2) * 0.32
+    return h0 + strata
+}
+
+/// Evaluates stamped height and optional stamped material override (`out_mat`, -1 if natural).
+up fn TerrainRecipe.eval_height(r: *TerrainRecipe, x: f64, z: f64, out_mat: *i32) -> f64 {
+    var h = r.raw_height(x, z)
+    var mat: i32 = -1
+
+    // 1. Apply graded spline trail (smoothly grades elevation, shoulders & path material)
+    if r.trail.len >= 2 {
+        var best_d = 1e20
+        var best_y = h
+        var best_w = 2.5
+        var best_f = 3.0
+        loop i in 0..(r.trail.len - 1) {
+            let a = r.trail.ptr[i]
+            let b = r.trail.ptr[i + 1]
+            var t = 0.0
+            let d = seg_dist_2d(x, z, a.pos.x, a.pos.z, b.pos.x, b.pos.z, &t)
+            if d < best_d {
+                best_d = d
+                best_y = a.pos.y + (b.pos.y - a.pos.y) * t
+                best_w = a.width + (b.width - a.width) * t
+                best_f = a.falloff + (b.falloff - a.falloff) * t
+            }
+        }
+        let half_w = best_w * 0.5
+        if best_d < half_w + best_f {
+            let u = if best_d <= half_w { 0.0 } else { (best_d - half_w) / best_f }
+            let w = 1.0 - smoothstep(u)
+            h = h + (best_y - h) * w
+            if best_d <= half_w + 0.35 { mat = MAT_PATH }
+        }
+    }
+
+    // 2. Apply ordered FlattenPad stamps (pads override trail at pinned junctions/entrances)
+    loop i in 0..r.pads.len {
+        let p = r.pads.ptr[i]
+        if !p.active { continue }
+        let dx = x - p.x; let dz = z - p.z
+        let d = math.sqrt(dx * dx + dz * dz)
+        if d < p.radius + p.falloff {
+            let u = if d <= p.radius { 0.0 } else { (d - p.radius) / p.falloff }
+            let w = 1.0 - smoothstep(u)
+            h = h + (p.target_y - h) * w
+            if d <= p.radius { mat = p.mat }
+        }
+    }
+
+    // 3. Apply ordered PaintMaterial stamps (override surface material without changing elevation)
+    loop i in 0..r.paint_stamps.len {
+        let ps = r.paint_stamps.ptr[i]
+        if !ps.active { continue }
+        let dx = x - ps.x; let dz = z - ps.z
+        if dx * dx + dz * dz <= ps.radius * ps.radius {
+            mat = ps.mat
+        }
+    }
+
+    out_mat.* = mat
+    return h
+}
+
+/// Evaluates world-space surface material from height, slope normal Y, and stamp override.
+up fn TerrainRecipe.eval_material(r: *TerrainRecipe, x: f64, y: f64, z: f64, ny: f64, stamp_mat: i32) -> i32 {
+    if stamp_mat >= 0 { return stamp_mat }
+    if y <= r.sea_level + 0.85 { return MAT_SHORELINE }
+    if ny < 0.72 { return MAT_CLIFF }
+    if ny < 0.86 { return MAT_SCREE }
+    let patch = noise2(x * 0.09, z * 0.09, r.seed +% 503)
+    if patch > 0.38 { return MAT_SOIL }
+    return MAT_GRASS
+}
+
+// ===========================================================================
+// Bounded Erosion & Hydrology Grid (M05 — with shared halo consistency)
+// ===========================================================================
+
+up type ErosionGrid = {
+    alloc: mem.Allocator,
+    nx: i64 = 0,
+    nz: i64 = 0,
+    origin_x: f64 = 0.0,
+    origin_z: f64 = 0.0,
+    spacing: f64 = 2.0,
+    height: vec.Vec[f64],
+    flow_accum: vec.Vec[f64],
+    sediment: vec.Vec[f64],
+    exposed_rock: vec.Vec[f64],
+}
+
+up fn ErosionGrid.destroy(g: *ErosionGrid) {
+    g.height.free(); g.flow_accum.free(); g.sediment.free(); g.exposed_rock.free()
+}
+
+up type ErosionStats = {
+    mean_delta: f64 = 0.0,
+    max_delta: f64 = 0.0,
+    max_flow: f64 = 0.0,
+    rock_cells: i64 = 0,
+}
+
+/// Generates a bounded elevation grid and runs `iters` thermal/hydraulic erosion + D8 flow
+/// accumulation passes. Deterministic and halo-consistent across subregions.
+up fn run_erosion(
+    alloc: mem.Allocator,
+    r: *TerrainRecipe,
+    origin_x: f64, origin_z: f64,
+    spacing: f64,
+    nx: i64, nz: i64,
+    iters: i64,
+) -> (ErosionGrid, ErosionStats) {
+    let n = nx * nz
+    var g = ErosionGrid {
+        alloc: alloc, nx: nx, nz: nz, origin_x: origin_x, origin_z: origin_z, spacing: spacing,
+        height: vec.Vec.new[f64](alloc),
+        flow_accum: vec.Vec.new[f64](alloc),
+        sediment: vec.Vec.new[f64](alloc),
+        exposed_rock: vec.Vec.new[f64](alloc),
+    }
+    var orig_h = vec.Vec.new[f64](alloc); defer orig_h.free()
+    var next_h = vec.Vec.new[f64](alloc); defer next_h.free()
+
+    loop iz in 0..nz {
+        loop ix in 0..nx {
+            var sm: i32 = -1
+            let h = r.eval_height(origin_x + (ix as f64) * spacing, origin_z + (iz as f64) * spacing, &sm)
+            g.height.push(h); orig_h.push(h); next_h.push(h)
+            g.flow_accum.push(1.0); g.sediment.push(0.0); g.exposed_rock.push(0.0)
+        }
+    }
+
+    // Bounded thermal talus & hydraulic downslope redistribution
+    let talus = spacing * 0.72
+    let dx = [1 as i64, -1, 0, 0]
+    let dz = [0 as i64, 0, 1, -1]
+    loop _ in 0..iters {
+        loop i in 0..n { next_h.ptr[i] = g.height.ptr[i] }
+        loop iz in 1..(nz - 1) {
+            loop ix in 1..(nx - 1) {
+                let idx = iz * nx + ix
+                let hc = g.height.ptr[idx]
+                var max_diff = 0.0
+                var best_nb: i64 = -1
+                loop d in 0..4 {
+                    let nb = (iz + dz[d]) * nx + (ix + dx[d])
+                    let diff = hc - g.height.ptr[nb]
+                    if diff > max_diff { max_diff = diff; best_nb = nb }
+                }
+                if best_nb >= 0 && max_diff > talus {
+                    let move_h = (max_diff - talus) * 0.22
+                    next_h.ptr[idx] -= move_h
+                    next_h.ptr[best_nb] += move_h
+                    g.exposed_rock.ptr[idx] += move_h
+                    g.sediment.ptr[best_nb] += move_h
+                }
+                if best_nb >= 0 {
+                    g.flow_accum.ptr[best_nb] += g.flow_accum.ptr[idx] * 0.15
+                }
+            }
+        }
+        loop i in 0..n { g.height.ptr[i] = next_h.ptr[i] }
+    }
+
+    var st = ErosionStats {}
+    var sum_d = 0.0
+    loop i in 0..n {
+        let d = math.abs_f64(g.height.ptr[i] - orig_h.ptr[i])
+        sum_d += d
+        if d > st.max_delta { st.max_delta = d }
+        if g.flow_accum.ptr[i] > st.max_flow { st.max_flow = g.flow_accum.ptr[i] }
+        if g.exposed_rock.ptr[i] > 0.05 { st.rock_cells += 1 }
+    }
+    st.mean_delta = if n > 0 { sum_d / (n as f64) } else { 0.0 }
+    return (g, st)
+}
+
+// ===========================================================================
+// Proof Scene Builders: Breakwater Reach, Alternate Inland, Compact Fixture
+// ===========================================================================
+
+/// Builds the **Breakwater Reach** coastal hydro survey route (512m x 512m, 160m loop).
+/// Tile boundaries at x=0 and z=0 pass directly through the Natural Arch and Tunnel Portal!
+up fn TerrainRecipe.breakwater_reach(alloc: mem.Allocator, seed: u64) -> TerrainRecipe {
+    var r = TerrainRecipe {
+        alloc: alloc,
+        style: TerrainStyle.BreakwaterReach,
+        seed: seed,
+        sea_level: 0.0,
+        world_half: 256.0,
+        chunk_size: 32.0,
+        pads: vec.Vec.new[PadStamp](alloc),
+        paint_stamps: vec.Vec.new[PaintStamp](alloc),
+        trail: vec.Vec.new[TrailPoint](alloc),
+        vol_ops: sf.FieldRecipe.new(alloc),
+    }
+
+    // Pinned pads: Start shelf, Lookout, Survey Tower Pad (recessed rock foundation), Culvert Pad, Arch South Mouth
+    r.pads.push(PadStamp { x: -34.0, z: -20.0, radius: 5.5, falloff: 5.0, target_y: 4.5, mat: MAT_GRASS })
+    r.pads.push(PadStamp { x: -10.0, z: 8.0, radius: 4.5, falloff: 4.0, target_y: 8.8, mat: MAT_PATH })
+    r.pads.push(PadStamp { x: 18.0, z: 24.0, radius: 5.5, falloff: 4.5, target_y: 10.5, mat: MAT_SCREE })
+    r.pads.push(PadStamp { x: 10.0, z: -8.0, radius: 4.5, falloff: 3.5, target_y: 4.2, mat: MAT_PATH })
+    r.pads.push(PadStamp { x: 0.0, z: 5.5, radius: 2.5, falloff: 2.5, target_y: 2.8, mat: MAT_PATH })
+
+    // Graded coastal switchback trail (gentle grade <= 14% along intended walking loop)
+    r.trail.push(TrailPoint { pos: v.vec3(-34.0, 4.5, -20.0), width: 3.0, falloff: 3.5 })
+    r.trail.push(TrailPoint { pos: v.vec3(-20.0, 5.8, -14.0), width: 2.8, falloff: 3.2 })
+    r.trail.push(TrailPoint { pos: v.vec3(-24.0, 7.2, -2.0), width: 2.8, falloff: 3.2 })
+    r.trail.push(TrailPoint { pos: v.vec3(-10.0, 8.8, 8.0), width: 2.8, falloff: 3.2 })
+    r.trail.push(TrailPoint { pos: v.vec3(0.0, 9.2, 16.0), width: 3.0, falloff: 3.0 })   // Arch crown (on x=0 seam!)
+    r.trail.push(TrailPoint { pos: v.vec3(14.0, 6.0, 18.0), width: 2.8, falloff: 3.2 })
+    r.trail.push(TrailPoint { pos: v.vec3(10.0, 4.2, -8.0), width: 2.8, falloff: 3.2 })  // Culvert pad
+
+    // 3D Volumetric Operations (promoted to volumetric extraction!):
+    // 1. Natural Arch mass spanning x = [-8, +8], z = [13, 19] (crosses tile seam x = 0!)
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.OrientedBox, combine: sf.CombineKind.Union, mat: MAT_CLIFF, smooth_k: 0.8,
+        p0: v.vec3(0.0, 6.2, 16.0), p1: v.vec3(8.0, 3.0, 3.2), radius: 0.8,
+    })
+    // 2. Arch Underpass Opening (cut underneath crown: allows walking BELOW arch at y ~ 3.2 while crossing ABOVE at y ~ 9.2!)
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut, mat: MAT_BORED_ROCK, cut_mat: MAT_BORED_ROCK, smooth_k: 0.3,
+        p0: v.vec3(0.0, 4.6, 10.0), p1: v.vec3(0.0, 4.6, 22.0), radius: 2.4,
+    })
+    // 3. Bored Service Tunnel (crosses tile seam z = 0! Sloping floor from (-10, 4.2, 8) to (-16, 3.6, -6))
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut, mat: MAT_BORED_ROCK, cut_mat: MAT_BORED_ROCK, smooth_k: 0.2,
+        p0: v.vec3(-10.0, 5.2, 8.0), p1: v.vec3(-16.0, 4.6, -6.0), radius: 2.1,
+    })
+    // 4. Small Cave Chamber off the service tunnel
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Sphere, combine: sf.CombineKind.Cut, mat: MAT_BORED_ROCK, cut_mat: MAT_BORED_ROCK, smooth_k: 0.35,
+        p0: v.vec3(-13.0, 5.0, 1.0), radius: 3.1,
+    })
+    // 5. Drainage Culvert passing genuinely underneath the Culvert Pad at (10, 4.2, -8)
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut, mat: MAT_BORED_ROCK, cut_mat: MAT_BORED_ROCK, smooth_k: 0.05,
+        p0: v.vec3(4.0, 2.2, -8.0), p1: v.vec3(16.0, 2.2, -8.0), radius: 1.0,
+    })
+    return r
+}
+
+/// Alternate inland highland recipe demonstrating reuse with different heights, materials & topology.
+up fn TerrainRecipe.inland_highland(alloc: mem.Allocator, seed: u64) -> TerrainRecipe {
+    var r = TerrainRecipe {
+        alloc: alloc,
+        style: TerrainStyle.InlandHighland,
+        seed: seed,
+        sea_level: -10.0,
+        world_half: 256.0,
+        chunk_size: 32.0,
+        pads: vec.Vec.new[PadStamp](alloc),
+        paint_stamps: vec.Vec.new[PaintStamp](alloc),
+        trail: vec.Vec.new[TrailPoint](alloc),
+        vol_ops: sf.FieldRecipe.new(alloc),
+    }
+    r.pads.push(PadStamp { x: 0.0, z: 0.0, radius: 6.0, falloff: 5.0, target_y: 12.0, mat: MAT_PATH })
+    return r
+}
+
+/// Compact 64m x 64m fast fixture with seam-crossing arch + tunnel for rapid tests.
+up fn TerrainRecipe.compact_fixture(alloc: mem.Allocator) -> TerrainRecipe {
+    var r = TerrainRecipe {
+        alloc: alloc,
+        style: TerrainStyle.CompactFixture,
+        seed: 42,
+        sea_level: -2.0,
+        world_half: 32.0,
+        chunk_size: 16.0,
+        pads: vec.Vec.new[PadStamp](alloc),
+        paint_stamps: vec.Vec.new[PaintStamp](alloc),
+        trail: vec.Vec.new[TrailPoint](alloc),
+        vol_ops: sf.FieldRecipe.new(alloc),
+    }
+    // Arch centered right on tile boundary x = 0!
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.OrientedBox, combine: sf.CombineKind.Union, mat: MAT_CLIFF, smooth_k: 0.4,
+        p0: v.vec3(0.0, 4.5, 4.0), p1: v.vec3(4.5, 2.2, 2.2), radius: 0.4,
+    })
+    _ = r.vol_ops.add(sf.FieldOp {
+        prim: sf.PrimKind.Capsule, combine: sf.CombineKind.Cut, mat: MAT_BORED_ROCK, cut_mat: MAT_BORED_ROCK, smooth_k: 0.15,
+        p0: v.vec3(0.0, 3.2, -1.0), p1: v.vec3(0.0, 3.2, 9.0), radius: 1.8,
+    })
+    return r
+}

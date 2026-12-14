@@ -1,13 +1,14 @@
 //! Tidebreak's instrument panel. The kit owns draw order and cached labels.
 //! The engine owns device textures and per-frame transfers.
-use kit.strata3d.render
-use kit.strata3d.texture
-use kit.strata3d.outlines
+use kit.strata3d.ui.gpu as sgpu
+use kit.strata3d.render.render
+use kit.strata3d.core.texture
+use kit.strata3d.ui.outlines
 use tide_type as face
 use kit.ui.layout
 use tide_menu
-use kit.strata3d.vulkan
-use kit.strata3d.ui_layer as layer
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.ui.layer as layer
 use kit.ui.draw as ui
 use kit.ui.controls as ctl
 use kit.text.font
@@ -66,7 +67,7 @@ fn upload(g: *vulkan.Gpu,hud: *Hud) -> bool {
     if !p.rounded_rect(0.0,0.0,64.0,64.0,24.0,24.0) || !pack(&sh,&rs,&m,&p,64,1.0,&hud.large) { return false }
     if !p.rounded_rect(0.0,0.0,32.0,32.0,12.0,12.0) || !pack(&sh,&rs,&m,&p,32,1.0,&hud.small) { return false }
     var pixels = texture.Pixels { width:spec.width as u32,height:spec.height as u32,rgba:sh.surface.rgba.ptr[0..sh.surface.rgba.len] }
-    return g.has_ui_image(spec.id) || g.ui_image(spec.id,&pixels)
+    return sgpu.has_ui_image(g,spec.id) || sgpu.ui_image(g,spec.id,&pixels)
 }
 
 fn icon(d: *ui.DrawList,id: u64,x: i32,y: i32,size: i32,tint: u32) {
@@ -246,7 +247,7 @@ up fn draw(hud: *Hud,book: *outlines.Book,r: *render.Renderer,s: *level.Station,
     let target = math.clamp_f64((h as f64/180.0+0.5) as i32 as f64*0.25,0.75,2.25)
     let scale = math.min_f64(target,w as f64/400.0)
     let l = &hud.content
-    if (hud.small.w == 0 || !g.has_ui_image(SKIN as ui.ImageId)) && !upload(g,hud) { return false }
+    if (hud.small.w == 0 || !sgpu.has_ui_image(g,SKIN as ui.ImageId)) && !upload(g,hud) { return false }
     if !l.begin(w,h,scale,14) { return false }
     defer l.pages.end_frame()
     if hud.menu.open {
@@ -255,5 +256,5 @@ up fn draw(hud: *Hud,book: *outlines.Book,r: *render.Renderer,s: *level.Station,
         if !mission(hud,s) || !help(hud,s,grabbed) { return false }
         marker(hud,r,s)
     }
-    return g.overlay_shapes(&l.list,&l.pages,book)
+    return sgpu.overlay_shapes(g,&l.list,&l.pages,book)
 }

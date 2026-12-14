@@ -1,38 +1,38 @@
 //! skytrail game checks, split out of src/checks.str when the games moved to games/ (run by build.ps1 test).
-use kit.strata3d.render
-use kit.strata3d.geometry
-use kit.strata3d.clearance
-use kit.strata3d.meshopt
-use kit.strata3d.simplify
-use kit.strata3d.lod
-use kit.strata3d.asset
-use kit.strata3d.atlas
-use kit.strata3d.cache
-use kit.strata3d.gltf
-use kit.strata3d.spline
-use kit.strata3d.uv
+use kit.strata3d.render.render
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.clearance
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.mesh.simplify
+use kit.strata3d.mesh.lod
+use kit.strata3d.assets.asset
+use kit.strata3d.mesh.atlas
+use kit.strata3d.assets.cache
+use kit.strata3d.assets.gltf
+use kit.strata3d.mesh.spline
+use kit.strata3d.mesh.uv
 use std.fs
 use std.math
 use std.mem
 use std.vec
-use kit.strata3d.solid
-use kit.strata3d.model
-use kit.strata3d.sdf
-use kit.strata3d.material
-use kit.strata3d.texture
-use kit.strata3d.texasset
-use kit.strata3d.world
-use kit.strata3d.sceneio
-use kit.strata3d.spatial
-use kit.strata3d.physics
+use kit.strata3d.mesh.solid
+use kit.strata3d.mesh.model
+use kit.strata3d.mesh.sdf
+use kit.strata3d.core.material
+use kit.strata3d.core.texture
+use kit.strata3d.assets.texasset
+use kit.strata3d.assets.world
+use kit.strata3d.assets.sceneio
+use kit.strata3d.physics.spatial
+use kit.strata3d.physics.physics
 use kit.physics.world as pworld
 use kit.physics.pogo
 use kit.media.png
-use kit.strata3d.lighting
+use kit.strata3d.core.lighting
 use kit.math.linalg as v
-use kit.strata3d.clock
-use kit.strata3d.camera as cam_motion
-use kit.strata3d.host
+use kit.strata3d.core.clock
+use kit.strata3d.core.camera as cam_motion
+use kit.strata3d.render.host
 use kit.window.run
 use flight
 use game
@@ -79,6 +79,7 @@ test "a miss advances the course once and a pause freezes simulation" {
 
 test "hidden Win32 host draws, resizes, pauses on lost focus and quits" {
     var sky = game.Skytrail {}
+    defer sky.free()
     var h = host.Host { game: &sky, config: run.WindowConfig { visible: false } }
     defer h.renderer.destroy()
     let app = run.App.new(&mem.heap) catch { panic("window setup failed") }
@@ -104,6 +105,7 @@ test "hidden Win32 host draws, resizes, pauses on lost focus and quits" {
 
 test "pointer mapping rejects margins and scales to pixels after resize" {
     var sky = game.Skytrail {}
+    defer sky.free()
     var h = host.Host { game: &sky, config: run.WindowConfig { visible: false } }
     defer h.renderer.destroy()
     assert(h.renderer.resize(800,450))
@@ -122,22 +124,29 @@ fn pointer(kind: run.EventKind) -> run.Event {
     return run.Event { window: 1, mods: 0, kind: kind }
 }
 
+// A left click on the settings panel: kit.ui buttons act on release.
+fn click(sky: *game.Skytrail, r: *render.Renderer, x: i64, y: i64) -> bool {
+    let down = sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,x,y)),r)
+    let release = sky.event(pointer(run.EventKind.MouseUp(run.MouseButton.Left,x,y)),r)
+    return down && release
+}
+
 test "clicking options is modal, and lost focus cancels automatic resume" {
     var sky = game.Skytrail {}
+    defer sky.free()
     var r = render.Renderer {}
     assert(r.resize(800,450))
     defer r.destroy()
     let options = pointer(run.EventKind.MouseDown(run.MouseButton.Left,730,21))
-    let done = pointer(run.EventKind.MouseDown(run.MouseButton.Left,515,350))
     let esc = pointer(run.EventKind.KeyDown(run.ESCAPE,0,false))
     assert(sky.event(options,&r) && sky.panel.open)
-    assert(sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,540,200)),&r))
+    assert(click(&sky,&r,541,195))
     assert(sky.panel.sensitivity == 2)
-    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,540,245)),&r)
+    click(&sky,&r,409,234)
     assert(sky.panel.invert)
-    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,540,285)),&r)
+    click(&sky,&r,409,273)
     assert(!sky.panel.marker)
-    assert(sky.event(done,&r) && !sky.panel.open && !sky.running())
+    assert(click(&sky,&r,513,322) && !sky.panel.open && !sky.running())
     sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,400,401)),&r)
     assert(sky.running())
     sky.event(options,&r)
@@ -145,13 +154,14 @@ test "clicking options is modal, and lost focus cancels automatic resume" {
     assert(sky.event(esc,&r) && sky.running())
     sky.event(options,&r)
     sky.event(pointer(run.EventKind.Focused(false)),&r)
-    sky.event(done,&r)
-    assert(!sky.running())
+    click(&sky,&r,513,322)
+    assert(!sky.panel.open && !sky.running())
     assert(!sky.event(esc,&r))
 }
 
 test "scaled drag steers, inversion reverses climb, capture loss releases controls" {
     var sky = game.Skytrail {}
+    defer sky.free()
     sky.panel.grab = false
     var h = host.Host { game: &sky, config: run.WindowConfig { visible: false } }
     defer h.renderer.destroy()
@@ -186,6 +196,7 @@ test "raw steering, left alt release, click recapture and focus safety" {
     let app = run.App.new(&mem.heap) catch { panic("window setup failed") }
     defer app.free()
     var sky = game.Skytrail {}
+    defer sky.free()
     var r = render.Renderer {}
     defer r.destroy()
     assert(r.resize(800,450))
@@ -216,18 +227,19 @@ test "raw steering, left alt release, click recapture and focus safety" {
 
 test "window page keeps independent display and control settings" {
     var sky = game.Skytrail {}
+    defer sky.free()
     var r = render.Renderer {}
     defer r.destroy()
     assert(r.resize(800,450))
     sky.options()
-    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,500,96)),&r)
+    click(&sky,&r,522,107)
     assert(sky.panel.window_tab)
-    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,500,150)),&r)
+    click(&sky,&r,522,156)
     assert(sky.win.fullscreen)
-    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,470,200)),&r)
+    click(&sky,&r,474,195)
     assert(sky.win.size_pending && sky.win.size == 1280 && !sky.win.fullscreen)
-    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,545,245)),&r)
-    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,545,285)),&r)
+    click(&sky,&r,409,234)
+    click(&sky,&r,409,273)
     assert(!r.vsync && !sky.panel.grab)
     assert(!sky.panel.invert && sky.panel.marker)
     sky.options()

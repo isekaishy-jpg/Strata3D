@@ -1,0 +1,671 @@
+//! Versioned binary asset format (.s3d) for Strata3D.
+//! Stores materials, multi-component meshes with 3x4 affine transforms, LOD chains,
+//! exact AABB/bounding-sphere volumes, a 64-bit content dependency hash, and a
+//! CRC-32 integrity checksum. Deterministic encoding and strict validation on load.
+
+use kit.math.linalg as v
+use std.bin
+use std.fs
+use std.hash
+use std.mem
+use std.vec
+use kit.strata3d.core.geometry
+use kit.strata3d.core.affine
+use kit.strata3d.core.material
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.mesh.lod
+use kit.strata3d.mesh.model
+use kit.strata3d.assets.texasset
+up let MAGIC: u32 = 0x41443353 // "S3DA" little-endian
+up let MIN_VERSION: u32 = 1
+up let VERSION: u32 = 2
+let HEADER_BYTES: i64 = 40
+
+// Compile-time GPU ABI layout invariants
+assert(sizeof(geometry.Vertex) == 48)
+assert(sizeof(material.Surface) == 80)
+assert(sizeof(material.Instance) == 128)
+
+up type AssetErr =
+    | BadMagic
+    | UnsupportedVersion
+    | Truncated
+    | CorruptedChecksum
+    | InvalidCount
+    | InvalidIndex
+    | InvalidValue
+    | IoFailed
+
+up type AssetHeader = {
+    version: u32 = 1,
+    flags: u32 = 0,
+    crc32: u32 = 0,
+    content_hash: u64 = 0,
+    material_count: u32 = 0,
+    component_count: u32 = 0,
+    payload_bytes: u64 = 0,
+}
+
+up type AssetComponent = {
+    material_slot: i64 = 0,
+    layer: i64 = 0,
+    transform: [12]f32 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+    bounds: meshopt.Bounds = meshopt.Bounds {},
+    lods: lod.LodChain,
+}
+
+up type Asset = {
+    content_hash: u64 = 0,
+    bounds: meshopt.Bounds = meshopt.Bounds {},
+    materials: vec.Vec[material.Surface],
+    components: vec.Vec[AssetComponent],
+    textures: vec.Vec[texasset.TextureAsset],
+    material_textures: vec.Vec[texasset.MaterialTextures],
+}
+
+type F32Bits = union { f: f32, u: u32 }
+type F64Bits = union { f: f64, u: u64 }
+
+fn f32_to_u32(x: f32) -> u32 {
+    let b = F32Bits { f: x }
+    return b.u
+}
+
+fn u32_to_f32(u: u32) -> f32 {
+    let b = F32Bits { u: u }
+    return b.f
+}
+
+fn f64_to_u64(x: f64) -> u64 {
+    let b = F64Bits { f: x }
+    return b.u
+}
+
+fn u64_to_f64(u: u64) -> f64 {
+    let b = F64Bits { u: u }
+    return b.f
+}
+
+fn write_f32(w: *bin.Writer, x: f32) {
+    w.write_u32_le(f32_to_u32(x))
+}
+
+fn write_f64(w: *bin.Writer, x: f64) {
+    w.write_u64_le(f64_to_u64(x))
+}
+
+fn read_f32(r: *bin.Reader) -> f32 ! AssetErr {
+    let u = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    if (u & 0x7f800000) == 0x7f800000 { return err(AssetErr.InvalidValue) }
+    return ok(u32_to_f32(u))
+}
+
+fn read_f64(r: *bin.Reader) -> f64 ! AssetErr {
+    let u = r.read_u64_le() catch { return err(AssetErr.Truncated) }
+    if (u & 0x7ff0000000000000) == 0x7ff0000000000000 { return err(AssetErr.InvalidValue) }
+    return ok(u64_to_f64(u))
+}
+
+fn write_bounds(w: *bin.Writer, b: meshopt.Bounds) {
+    write_f64(w, b.lo.x)
+    write_f64(w, b.lo.y)
+    write_f64(w, b.lo.z)
+    write_f64(w, b.hi.x)
+    write_f64(w, b.hi.y)
+    write_f64(w, b.hi.z)
+    write_f64(w, b.sphere.center.x)
+    write_f64(w, b.sphere.center.y)
+    write_f64(w, b.sphere.center.z)
+    write_f64(w, b.sphere.radius)
+}
+
+fn read_bounds(r: *bin.Reader) -> meshopt.Bounds ! AssetErr {
+    let lx = try read_f64(r)
+    let ly = try read_f64(r)
+    let lz = try read_f64(r)
+    let hx = try read_f64(r)
+    let hy = try read_f64(r)
+    let hz = try read_f64(r)
+    let sx = try read_f64(r)
+    let sy = try read_f64(r)
+    let sz = try read_f64(r)
+    let sr = try read_f64(r)
+    if lx > hx || ly > hy || lz > hz || sr < 0.0 { return err(AssetErr.InvalidValue) }
+    let lo = v.vec3(lx, ly, lz)
+    let hi = v.vec3(hx, hy, hz)
+    return ok(meshopt.Bounds {
+        lo: lo,
+        hi: hi,
+        center: lo.add(hi).scale(0.5),
+        extents: hi.sub(lo).scale(0.5),
+        sphere: meshopt.Sphere { center: v.vec3(sx, sy, sz), radius: sr },
+    })
+}
+
+fn write_surface(w: *bin.Writer, s: material.Surface) {
+    loop i in 0..3 { write_f32(w, s.base_color[i]) }
+    write_f32(w, s.base_metalness)
+    write_f32(w, s.base_weight)
+    write_f32(w, s.base_diffuse_roughness)
+    write_f32(w, s.specular_roughness)
+    write_f32(w, s.specular_ior)
+    loop i in 0..3 { write_f32(w, s.specular_color[i]) }
+    write_f32(w, s.specular_weight)
+    loop i in 0..3 { write_f32(w, s.emission_color[i]) }
+    write_f32(w, s.emission_luminance)
+    write_f32(w, s.geometry_opacity)
+    write_f32(w, s.alpha_cutoff)
+}
+
+fn read_surface(r: *bin.Reader) -> material.Surface ! AssetErr {
+    var s = material.Surface {}
+    loop i in 0..3 { s.base_color[i] = try read_f32(r) }
+    s.base_metalness = try read_f32(r)
+    s.base_weight = try read_f32(r)
+    s.base_diffuse_roughness = try read_f32(r)
+    s.specular_roughness = try read_f32(r)
+    s.specular_ior = try read_f32(r)
+    loop i in 0..3 { s.specular_color[i] = try read_f32(r) }
+    s.specular_weight = try read_f32(r)
+    loop i in 0..3 { s.emission_color[i] = try read_f32(r) }
+    s.emission_luminance = try read_f32(r)
+    s.geometry_opacity = try read_f32(r)
+    s.alpha_cutoff = try read_f32(r)
+    return ok(s)
+}
+
+fn write_vertex(w: *bin.Writer, vt: geometry.Vertex) {
+    write_f32(w, vt.position[0])
+    write_f32(w, vt.position[1])
+    write_f32(w, vt.position[2])
+    write_f32(w, vt.normal[0])
+    write_f32(w, vt.normal[1])
+    write_f32(w, vt.normal[2])
+    write_f32(w, vt.tangent[0])
+    write_f32(w, vt.tangent[1])
+    write_f32(w, vt.tangent[2])
+    write_f32(w, vt.tangent[3])
+    write_f32(w, vt.uv[0])
+    write_f32(w, vt.uv[1])
+}
+
+fn read_vertex(r: *bin.Reader) -> geometry.Vertex ! AssetErr {
+    let px = try read_f32(r)
+    let py = try read_f32(r)
+    let pz = try read_f32(r)
+    let nx = try read_f32(r)
+    let ny = try read_f32(r)
+    let nz = try read_f32(r)
+    let tx = try read_f32(r)
+    let ty = try read_f32(r)
+    let tz = try read_f32(r)
+    let tw = try read_f32(r)
+    let u = try read_f32(r)
+    let w = try read_f32(r)
+    return ok(geometry.Vertex {
+        position: [px, py, pz],
+        normal: [nx, ny, nz],
+        tangent: [tx, ty, tz, tw],
+        uv: [u, w],
+    })
+}
+
+up fn Asset.new(content_hash: u64) -> Asset {
+    return Asset {
+        content_hash: content_hash,
+        bounds: meshopt.Bounds {},
+        materials: vec.Vec.new[material.Surface](&mem.heap),
+        components: vec.Vec.new[AssetComponent](&mem.heap),
+        textures: vec.Vec.new[texasset.TextureAsset](&mem.heap),
+        material_textures: vec.Vec.new[texasset.MaterialTextures](&mem.heap),
+    }
+}
+
+up fn Asset.destroy(a: *Asset) {
+    loop i in 0..a.components.len {
+        a.components.ptr[i].lods.destroy()
+    }
+    loop i in 0..a.textures.len {
+        a.textures.ptr[i].destroy()
+    }
+    a.components.free()
+    a.materials.free()
+    a.textures.free()
+    a.material_textures.free()
+}
+
+up fn Asset.recompute_bounds(a: *Asset) {
+    if a.components.len == 0 {
+        a.bounds = meshopt.Bounds {}
+        return
+    }
+    var lo = v.Vec3 {}
+    var hi = v.Vec3 {}
+    var first = true
+    loop i in 0..a.components.len {
+        let c = &a.components.ptr[i]
+        let f = affine.frame(affine.from_rows(c.transform))
+        // Include every LOD since a QEM collapse can extend past level zero.
+        loop level in 0..c.lods.levels.len {
+            let vertices = &c.lods.levels.ptr[level].mesh.vertices
+            loop j in 0..vertices.len {
+                let p = f.point(vertices.ptr[j].point())
+                if first { lo = p hi = p first = false }
+                if p.x < lo.x { lo.x = p.x }
+                if p.y < lo.y { lo.y = p.y }
+                if p.z < lo.z { lo.z = p.z }
+                if p.x > hi.x { hi.x = p.x }
+                if p.y > hi.y { hi.y = p.y }
+                if p.z > hi.z { hi.z = p.z }
+            }
+        }
+    }
+    let center = lo.add(hi).scale(0.5)
+    let ext = hi.sub(lo).scale(0.5)
+    a.bounds = meshopt.Bounds {
+        lo: lo,
+        hi: hi,
+        center: center,
+        extents: ext,
+        sphere: meshopt.Sphere { center: center, radius: ext.length() },
+    }
+}
+
+/// Build a multi-component `Asset` (with optimized LOD chains) from a procedural `model.Model`.
+up fn Asset.from_model(
+    mdl: *model.Model,
+    mats: []material.Surface,
+    lod_cfg: lod.LodConfig,
+    content_hash: u64,
+) -> Asset {
+    var a = Asset.new(content_hash)
+    loop i in 0..mats.len {
+        a.materials.push(mats[i])
+    }
+    loop i in 0..mdl.parts.len {
+        let p = &mdl.parts.ptr[i]
+        let chain = lod.LodChain.build(&p.mesh, lod_cfg)
+        a.components.push(AssetComponent {
+            material_slot: p.slot,
+            layer: p.layer,
+            bounds: chain.bounds,
+            lods: chain,
+        })
+    }
+    a.recompute_bounds()
+    return a
+}
+
+/// Extract a `model.Model` at `lod_index` (clamped per component) for rendering or export.
+up fn Asset.to_model(a: *Asset, lod_index: i64) -> model.Model {
+    var mdl = model.Model.new()
+    loop i in 0..a.components.len {
+        let c = &a.components.ptr[i]
+        if c.lods.levels.len == 0 { continue }
+        var li = lod_index
+        if li < 0 { li = 0 }
+        if li >= c.lods.levels.len { li = c.lods.levels.len - 1 }
+        let src = &c.lods.levels.ptr[li].mesh
+        let dst = mdl.part(c.material_slot, c.layer)
+        let frame = affine.frame(affine.from_rows(c.transform))
+        frame.append(dst,src)
+        meshopt.recompute_aabb(dst)
+    }
+    return mdl
+}
+
+fn write_texture_asset(w: *bin.Writer, t: *texasset.TextureAsset) {
+    w.write_u64_le(t.id)
+    w.write_u8(t.storage as u8)
+    w.write_u8(t.color_space as u8)
+    w.write_u8(t.sampler.wrap_u as u8)
+    w.write_u8(t.sampler.wrap_v as u8)
+    w.write_u8(t.sampler.min_filter as u8)
+    w.write_u8(t.sampler.mag_filter as u8)
+    w.write_u8(if t.sampler.mipmaps { 1 as u8 } else { 0 as u8 })
+    w.write_u8(0 as u8)
+    w.write_u32_le(t.sampler.anisotropy)
+    w.write_u32_le(t.width)
+    w.write_u32_le(t.height)
+    w.write_u32_le(t.uri.len as u32)
+    if t.uri.len > 0 { w.write_bytes(t.uri.ptr[0..t.uri.len]) }
+    w.write_u32_le(t.data.len as u32)
+    if t.data.len > 0 { w.write_bytes(t.data.ptr[0..t.data.len]) }
+}
+
+fn read_texture_asset(r: *bin.Reader) -> texasset.TextureAsset ! AssetErr {
+    let id = r.read_u64_le() catch { return err(AssetErr.Truncated) }
+    let st_b = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let cs_b = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let wu_b = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let wv_b = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let min_b = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let mag_b = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let mip_b = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let _pad = r.read_u8() catch { return err(AssetErr.Truncated) }
+    let aniso = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    let width = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    let height = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+
+    let st = texasset.StorageKind.from(st_b)
+    let cs = texasset.ColorSpace.from(cs_b)
+    let wu = texasset.WrapMode.from(wu_b)
+    let wv = texasset.WrapMode.from(wv_b)
+    let min_f = texasset.FilterMode.from(min_b)
+    let mag_f = texasset.FilterMode.from(mag_b)
+    if st == null || cs == null || wu == null || wv == null || min_f == null || mag_f == null || mip_b > 1 {
+        return err(AssetErr.InvalidValue)
+    }
+
+    let uri_len = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    if uri_len > 4096 || (uri_len as i64) > r.remaining() { return err(AssetErr.InvalidCount) }
+    var uri_v = vec.Vec.new[u8](&mem.heap)
+    errdefer uri_v.free()
+    if uri_len > 0 {
+        let ubytes = r.read_bytes(uri_len as i64) catch { return err(AssetErr.Truncated) }
+        uri_v.reserve(uri_len as i64)
+        loop i in 0..(uri_len as i64) { uri_v.push(ubytes[i]) }
+    }
+
+    let data_len = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    if data_len > 67108864 || (data_len as i64) > r.remaining() { return err(AssetErr.InvalidCount) }
+    var data_v = vec.Vec.new[u8](&mem.heap)
+    errdefer data_v.free()
+    if data_len > 0 {
+        let dbytes = r.read_bytes(data_len as i64) catch { return err(AssetErr.Truncated) }
+        data_v.reserve(data_len as i64)
+        loop i in 0..(data_len as i64) { data_v.push(dbytes[i]) }
+    }
+
+    var t = texasset.TextureAsset {
+        id: id,
+        uri: uri_v,
+        color_space: cs,
+        sampler: texasset.SamplerDesc {
+            wrap_u: wu,
+            wrap_v: wv,
+            min_filter: min_f,
+            mag_filter: mag_f,
+            mipmaps: mip_b != 0,
+            anisotropy: aniso,
+        },
+        storage: st,
+        width: width,
+        height: height,
+        data: data_v,
+    }
+    if !t.valid() {
+        t.destroy()
+        return err(AssetErr.InvalidValue)
+    }
+    return ok(t)
+}
+
+fn write_mat_textures(w: *bin.Writer, mt: texasset.MaterialTextures) {
+    w.write_u32_le(mt.base_color as u32)
+    w.write_u32_le(mt.normal as u32)
+    w.write_u32_le(mt.orm as u32)
+    w.write_u32_le(mt.emission as u32)
+    write_f32(w, mt.normal_scale)
+    write_f32(w, mt.occlusion_strength)
+    write_f32(w, mt.uv_scale[0])
+    write_f32(w, mt.uv_scale[1])
+    write_f32(w, mt.uv_offset[0])
+    write_f32(w, mt.uv_offset[1])
+    write_f32(w, mt.uv_rotation)
+    w.write_u8(if mt.alpha_mask { 1 as u8 } else { 0 as u8 })
+    w.write_u8(0 as u8)
+    w.write_u8(0 as u8)
+    w.write_u8(0 as u8)
+}
+
+fn read_mat_textures(r: *bin.Reader, tex_count: i64) -> texasset.MaterialTextures ! AssetErr {
+    let b = (r.read_u32_le() catch { return err(AssetErr.Truncated) }) as i32
+    let n = (r.read_u32_le() catch { return err(AssetErr.Truncated) }) as i32
+    let o = (r.read_u32_le() catch { return err(AssetErr.Truncated) }) as i32
+    let e = (r.read_u32_le() catch { return err(AssetErr.Truncated) }) as i32
+    if b < -1 || (b as i64) >= tex_count || n < -1 || (n as i64) >= tex_count || o < -1 || (o as i64) >= tex_count || e < -1 || (e as i64) >= tex_count {
+        return err(AssetErr.InvalidIndex)
+    }
+    let ns = try read_f32(r)
+    let os = try read_f32(r)
+    let us0 = try read_f32(r)
+    let us1 = try read_f32(r)
+    let uo0 = try read_f32(r)
+    let uo1 = try read_f32(r)
+    let ur = try read_f32(r)
+    let am = r.read_u8() catch { return err(AssetErr.Truncated) }
+    _ = r.read_u8() catch { return err(AssetErr.Truncated) }
+    _ = r.read_u8() catch { return err(AssetErr.Truncated) }
+    _ = r.read_u8() catch { return err(AssetErr.Truncated) }
+    if am > 1 { return err(AssetErr.InvalidValue) }
+    return ok(texasset.MaterialTextures {
+        base_color: b,
+        normal: n,
+        orm: o,
+        emission: e,
+        normal_scale: ns,
+        occlusion_strength: os,
+        uv_scale: [us0, us1],
+        uv_offset: [uo0, uo1],
+        uv_rotation: ur,
+        alpha_mask: am != 0,
+    })
+}
+
+fn encode_version(a: *Asset, ver: u32) -> vec.Vec[u8] {
+    var payload = bin.Writer.new(&mem.heap, 4096)
+    defer payload.free()
+
+    a.recompute_bounds()
+    write_bounds(&payload, a.bounds)
+    loop i in 0..a.materials.len {
+        write_surface(&payload, a.materials.ptr[i])
+    }
+    loop i in 0..a.components.len {
+        let c = &a.components.ptr[i]
+        payload.write_u32_le(c.material_slot as u32)
+        payload.write_u32_le(c.layer as u32)
+        loop k in 0..12 { write_f32(&payload, c.transform[k]) }
+        write_bounds(&payload, c.bounds)
+        payload.write_u32_le(c.lods.levels.len as u32)
+        loop li in 0..c.lods.levels.len {
+            let lv = &c.lods.levels.ptr[li]
+            write_f64(&payload, lv.geometric_error)
+            write_f64(&payload, lv.normalized_error)
+            payload.write_u32_le(lv.mesh.vertices.len as u32)
+            payload.write_u32_le(lv.mesh.indices.len as u32)
+            loop vi in 0..lv.mesh.vertices.len {
+                write_vertex(&payload, lv.mesh.vertices.ptr[vi])
+            }
+            loop ii in 0..lv.mesh.indices.len {
+                payload.write_u32_le(lv.mesh.indices.ptr[ii])
+            }
+        }
+    }
+
+    if ver >= 2 {
+        payload.write_u32_le(a.textures.len as u32)
+        loop i in 0..a.textures.len {
+            write_texture_asset(&payload, &a.textures.ptr[i])
+        }
+        payload.write_u32_le(a.material_textures.len as u32)
+        loop i in 0..a.material_textures.len {
+            write_mat_textures(&payload, a.material_textures.ptr[i])
+        }
+    }
+
+    let pbytes = payload.bytes()
+    let checksum = hash.crc32_bytes(pbytes)
+
+    var out = bin.Writer.new(&mem.heap, HEADER_BYTES + pbytes.len)
+    out.write_u32_le(MAGIC)
+    out.write_u32_le(ver)
+    out.write_u32_le(0 as u32)
+    out.write_u32_le(checksum)
+    out.write_u64_le(a.content_hash)
+    out.write_u32_le(a.materials.len as u32)
+    out.write_u32_le(a.components.len as u32)
+    out.write_u64_le(pbytes.len as u64)
+    out.write_bytes(pbytes)
+    return out.buf
+}
+
+/// Deterministically encode an `Asset` into `.s3d` v2 binary bytes (including persistent textures).
+up fn encode(a: *Asset) -> vec.Vec[u8] {
+    return encode_version(a, VERSION)
+}
+
+/// Encode an `Asset` in legacy `.s3d` v1 format (geometry & scalar materials only).
+up fn encode_v1(a: *Asset) -> vec.Vec[u8] {
+    return encode_version(a, 1 as u32)
+}
+
+/// Validate and parse only the 40-byte `.s3d` header (for fast cache freshness checks).
+up fn peek_header(data: []u8) -> AssetHeader ! AssetErr {
+    if data.len < HEADER_BYTES { return err(AssetErr.Truncated) }
+    var r = bin.Reader.new(data)
+    let magic = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    if magic != MAGIC { return err(AssetErr.BadMagic) }
+    let ver = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    if ver < MIN_VERSION || ver > VERSION { return err(AssetErr.UnsupportedVersion) }
+    let flags = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    let crc = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    let chash = r.read_u64_le() catch { return err(AssetErr.Truncated) }
+    let mcount = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    let ccount = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+    let pbytes = r.read_u64_le() catch { return err(AssetErr.Truncated) }
+    if mcount > 4096 || ccount > 4096 { return err(AssetErr.InvalidCount) }
+    if flags != 0 { return err(AssetErr.InvalidValue) }
+    if pbytes != (data.len-HEADER_BYTES) as u64 {
+        return err(AssetErr.Truncated)
+    }
+    let actual_crc = hash.crc32_bytes(data[HEADER_BYTES..data.len])
+    if actual_crc != crc {
+        return err(AssetErr.CorruptedChecksum)
+    }
+    return ok(AssetHeader {
+        version: ver,
+        flags: flags,
+        crc32: crc,
+        content_hash: chash,
+        material_count: mcount,
+        component_count: ccount,
+        payload_bytes: pbytes,
+    })
+}
+
+/// Decode and validate a `.s3d` binary buffer into an `Asset`.
+up fn decode(data: []u8) -> Asset ! AssetErr {
+    let hdr = try peek_header(data)
+    var r = bin.Reader.new(data[HEADER_BYTES..data.len])
+
+    var a = Asset.new(hdr.content_hash)
+    errdefer a.destroy()
+
+    a.bounds = try read_bounds(&r)
+
+    a.materials.reserve(hdr.material_count as i64)
+    loop i in 0..(hdr.material_count as i64) {
+        a.materials.push(try read_surface(&r))
+    }
+
+    a.components.reserve(hdr.component_count as i64)
+    loop ci in 0..(hdr.component_count as i64) {
+        let slot = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+        if slot >= hdr.material_count { return err(AssetErr.InvalidIndex) }
+        let layer = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+        var xform: [12]f32 = [0.0; 12]
+        loop k in 0..12 { xform[k] = try read_f32(&r) }
+        let cbounds = try read_bounds(&r)
+        let lcount = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+        if lcount == 0 || lcount > 8 { return err(AssetErr.InvalidCount) }
+
+        var levels = vec.Vec.new[lod.LodLevel](&mem.heap)
+        errdefer {
+            loop li in 0..levels.len { levels.ptr[li].mesh.destroy() }
+            levels.free()
+        }
+        levels.reserve(lcount as i64)
+
+        loop li in 0..(lcount as i64) {
+            let g_err = try read_f64(&r)
+            let n_err = try read_f64(&r)
+            let vcount = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+            let icount = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+            if g_err < 0.0 || n_err < 0.0 { return err(AssetErr.InvalidValue) }
+            if vcount < 3 || icount < 3 || vcount > 4000000 || icount > 12000000 || (icount % 3) != 0 {
+                return err(AssetErr.InvalidCount)
+            }
+            if vcount as i64*48 + icount as i64*4 > r.remaining() { return err(AssetErr.Truncated) }
+            var mesh = geometry.Mesh.new()
+            errdefer mesh.destroy()
+            mesh.vertices.reserve(vcount as i64)
+            mesh.indices.reserve(icount as i64)
+            loop vi in 0..(vcount as i64) {
+                mesh.vertices.push(try read_vertex(&r))
+            }
+            loop ii in 0..(icount as i64) {
+                let idx = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+                if idx >= vcount { return err(AssetErr.InvalidIndex) }
+                mesh.indices.push(idx)
+            }
+            meshopt.recompute_aabb(&mesh)
+            levels.push(lod.LodLevel {
+                mesh: mesh,
+                geometric_error: g_err,
+                normalized_error: n_err,
+                triangles: (icount / 3) as i64,
+            })
+        }
+
+        a.components.push(AssetComponent {
+            material_slot: slot as i64,
+            layer: layer as i64,
+            transform: xform,
+            bounds: cbounds,
+            lods: lod.LodChain { levels: levels, bounds: cbounds },
+        })
+    }
+
+    if hdr.version >= 2 {
+        let tcount = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+        if tcount > 4096 { return err(AssetErr.InvalidCount) }
+        a.textures.reserve(tcount as i64)
+        loop ti in 0..(tcount as i64) {
+            a.textures.push(try read_texture_asset(&r))
+        }
+        let mtcount = r.read_u32_le() catch { return err(AssetErr.Truncated) }
+        if mtcount > 4096 || (mtcount != 0 && mtcount != hdr.material_count) {
+            return err(AssetErr.InvalidCount)
+        }
+        a.material_textures.reserve(mtcount as i64)
+        loop mi in 0..(mtcount as i64) {
+            a.material_textures.push(try read_mat_textures(&r, a.textures.len))
+        }
+    }
+
+    if r.remaining() != 0 {
+        return err(AssetErr.Truncated)
+    }
+    // Older version-one files stored local bounds even for translated parts.
+    a.recompute_bounds()
+    return ok(a)
+}
+
+/// Write a `.s3d` asset to disk.
+up fn save(path: str, a: *Asset) -> i64 ! AssetErr {
+    var bytes = encode(a)
+    defer bytes.free()
+    let written = fs.write_file(path, bytes.slice()) catch { return err(AssetErr.IoFailed) }
+    if written != bytes.len { return err(AssetErr.IoFailed) }
+    return ok(bytes.len)
+}
+
+/// Load and validate a `.s3d` asset from disk.
+up fn load(path: str) -> Asset ! AssetErr {
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    let raw = fs.read_file(path, &scratch) catch { return err(AssetErr.IoFailed) }
+    return decode(raw)
+}

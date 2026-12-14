@@ -6,11 +6,11 @@ use tide_audio
 use kit.physics.pogo as p
 use kit.math.linalg as v
 use kit.window.run
-use kit.strata3d.controls
-use kit.strata3d.render
-use kit.strata3d.clock
+use kit.strata3d.core.controls
+use kit.strata3d.render.render
+use kit.strata3d.core.clock
 use std.math
-use kit.strata3d.hud
+use hud
 use tide_hud
 use tide_menu
 

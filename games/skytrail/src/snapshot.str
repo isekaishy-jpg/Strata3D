@@ -1,4 +1,4 @@
-use kit.strata3d.render
+use kit.strata3d.render.render
 use game
 use std.mem
 use std.fs
@@ -9,6 +9,7 @@ fn save(path: str, page: i64) -> i64 {
     if !r.resize(800, 450) { return 1 }
     defer r.destroy()
     var g = game.Skytrail {}
+    defer g.free()
     if page != 0 { g.options() }
     g.panel.window_tab = page == 2
     g.win.size = 1280

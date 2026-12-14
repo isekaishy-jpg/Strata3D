@@ -1,16 +1,17 @@
 //! Exercise the actual post-tonemap pass, including glyph transfers, without opening a window.
-use kit.strata3d.render
+use kit.strata3d.ui.gpu as sgpu
+use kit.strata3d.render.render
 use kit.math.linalg as v
 use std.vec
-use kit.strata3d.outlines
+use kit.strata3d.ui.outlines
 use kit.text.slug
 use kit.text.slug_gdi
 use kit.text.font
 use kit.text.label
 use kit.vector.path
-use kit.strata3d.overlay
-use kit.strata3d.texture
-use kit.strata3d.ui_pixels
+use kit.strata3d.gpu.overlay
+use kit.strata3d.core.texture
+use kit.strata3d.ui.pixels as ui_pixels
 use kit.ui.draw as ui
 use kit.ui.controls as ctl
 use kit.text.atlas
@@ -53,8 +54,8 @@ fn filtering(r: *render.Renderer,cpu: *render.Renderer,p: *atlas.Atlas,list: *ui
     var tex = texture.Pixels { width:16,height:8,rgba:data[0..512] }
     let soft = ui.ImageSpec { id:1 as ui.ImageId,width:16,height:8 }
     let hard = ui.ImageSpec { id:2 as ui.ImageId,width:16,height:8 }
-    assert(g.ui_image(soft.id,&tex) && data[141] == 255)
-    assert(g.ui_image_filtered(hard.id,&tex,overlay.Filter.Nearest))
+    assert(sgpu.ui_image(g,soft.id,&tex) && data[141] == 255)
+    assert(sgpu.ui_image_filtered(g,hard.id,&tex,overlay.Filter.Nearest))
     var images = [ui_pixels.Image { id:soft.id,pixels:tex },
         ui_pixels.Image { id:hard.id,pixels:tex,filter:overlay.Filter.Nearest }]
     let white = ui.color(0xffffff,255)
@@ -72,7 +73,7 @@ fn filtering(r: *render.Renderer,cpu: *render.Renderer,p: *atlas.Atlas,list: *ui
         assert(list.push_image(ctl.rect(0,16,16,8),soft,fade,white))
         list.pop_clip()
         assert(ui_pixels.render(cpu.color.pixels,list,p,images[0..2]))
-        assert(g.overlay_list(list,p))
+        assert(sgpu.overlay_list(g,list,p))
         assert(g.ui_batch.spans.len == 4 && g.ui_batch.upload_bytes == 0)
         p.end_frame()
         r.finish()
@@ -136,7 +137,7 @@ fn curves(r: *render.Renderer,cpu: *render.Renderer,p: *atlas.Atlas,list: *ui.Dr
         assert(outlines.draw(list,41,ui.px_rect(0,64,32,96),ui.color(0xff0000,128)))
         list.pop_clip()
         assert(ui_pixels.render_shapes(cpu.color.pixels,list,p,images[0..0],&book))
-        assert(g.overlay_shapes(list,p,&book))
+        assert(sgpu.overlay_shapes(g,list,p,&book))
         assert(g.ui_batch.spans.len == 4)
         p.end_frame()
         r.finish()
@@ -158,13 +159,13 @@ fn curves(r: *render.Renderer,cpu: *render.Renderer,p: *atlas.Atlas,list: *ui.Dr
     assert(disc != null)
     var verts = vec.Vec.new[overlay.WorldVertex](&mem.heap)
     defer verts.free()
-    overlay.world_shape(&verts,disc,v.vec3(-1.0,1.0,2.0),v.vec3(0.0625,0.0,0.0),v.vec3(0.0,-0.0625,0.0),0xffffffff)
+    sgpu.world_shape(&verts,disc,v.vec3(-1.0,1.0,2.0),v.vec3(0.0625,0.0,0.0),v.vec3(0.0,-0.0625,0.0),0xffffffff)
     loop frame in 0..2 {
         r.begin(render.Camera {},0)
         if frame == 1 {
             r.triangle(v.vec3(-1.0,-1.0,1.0),v.vec3(1.0,-1.0,1.0),v.vec3(0.0,1.0,1.0),0x00ff00)
         }
-        assert(g.world_outlines(&book,verts.ptr[0..verts.len]))
+        assert(sgpu.world_outlines(g,&book,verts.ptr[0..verts.len]))
         r.finish()
         let px = r.color.pixels.data_of()
         assert(!r.failed_gpu && g.outline_loads == 2)
@@ -191,7 +192,7 @@ up fn main() -> i64 {
     rgba[0] = 0
     var pixels = texture.Pixels { width:3,height:3,rgba:rgba[0..36] }
     let id = 0 as ui.ImageId
-    assert(g.ui_image(id,&pixels))
+    assert(sgpu.ui_image(g,id,&pixels))
     var images = [ui_pixels.Image { id:id,pixels:pixels }]
     let borders = ui.Borders { left:1,top:1,right:1,bottom:1 }
     let panel = ui.NineSlice { image:ui.ImageSpec { id:id,width:3,height:3 },
@@ -217,7 +218,7 @@ up fn main() -> i64 {
         list.push_text_quads(0,0,quads[0..2])
         list.pop_clip()
         assert(ui_pixels.render(cpu.color.pixels,&list,&p,images[0..1]))
-        assert(g.overlay_list(&list,&p))
+        assert(sgpu.overlay_list(g,&list,&p))
         assert(g.ui_batch.spans.len == 5)
         let bytes = g.ui_batch.upload_bytes
         if frame == 0 || frame == 3 { assert(bytes == 1024) }
@@ -238,7 +239,7 @@ up fn main() -> i64 {
     }
     assert(p.begin_frame())
     list.text_quads.ptr[0].generation += 1
-    assert(!g.overlay_list(&list,&p) && g.ui_batch.spans.len == 0)
+    assert(!sgpu.overlay_list(g,&list,&p) && g.ui_batch.spans.len == 0)
     p.end_frame()
     filtering(&r,&cpu,&p,&list)
     curves(&r,&cpu,&p,&list)

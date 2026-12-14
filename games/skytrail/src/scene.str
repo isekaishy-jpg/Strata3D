@@ -1,6 +1,6 @@
-use kit.strata3d.render
+use kit.strata3d.render.render
 use kit.math.linalg as v
-use kit.strata3d.canvas
+use kit.strata3d.render.canvas
 use std.math
 use flight
 

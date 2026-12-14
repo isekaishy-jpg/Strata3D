@@ -10,17 +10,17 @@
 //!   TerrainLab.exe --perf        : headless startup, per-view GPU/CPU frame cost and streaming-flight cost
 //!   TerrainLab.exe --perf-window : real window + swapchain (MSAA 4x, vsync off): static view, then a
 //!                                  280 m sprint flight through chunk streaming; prints frame-time stats
-use kit.strata3d.display
-use kit.strata3d.geometry
-use kit.strata3d.lighting
-use kit.strata3d.material
-use kit.strata3d.render
-use kit.strata3d.vulkan
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_world as tw
-use kit.strata3d.terrain_sim as ts
-use kit.strata3d.terrain_session as sess
-use kit.strata3d.jobs_session as js
+use kit.strata3d.gpu.display
+use kit.strata3d.core.geometry
+use kit.strata3d.core.lighting
+use kit.strata3d.core.material
+use kit.strata3d.render.render
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.terrain_sim as ts
+use kit.strata3d.terrain.terrain_session as sess
+use kit.strata3d.terrain.terrain_exec as js
 use kit.math.linalg as v
 use kit.media.png
 use kit.window.run

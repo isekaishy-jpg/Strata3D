@@ -5,8 +5,8 @@
 //!   terrain_tool validate <in.sterr>
 //!   terrain_tool query <in.sterr> <x> <z>
 //!   terrain_tool export-glb <in.sterr> <out.glb>
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_sim as ts
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_sim as ts
 use kit.math.linalg as v
 use std.env
 use std.fs

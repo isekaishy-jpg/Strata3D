@@ -3,7 +3,7 @@ use tide_game
 use tide_world as level
 use tide_art as art
 use tide_audio
-use kit.strata3d.host
+use kit.strata3d.render.host
 use kit.window.run
 use kit.audio.device as dev
 use kit.audio.core

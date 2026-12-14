@@ -1,0 +1,107 @@
+// Vulkan material descriptors and mip generation. Set 0 holds per-frame
+// lighting, set 1 is immutable and shared by draws using the same maps.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vkprocs
+use kit.strata3d.core.texture
+up type Layout = {
+    sets: vk.VkDescriptorSetLayout = null,
+    sampler: vk.VkSampler = null,
+    anisotropy: f32 = 1.0,
+}
+
+up fn Layout.init(l: *Layout, d: *u8, f: *vkprocs.Procs) -> bool {
+    var bindings: [4]vk.VkDescriptorSetLayoutBinding = [vk.VkDescriptorSetLayoutBinding {};4]
+    loop i in 0..4 {
+        bindings[i] = vk.VkDescriptorSetLayoutBinding { binding: i as u32,
+            descriptorType: vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            descriptorCount: 1, stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT }
+    }
+    var info = vk.VkDescriptorSetLayoutCreateInfo { bindingCount: 4, pBindings: &bindings[0] }
+    if f.createDescriptorSetLayout(d,&info,null,&l.sets) != 0 { return false }
+    var sampler = vk.VkSamplerCreateInfo { magFilter: vk.VK_FILTER_LINEAR, minFilter: vk.VK_FILTER_LINEAR,
+        mipmapMode: vk.VK_SAMPLER_MIPMAP_MODE_LINEAR, maxLod: 16.0, maxAnisotropy: l.anisotropy }
+    if l.anisotropy > 1.0 { sampler.anisotropyEnable = 1 }
+    return f.createSampler(d,&sampler,null,&l.sampler) == 0
+}
+
+up fn Layout.destroy(l: *Layout, d: *u8, f: *vkprocs.Procs) {
+    if l.sets != null { f.destroyDescriptorSetLayout(d,l.sets,null) }
+    if l.sampler != null { f.destroySampler(d,l.sampler,null) }
+}
+
+up type Set = {
+    maps: texture.Maps,
+    flags: u32,
+    pool: vk.VkDescriptorPool = null,
+    handle: vk.VkDescriptorSet = null,
+}
+
+up fn Set.bind(s: *Set, d: *u8, f: *vkprocs.Procs, l: *Layout, views: [4]vk.VkImageView) -> bool {
+    let combined = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+    var size = vk.VkDescriptorPoolSize { type_: combined, descriptorCount: 4 }
+    var pool = vk.VkDescriptorPoolCreateInfo { maxSets: 1, poolSizeCount: 1, pPoolSizes: &size }
+    if f.createDescriptorPool(d,&pool,null,&s.pool) != 0 { return false }
+    var alloc = vk.VkDescriptorSetAllocateInfo { descriptorPool: s.pool, descriptorSetCount: 1, pSetLayouts: &l.sets }
+    if f.allocateDescriptorSets(d,&alloc,&s.handle) != 0 {
+        f.destroyDescriptorPool(d,s.pool,null)
+        return false
+    }
+    var images: [4]vk.VkDescriptorImageInfo = [vk.VkDescriptorImageInfo {};4]
+    var writes: [4]vk.VkWriteDescriptorSet = [vk.VkWriteDescriptorSet {};4]
+    loop i in 0..4 {
+        images[i] = vk.VkDescriptorImageInfo { sampler: l.sampler, imageView: views[i],
+            imageLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+        writes[i] = vk.VkWriteDescriptorSet { dstSet: s.handle, dstBinding: i as u32,
+            descriptorCount: 1, descriptorType: combined, pImageInfo: &images[i] }
+    }
+    f.updateDescriptorSets(d,4,&writes[0],0,null)
+    return true
+}
+
+up fn transition(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, image: vk.VkImage, first: u32, count: u32, old: i32, next: i32) {
+    let transfer = vk.VK_PIPELINE_STAGE_TRANSFER_BIT
+    var src = transfer
+    var dst = transfer
+    var barrier = vk.VkImageMemoryBarrier { image: image, oldLayout: old, newLayout: next,
+        srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED,
+        subresourceRange: vk.VkImageSubresourceRange { aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT,
+            baseMipLevel: first, levelCount: count, layerCount: 1 } }
+    if old == vk.VK_IMAGE_LAYOUT_UNDEFINED { src = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT } else if old == vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+        src = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        barrier.srcAccessMask = vk.VK_ACCESS_SHADER_READ_BIT
+    } else if old == vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL { barrier.srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT } else { barrier.srcAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT }
+    if next == vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
+        dst = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        barrier.dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT
+    } else if next == vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL { barrier.dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT } else { barrier.dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT }
+    f.cmdPipelineBarrier(cmd,src,dst,0,0,null,0,null,1,&barrier)
+}
+
+// Linear blits perform sRGB conversion on color images. Linear UNORM images
+// retain data channels, including normals which are renormalized at shading.
+up fn upload(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, image: vk.VkImage, buffer: vk.VkBuffer, w: u32, h: u32, levels: u32) {
+    let dst = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    let src = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    let read = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    let color = vk.VK_IMAGE_ASPECT_COLOR_BIT
+    transition(f,cmd,image,0,levels,vk.VK_IMAGE_LAYOUT_UNDEFINED,dst)
+    var copy = vk.VkBufferImageCopy { imageSubresource: vk.VkImageSubresourceLayers { aspectMask: color, layerCount: 1 },
+        imageExtent: vk.VkExtent3D { width: w, height: h, depth: 1 } }
+    f.cmdCopyBufferToImage(cmd,buffer,image,dst,1,&copy)
+    var x = w as i32
+    var y = h as i32
+    loop i in 1..(levels as i64) {
+        let level = i as u32
+        transition(f,cmd,image,level-1,1,dst,src)
+        var blit = vk.VkImageBlit {
+            srcSubresource: vk.VkImageSubresourceLayers { aspectMask: color, mipLevel: level-1, layerCount: 1 },
+            dstSubresource: vk.VkImageSubresourceLayers { aspectMask: color, mipLevel: level, layerCount: 1 } }
+        blit.srcOffsets[1] = vk.VkOffset3D { x: x, y: y, z: 1 }
+        if x > 1 { x = x/2 }
+        if y > 1 { y = y/2 }
+        blit.dstOffsets[1] = vk.VkOffset3D { x: x, y: y, z: 1 }
+        f.cmdBlitImage(cmd,image,src,image,dst,1,&blit,vk.VK_FILTER_LINEAR)
+    }
+    if levels > 1 { transition(f,cmd,image,0,levels-1,src,read) }
+    transition(f,cmd,image,levels-1,1,dst,read)
+}

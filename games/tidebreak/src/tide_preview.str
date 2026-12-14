@@ -2,8 +2,8 @@ use tide_art
 use tide_world
 use tide_scene
 use tide_hud
-use kit.strata3d.render
-use kit.strata3d.overlay
+use kit.strata3d.render.render
+use kit.strata3d.gpu.overlay
 use kit.math.linalg as v
 use kit.media.png
 use std.fmt
@@ -13,13 +13,12 @@ use tide_game as tide
 use tide_menu
 use tide_check as route
 use kit.window.run
-use kit.strata3d.host
+use kit.strata3d.render.host
 use std.str as strings
 use std.fs
 use std.mem
 use std.math
-use kit.strata3d.material
-
+use kit.strata3d.core.material
 fn aligned(b: *material.Instance) -> bool {
     return b.x[1] == 0.0 && b.x[2] == 0.0 && b.y[0] == 0.0 &&
         b.y[2] == 0.0 && b.z[0] == 0.0 && b.z[1] == 0.0

@@ -1,12 +1,12 @@
 //! Jobs 2 terrain trial checks (opt-in path; default gameplay untouched). Run: ./jobs.ps1 checks
 //!
 //! Prints `JOBS_CHECK <name> PASS|FAIL` lines and `JOBS_MEASURE` lines; exits non-zero on any failure.
-use kit.strata3d.geometry
-use kit.strata3d.render
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_world as tw
-use kit.strata3d.terrain_sim as ts
-use kit.strata3d.jobs_terrain as jt
+use kit.strata3d.core.geometry
+use kit.strata3d.render.render
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.terrain_sim as ts
+use kit.strata3d.terrain.terrain_async as jt
 use kit.jobs.pool as jp
 use kit.jobs.runtime as rtm
 use kit.math.linalg as v

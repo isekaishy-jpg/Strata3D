@@ -2,9 +2,9 @@
 //! generated terrain triangles, kit.nav NavMesh built from generated terrain triangles
 //! (proving separate routes OVER and UNDER the arch!), runtime edit + undo/redo + unembed,
 //! .sterr binary cache round-trip + corruption rejection, and GLB export/reopen verification.
-use kit.strata3d.gltf
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_sim as ts
+use kit.strata3d.assets.gltf
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_sim as ts
 use kit.math.linalg as v
 use kit.physics.world as pw
 use kit.physics.pogo

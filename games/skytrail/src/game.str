@@ -1,10 +1,15 @@
 use kit.window.run
-use kit.strata3d.render
-use kit.strata3d.controls
+use kit.strata3d.render.render
+use kit.strata3d.core.controls
+use kit.strata3d.core.texture
+use kit.strata3d.ui.layer as layer
+use kit.strata3d.ui.gpu as sgpu
+use kit.strata3d.ui.pixels as ui_pixels
+use kit.ui.draw as ui
+use std.math
 use flight
 use settings
 use scene
-use kit.strata3d.hud
 use course_hud
 
 up type Skytrail = {
@@ -18,7 +23,12 @@ up type Skytrail = {
     anchor_y: i32 = 0,
     mx: i32 = 0,
     my: i32 = 0,
+    // HUD and settings text, both renderers: one label layer, one glyph atlas.
+    ui: layer.Layer = layer.Layer.new(),
+    ui_ok: bool = true,  // whether the last frame's HUD or panel reached its renderer
 }
+
+up fn Skytrail.free(self: *Skytrail) { self.panel.free() self.ui.free() }
 
 up fn Skytrail.window(self: *Skytrail) -> *controls.Window { return &self.win }
 
@@ -46,38 +56,48 @@ up fn Skytrail.options(self: *Skytrail) {
     } else {
         self.win.release()
         self.panel.resume = self.flight.active
-        self.panel.open = true
+        self.panel.show()
         self.flight.active = false
     }
 }
 
-fn Skytrail.click(self: *Skytrail, r: *render.Renderer, x: i32, y: i32) {
-    if x < 0 || y < 0 { return }
-    let id = self.panel.hit(r.color.pixels.width, x, y, self.flight.active)
-    self.panel.hover = id
-    if id == settings.OPTIONS || id == settings.DONE { self.options() return }
-    if self.panel.open {
-        if id == settings.FLIGHT_TAB || id == settings.WINDOW_TAB {
-            self.panel.window_tab = id == settings.WINDOW_TAB
-            return
-        }
-        if self.panel.window_tab {
-            if id == settings.CPU { self.win.fullscreen = false }
-            if id == settings.GPU { self.win.fullscreen = true }
-            if id >= settings.LOW && id < settings.INVERT {
-                self.win.request_size(960 + (id-settings.LOW)*320)
-            }
-            if id == settings.INVERT { r.vsync = !r.vsync }
-            if id == settings.MARKER { self.panel.grab = !self.panel.grab }
-            return
-        }
-        if id == settings.CPU { r.select(render.Backend.Software) }
-        if id == settings.GPU { r.select(render.Backend.Vulkan) }
-        if id >= settings.LOW && id < settings.INVERT { self.panel.sensitivity = id - settings.LOW }
-        if id == settings.INVERT { self.panel.invert = !self.panel.invert }
-        if id == settings.MARKER { self.panel.marker = !self.panel.marker }
+// A setting the open panel's session activated.
+fn Skytrail.apply(self: *Skytrail, r: *render.Renderer, id: i32) {
+    if id == settings.DONE { self.options() return }
+    if id == settings.FLIGHT_TAB || id == settings.WINDOW_TAB {
+        self.panel.window_tab = id == settings.WINDOW_TAB
         return
     }
+    if self.panel.window_tab {
+        if id == settings.CPU { self.win.fullscreen = false }
+        if id == settings.GPU { self.win.fullscreen = true }
+        if id >= settings.LOW && id < settings.INVERT {
+            self.win.request_size(960 + (id-settings.LOW)*320)
+        }
+        if id == settings.INVERT { r.vsync = !r.vsync }
+        if id == settings.MARKER { self.panel.grab = !self.panel.grab }
+        return
+    }
+    if id == settings.CPU { r.select(render.Backend.Software) }
+    if id == settings.GPU { r.select(render.Backend.Vulkan) }
+    if id >= settings.LOW && id < settings.INVERT { self.panel.sensitivity = id - settings.LOW }
+    if id == settings.INVERT { self.panel.invert = !self.panel.invert }
+    if id == settings.MARKER { self.panel.marker = !self.panel.marker }
+}
+
+// Pointer and key input while the panel is open; the layout is refreshed first, so input
+// works the same whether or not a frame has been drawn since the last change.
+fn Skytrail.panel_input(self: *Skytrail, r: *render.Renderer, ev: run.Event) {
+    if !self.panel.refresh(&self.ui, r, &self.win) { return }
+    let id = self.panel.route(ev)
+    if id != 0 { self.apply(r, id) }
+}
+
+fn Skytrail.click(self: *Skytrail, r: *render.Renderer, x: i32, y: i32) {
+    if x < 0 || y < 0 { return }
+    let id = self.panel.hit(r.color.pixels.width as i32, r.color.pixels.height as i32, x, y, self.flight.active)
+    self.panel.hover = id
+    if id == settings.OPTIONS { self.options() return }
     if id == settings.PLAY { self.toggle() return }
     if self.flight.active {
         if self.panel.grab && !self.win.grab_failed {
@@ -104,7 +124,7 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
             }
             if key == run.F11 { self.win.fullscreen = !self.win.fullscreen return true }
             if key == run.F1 || (key == run.ESCAPE && self.panel.open) { self.options() return true }
-            if self.panel.open { return true }
+            if self.panel.open { self.panel_input(r, ev) return true }
             if key == run.SPACE { self.toggle() return true }
             if key == run.R { self.win.release() self.cancel_drag() self.flight = flight.Flight {} return true }
         }
@@ -118,19 +138,22 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
             if self.win.grabbed { return false }
             self.mx = x as i32
             self.my = y as i32
+            if self.panel.open { self.panel_input(r, ev) return true }
             if self.dragging { return false }
             let prev = self.panel.hover
-            self.panel.hover = self.panel.hit(r.color.pixels.width, self.mx, self.my, self.flight.active)
+            self.panel.hover = self.panel.hit(r.color.pixels.width as i32, r.color.pixels.height as i32, self.mx, self.my, self.flight.active)
             return prev != self.panel.hover
         }
         run.EventKind.MouseDown(button,x,y) => {
             if self.win.grabbed { return false }
             if run.button_index(button) == 0 {
+                if self.panel.open { self.panel_input(r, ev) return true }
                 self.click(r,x as i32,y as i32)
                 return true
             }
         }
         run.EventKind.MouseUp(button,x,y) => {
+            if self.panel.open { self.panel_input(r, ev) return true }
             if run.button_index(button) == 0 && self.dragging { self.cancel_drag() return true }
         }
         run.EventKind.Focused(focus) => {
@@ -151,7 +174,11 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
             }
             return true
         }
-        run.EventKind.MouseLeft => { self.panel.hover = 0 return true }
+        run.EventKind.MouseLeft => {
+            self.panel.hover = 0
+            if self.panel.open { self.panel_input(r, run.Event { window: ev.window, mods: 0, kind: run.EventKind.MouseMoved(-1,-1) }) }
+            return true
+        }
         run.EventKind.MouseCaptureLost => { self.win.release() self.cancel_drag() return true }
         run.EventKind.Resized(w,h) => { self.cancel_drag() return true }
         _ => {}
@@ -196,19 +223,55 @@ up fn Skytrail.update(self: *Skytrail, app: *run.App) {
     if self.flight.finished() { self.win.release() self.cancel_drag() }
 }
 
+// The HUD and panel on either renderer. A native Vulkan frame takes the list at client
+// resolution, scaled from canvas units; anything else is painted into the canvas pixels.
+fn Skytrail.overlay(self: *Skytrail, r: *render.Renderer) -> bool {
+    let native = r.canvas.native
+    let cw = r.color.pixels.width as i32
+    let ch = r.color.pixels.height as i32
+    var w = cw
+    var h = ch
+    var scale = 1.0
+    if native && r.client_width > 0 && r.client_height > 0 {
+        w = r.client_width
+        h = r.client_height
+        scale = math.min_f64(w as f64 / cw as f64, h as f64 / ch as f64)
+    }
+    let l = &self.ui
+    if !l.begin(w, h, scale, course_hud.SLOTS) { return false }
+    defer l.pages.end_frame()
+    // The canvas is letterboxed into the client the same way the display pass does it.
+    let v = course_hud.View { x: ((w as f64 / scale - cw as f64) / 2.0) as i32,
+        y: ((h as f64 / scale - ch as f64) / 2.0) as i32, width: cw, height: ch }
+    if self.panel.open {
+        if !self.panel.arrange(l, r, &self.win, w, h, scale, v.x, v.y, cw) { return false }
+        self.panel.paint(l, cw)
+    } else {
+        if !course_hud.draw(l, v, &self.flight, self.panel.hover == settings.PLAY) { return false }
+        if !course_hud.options(l, v, self.panel.hover == settings.OPTIONS, r.failed_gpu) { return false }
+        if self.running() && self.panel.grab {
+            let hint = if self.win.grabbed { "Left Alt to release" } else { if self.win.grab_failed { "Drag to steer" } else { "Click to grab" } }
+            if !course_hud.hint(l, v, hint) { return false }
+        }
+    }
+    if native {
+        let g = r.gpu
+        if g == null { return false }
+        return sgpu.overlay_list(g, &l.list, &l.pages)
+    }
+    var none = [ui_pixels.Image { id: 0 as ui.ImageId, pixels: texture.Pixels { width: 0, height: 0, rgba: "" } }]
+    return ui_pixels.render(r.color.pixels, &l.list, &l.pages, none[0..0])
+}
+
 up fn Skytrail.draw(self: *Skytrail, renderer: *render.Renderer) {
     scene.draw(renderer, &self.flight, self.panel.marker)
     let p = &renderer.canvas
-    if !self.panel.open { course_hud.draw(p, &self.flight, self.panel.hover == settings.PLAY) }
     if self.dragging {
         let x = self.anchor_x
         let y = self.anchor_y
         p.fill_rect(x-5,y-1,x+6,y+2,0x80e1d5)
         p.fill_rect(x-1,y-5,x+2,y+6,0x80e1d5)
     }
-    self.panel.draw(renderer, &self.win)
-    if self.running() && self.panel.grab {
-        let hint = if self.win.grabbed { "LEFT ALT TO RELEASE" } else { if self.win.grab_failed { "DRAG TO STEER" } else { "CLICK TO GRAB" } }
-        hud.text(p,17,p.height-22,1,hint,0xffefcd)
-    }
+    if self.panel.open { p.dim() }
+    self.ui_ok = self.overlay(renderer)
 }

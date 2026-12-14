@@ -1,0 +1,78 @@
+//! Display-space overlay draw data for the GPU: ordered textured quads with clip rectangles.
+//! Adjacent quads with the same mode, key and clip share one span (one draw). The engine knows
+//! nothing about the UI that produced them; the engine's ui layer (ui/gpu) converts kit.ui draw lists into this.
+use std.mem
+use std.vec
+
+up let SOLID: u32 = 0
+up let IMAGE: u32 = 1
+up let MASK: u32 = 2
+
+up let NEAREST_IMAGE: u32 = 3
+up let OUTLINE: u32 = 4
+up type Filter = | Smooth | Nearest
+
+/// A pixel rectangle, half-open: [left, right) x [top, bottom).
+up type Rect = { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+// Carry source bounds per quad so adjacent subimages can remain in one draw.
+// Each textured primitive clamps its taps within its own atlas rectangle.
+up type Vertex = { x: f32, y: f32, u: f32, v: f32, ink: u32, region: [4]f32, address: [2]u32 }
+up type WorldVertex = { vertex: Vertex, z: f32 }
+
+up type Span = { mode: u32, key: u64, first: u32, count: u32, clip: Rect }
+up type Batch = {
+    verts: vec.Vec[Vertex],
+    spans: vec.Vec[Span],
+    width: i32 = 0, height: i32 = 0,
+    upload_bytes: i64 = 0,
+}
+
+up fn Batch.new() -> Batch {
+    return Batch { verts:vec.Vec.new[Vertex](&mem.heap),spans:vec.Vec.new[Span](&mem.heap) }
+}
+
+up fn Batch.clear(b: *Batch) {
+    b.verts.len = 0
+    b.spans.len = 0
+    b.upload_bytes = 0
+}
+
+up fn Batch.free(b: *Batch) { b.verts.free() b.spans.free() }
+
+/// Starts a frame's batch for a `width` x `height` pixel target.
+up fn Batch.begin(b: *Batch,width: i32,height: i32) {
+    b.clear()
+    b.width = width
+    b.height = height
+}
+
+/// Appends one quad covering `r`, clipped to `c`. `region` and `address` are passed to the
+/// shader unchanged: the texture rectangle for images and masks, or a shape's band data for
+/// outlines.
+up fn Batch.quad(b: *Batch,mode: u32,key: u64,c: Rect,r: Rect,ink: u32,
+                 u: f32,v: f32,end_u: f32,end_v: f32,region: [4]f32,address: [2]u32) {
+    let n = b.spans.len
+    var merge = false
+    if n > 0 {
+        let last = &b.spans.ptr[n-1]
+        let p = last.clip
+        merge = last.mode == mode && last.key == key && c.left == p.left && c.top == p.top && c.right == p.right && c.bottom == p.bottom
+        if merge { last.count += 6 }
+    }
+    if !merge { b.spans.push(Span { mode:mode,key:key,clip:c,first:b.verts.len as u32,count:6 }) }
+    let sx = 2.0/b.width as f64
+    let sy = 2.0/b.height as f64
+    let x0 = (r.left as f64*sx-1.0) as f32
+    let x1 = (r.right as f64*sx-1.0) as f32
+    let y0 = (r.top as f64*sy-1.0) as f32
+    let y1 = (r.bottom as f64*sy-1.0) as f32
+    let a = Vertex { x:x0,y:y0,u:u,v:v,ink:ink,region:region,address:address }
+    let d = Vertex { x:x1,y:y1,u:end_u,v:end_v,ink:ink,region:region,address:address }
+    b.verts.push(a)
+    b.verts.push(Vertex { x:x1,y:y0,u:end_u,v:v,ink:ink,region:region,address:address })
+    b.verts.push(d)
+    b.verts.push(d)
+    b.verts.push(Vertex { x:x0,y:y1,u:u,v:end_v,ink:ink,region:region,address:address })
+    b.verts.push(a)
+}

@@ -1,0 +1,87 @@
+//! Content-based dependency hashing and `.s3d` asset cache invalidation.
+//! Tracks recipe parameters and source file contents so baked assets are loaded
+//! directly at runtime when fresh and rebuilt deterministically when any input changes.
+
+use std.fs
+use std.env
+use std.hash
+use std.mem
+use kit.strata3d.assets.asset
+up type DepHasher = {
+    state: u64 = 14695981039346656037,
+}
+
+type F64Bits = union { f: f64, u: u64 }
+
+fn mix_u64(state: u64, x: u64) -> u64 {
+    var h = state ^ x
+    h = h *% 1099511628211
+    return h ^ (h >> 33)
+}
+
+up fn DepHasher.new() -> DepHasher {
+    return DepHasher { state: 14695981039346656037 }
+}
+
+up fn DepHasher.add_u64(h: *DepHasher, val: u64) {
+    h.state = mix_u64(h.state, val)
+}
+
+up fn DepHasher.add_i64(h: *DepHasher, label: str, val: i64) {
+    h.state = mix_u64(h.state, hash.fnv1a_64(label))
+    h.state = mix_u64(h.state, val as u64)
+}
+
+up fn DepHasher.add_f64(h: *DepHasher, label: str, val: f64) {
+    let bits = F64Bits { f: val }
+    h.state = mix_u64(h.state, hash.fnv1a_64(label))
+    h.state = mix_u64(h.state, bits.u)
+}
+
+up fn DepHasher.add_str(h: *DepHasher, label: str, val: str) {
+    h.state = mix_u64(h.state, hash.fnv1a_64(label))
+    h.state = mix_u64(h.state, hash.fnv1a_64(val))
+}
+
+/// Mix a source file's path and exact byte contents into the dependency hash.
+/// Returns false if the file could not be read.
+up fn DepHasher.add_file(h: *DepHasher, path: str) -> bool {
+    var scratch = mem.Arena.new(&mem.heap)
+    defer scratch.destroy()
+    let bytes = fs.read_file(path, &scratch) catch { return false }
+    h.state = mix_u64(h.state, hash.fnv1a_64(path))
+    h.state = mix_u64(h.state, hash.fnv1a_64_bytes(bytes))
+    return true
+}
+
+// Cover compiled dependencies even when distributed without a source checkout.
+// Include source inputs too, so a stale binary cannot reuse a cache for edited files.
+up fn DepHasher.add_pipeline(h: *DepHasher) -> bool {
+    var arena = mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let exe = env.exe_path(&arena) catch { return false }
+    let bytes = fs.read_file(exe,&arena) catch { return false }
+    h.add_u64(hash.fnv1a_64_bytes(bytes))
+    // The engine's own asset pipeline sources (paths from the repository root, where the tools and
+    // games run). A game adds its own recipe sources with `add_file`.
+    let files: [13]str = ["engine/src/mesh/model.str","engine/src/mesh/sdf.str",
+        "engine/src/mesh/solid.str","engine/src/core/geometry.str","engine/src/mesh/meshopt.str",
+        "engine/src/mesh/simplify.str","engine/src/mesh/lod.str","engine/src/core/material.str",
+        "engine/src/mesh/uv.str","engine/src/assets/asset.str","engine/src/core/affine.str","engine/src/assets/cache.str","engine/src/mesh/atlas.str"]
+    loop i in 0..files.len {
+        if fs.exists(files[i]) && !h.add_file(files[i]) { return false }
+    }
+    return true
+}
+
+up fn DepHasher.finish(h: *DepHasher) -> u64 {
+    return mix_u64(h.state, asset.VERSION as u64)
+}
+
+/// Return true if `asset_path` exists, passes full `.s3d` validation,
+/// and matches `expected_hash`.
+up fn is_fresh(asset_path: str, expected_hash: u64) -> bool {
+    var a = asset.load(asset_path) catch { return false }
+    defer a.destroy()
+    return a.content_hash == expected_hash
+}

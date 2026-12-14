@@ -1,0 +1,615 @@
+//! Jobs 2 trial: opt-in terrain building on a kit.jobs runtime.
+//!
+//! Two modes, neither enabled by default:
+//!
+//! - **Parity adapter** (`attach_runtime`): synchronous builds (`build_region`, edits, the
+//!   existing `ChunkStreamer`) run their parallel loop on the runtime's Mid class instead of a
+//!   private pool. It gives identical results and uses one worker budget.
+//! - **Async streaming** (`AsyncTerrain`). The owner (frame) thread plans *batches*: target
+//!   chunks plus every resident neighbour whose stitch mask the targets change. Each chunk is
+//!   built on Mid from an immutable, reference-counted *recipe snapshot*. A batch-completion task
+//!   delivers the whole batch to the owner in `pump`, within the host's per-frame item and time
+//!   limits. The owner then validates everything:
+//!   - the world revision
+//!   - every tile's request generation (eviction and edits move it on)
+//!   - the seam masks against the post-commit resident set
+//!
+//!   and commits the batch as a whole, or drops it whole. The prior tiles stay visible until a
+//!   compatible set is ready. The frame never waits for Mid work.
+//!
+//! This is CPU acceptance only. GPU publication stays with the render owner (`TerrainWorld.sync_gpu`
+//! after commits); this trial does not make a failed GPU replacement roll back.
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.terrain_sim as ts
+use kit.strata3d.terrain.sdf_field as sf
+use kit.strata3d.gpu.vulkan
+use kit.jobs.runtime as rtm
+use kit.math.linalg as v
+use std.atomic
+use std.math
+use std.mem
+use std.time
+use std.vec
+
+// ---------------------------------------------------------------------------
+// Parity adapter
+// ---------------------------------------------------------------------------
+
+/// `TerrainWorld.par_for` implementation: the loop runs on the runtime's Mid class (the
+/// calling thread helps). A refusal cannot happen for CallerSafe work, but would fall back to a
+/// serial loop.
+up fn runtime_for(n: i64, body: fn(i64, *u8), ctx: *u8, user: *u8) {
+    let rt = user as *rtm.Runtime
+    let s = rt.parallel_for(rtm.Class.Mid, n, body, ctx, rtm.ScopeOpts {})
+    if s != rtm.ScopeStatus.Done { loop i in 0..n { body(i, ctx) } }
+}
+
+/// Routes `w`'s chunk builds to `rt` (and away from any private pool).
+up fn attach_runtime(w: *ts.TerrainWorld, rt: *rtm.Runtime) {
+    w.pool = null
+    w.par_for = runtime_for
+    w.par_ctx = rt as *u8
+}
+
+up fn detach_runtime(w: *ts.TerrainWorld) {
+    w.par_for = null
+    w.par_ctx = null
+}
+
+// ---------------------------------------------------------------------------
+// Immutable recipe snapshots
+// ---------------------------------------------------------------------------
+
+/// A deep copy of the recipe at `world_rev`. Builds read only this, never the live recipe, so an
+/// edit on the owner can never be observed half-way by a build that spans frames.
+up type RecipeSnap = {
+    recipe: tg.TerrainRecipe,
+    world_rev: u64,
+    refs: i64,
+}
+
+fn copy_vec[T](src: *vec.Vec[T]) -> vec.Vec[T] {
+    var out = vec.Vec.new[T](&mem.heap)
+    out.reserve(src.len)
+    loop i in 0..src.len { out.push(src.ptr[i]) }
+    return out
+}
+
+/// Takes a snapshot of `w`'s recipe (owner thread). Its elements are plain values (no
+/// pointers), so copying the vectors element by element is a complete deep copy.
+up fn snapshot(w: *ts.TerrainWorld) -> *RecipeSnap {
+    let s = mem.alloc_array[RecipeSnap](&mem.heap, 1)
+    var r = w.recipe
+    r.alloc = &mem.heap
+    r.pads = copy_vec[tg.PadStamp](&w.recipe.pads)
+    r.paint_stamps = copy_vec[tg.PaintStamp](&w.recipe.paint_stamps)
+    r.trail = copy_vec[tg.TrailPoint](&w.recipe.trail)
+    r.vol_ops = sf.FieldRecipe {
+        alloc: &mem.heap, ops: copy_vec[sf.FieldOp](&w.recipe.vol_ops.ops),
+        lipschitz_bound: w.recipe.vol_ops.lipschitz_bound, next_id: w.recipe.vol_ops.next_id,
+    }
+    s.* = RecipeSnap { recipe: r, world_rev: w.world_rev, refs: 1 }
+    return s
+}
+
+up fn snap_retain(s: *RecipeSnap) { _ = atomic.fetch_add[i64](&s.refs, 1, atomic.Order.AcqRel) }
+
+/// Drops one reference (any thread); the last one frees the copy.
+up fn snap_release(s: *RecipeSnap) {
+    if atomic.fetch_add[i64](&s.refs, -1, atomic.Order.AcqRel) == 1 {
+        s.recipe.destroy()
+        mem.free_array[RecipeSnap](&mem.heap, s, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async streaming
+// ---------------------------------------------------------------------------
+
+let MIN_C: i32 = -8
+let GRID: i64 = 16
+let MAX_JOBS: i64 = 24
+
+/// Chunks built by async jobs and not yet committed or dropped (a leak check: 0 when idle).
+up var LIVE_CHUNKS: i64 = 0
+/// Live recipe snapshots (0 once every build has cleaned up and the streamer is destroyed).
+up var LIVE_SNAPS: i64 = 0
+
+up type AsyncConfig = {
+    view_radius_chunks: i32 = 2,
+    max_batches_in_flight: i64 = 3,
+    max_targets_per_batch: i64 = 4,
+    commits_per_frame: i64 = 2,          // batches committed per frame (pump item limit)
+    commit_budget_ns: i64 = 2000000,     // pump time limit per frame
+    // test hooks: no effect unless set
+    slow_cx: i32 = 999,                  // the build of this chunk sleeps `slow_ms`
+    slow_cz: i32 = 999,
+    slow_ms: i64 = 0,
+    fail_publish_next: i64 = 0,          // simulate this many failed publications (CPU side)
+    fail_gpu_next: i64 = 0,              // fail this many GPU publications half-way through the batch
+}
+
+up type AsyncStats = {
+    batches: i64 = 0,
+    builds: i64 = 0,
+    committed_batches: i64 = 0,
+    committed_chunks: i64 = 0,
+    rejected_stale: i64 = 0,             // world revision or request generation moved on
+    rejected_seam: i64 = 0,              // would not join the resident set any more
+    rejected_failed: i64 = 0,            // a build failed, was cancelled, or was not admitted
+    failed_publish: i64 = 0,             // simulated failed publication (resources released, retried)
+    evicted: i64 = 0,
+    pending: i64 = 0,                    // window tiles needing work after the last plan
+    stale_after_commits: i64 = 0,        // batches committed before the latest stale one arrived
+    gpu_published: i64 = 0,              // batches uploaded and swapped in
+    gpu_rollbacks: i64 = 0,              // batches whose upload failed: old tiles kept, new slots released
+    committed_lod0: i64 = 0,             // LOD0 chunks committed (collision-relevant)
+}
+
+type Tile = { gen: u64 = 1, inflight: bool = false }
+
+type Job = { cx: i32 = 0, cz: i32 = 0, lod: i32 = 0, stitch: tw.EdgeStitchMask = tw.EdgeStitchMask {}, gen: u64 = 0, target: bool = true, d2: f64 = 0.0 }
+
+up type AsyncTerrain = {
+    rt: *rtm.Runtime,
+    cfg: AsyncConfig,
+    tiles: [256]Tile = [Tile {}; 256],
+    snap: ?*RecipeSnap = null,
+    anchor_cx: i32 = 999999,
+    anchor_cz: i32 = 999999,
+    inflight: i64 = 0,
+    stats: AsyncStats = AsyncStats {},
+    gpu: ?*vulkan.Gpu = null,            // the render owner's device, set by the host each frame
+}
+
+type Slots = { s: [8]i64 = [-1 as i64; 8] }
+
+// Uploads a chunk's material meshes into slots nothing draws yet: recycled free slots, else new
+// ones. Never touches the slots of the chunk it will replace, so a failure cannot disturb what is
+// on screen. On failure the slots taken so far stay in `out` for the caller to release.
+fn upload_fresh(w: *ts.TerrainWorld, gpu: *vulkan.Gpu, c: *tw.TerrainChunk, out: *Slots) -> bool {
+    loop m in 0..8 {
+        if !c.mat_meshes[m].valid() { continue }
+        if w.free_gpu_slots.len > 0 {
+            let slot = w.free_gpu_slots.ptr[w.free_gpu_slots.len - 1]
+            w.free_gpu_slots.len -= 1
+            let r = gpu.store_mesh(slot, &c.mat_meshes[m])
+            if r == null { w.free_gpu_slots.push(slot); return false }
+            out.s[m] = slot
+        } else {
+            let r = gpu.upload(&c.mat_meshes[m])
+            if r == null { return false }
+            w.total_gpu_slots_allocated += 1
+            out.s[m] = r
+        }
+    }
+    return true
+}
+
+fn release_slots(w: *ts.TerrainWorld, sl: *Slots) {
+    loop m in 0..8 { if sl.s[m] >= 0 { w.free_gpu_slots.push(sl.s[m]); sl.s[m] = -1 } }
+}
+
+type Batch = {
+    at: *AsyncTerrain,
+    w: *ts.TerrainWorld,
+    world_rev: u64,
+    n: i64 = 0,
+    jobs: [24]Job = [Job {}; 24],
+    tasks: [24]rtm.Task = [rtm.Task {}; 24],
+    group: rtm.Group = rtm.Group {},
+    done: rtm.Task = rtm.Task {},
+    submit_failed: bool = false,
+}
+
+type BuildTask = { snap: *RecipeSnap, job: Job, rev: u64, slow_ms: i64 }
+
+fn tile_at(at: *AsyncTerrain, cx: i32, cz: i32) -> *Tile {
+    return &at.tiles[((cz - MIN_C) as i64) * GRID + ((cx - MIN_C) as i64)]
+}
+
+fn in_grid(cx: i32, cz: i32) -> bool {
+    return cx >= MIN_C && cz >= MIN_C && cx < MIN_C + (GRID as i32) && cz < MIN_C + (GRID as i32)
+}
+
+fn chunk_drop(p: *u8, n: i64) {
+    let c = p as *tw.TerrainChunk
+    c.destroy()
+    mem.free_array[tw.TerrainChunk](&mem.heap, c, 1)
+    _ = atomic.fetch_add[i64](&LIVE_CHUNKS, -1, atomic.Order.AcqRel)
+}
+
+fn build_body(ctx: *u8, x: *rtm.Exec) -> i64 {
+    let b = ctx as *BuildTask
+    if b.slow_ms > 0 { time.sleep_ms(b.slow_ms as u32) }
+    if x.cancelled() { return rtm.CANCELLED }
+    let c = mem.alloc_array[tw.TerrainChunk](&mem.heap, 1)
+    c.* = tw.build_chunk_stitched(&mem.heap, &b.snap.recipe, b.job.cx, b.job.cz, b.job.lod, b.rev, b.job.stitch)
+    _ = atomic.fetch_add[i64](&LIVE_CHUNKS, 1, atomic.Order.AcqRel)
+    x.set_payload(c as *u8, sizeof(tw.TerrainChunk), chunk_drop)
+    return 0
+}
+
+fn build_cleanup(ctx: *u8) {
+    let b = ctx as *BuildTask
+    snap_release(b.snap)
+    mem.free_array[BuildTask](&mem.heap, b, 1)
+}
+
+fn noop(ctx: *u8, x: *rtm.Exec) -> i64 { return 0 }
+
+fn lod_after(w: *ts.TerrainWorld, b: *Batch, cx: i32, cz: i32) -> i32 {
+    loop k in 0..b.n { if b.jobs[k].cx == cx && b.jobs[k].cz == cz { return b.jobs[k].lod } }
+    let i = w.find_chunk(cx, cz)
+    return if i >= 0 { w.chunks.ptr[i].lod } else { -1 as i32 }
+}
+
+// The stitch mask (cx, cz) at `lod` needs once the batch is committed
+fn mask_after(w: *ts.TerrainWorld, b: *Batch, cx: i32, cz: i32, lod: i32) -> tw.EdgeStitchMask {
+    var m = tw.EdgeStitchMask {}
+    if tw.chunk_is_volumetric(&w.recipe, cx, cz) { return m }
+    let dx = [-1 as i32, 1, 0, 0]
+    let dz = [0 as i32, 0, -1, 1]
+    loop k in 0..4 {
+        let nl = lod_after(w, b, cx + dx[k], cz + dz[k])
+        if nl > lod && !tw.chunk_is_volumetric(&w.recipe, cx + dx[k], cz + dz[k]) {
+            if k == 0 { m.coarser_nx = true }
+            if k == 1 { m.coarser_px = true }
+            if k == 2 { m.coarser_nz = true }
+            if k == 3 { m.coarser_pz = true }
+        }
+    }
+    return m
+}
+
+fn mask_eq(a: tw.EdgeStitchMask, b: tw.EdgeStitchMask) -> bool {
+    return a.coarser_nx == b.coarser_nx && a.coarser_px == b.coarser_px && a.coarser_nz == b.coarser_nz && a.coarser_pz == b.coarser_pz
+}
+
+fn in_batch(b: *Batch, cx: i32, cz: i32) -> bool {
+    loop k in 0..b.n { if b.jobs[k].cx == cx && b.jobs[k].cz == cz { return true } }
+    return false
+}
+
+// Seam check against the post-commit resident set (owner thread)
+fn seams_hold(w: *ts.TerrainWorld, b: *Batch) -> bool {
+    let dx = [-1 as i32, 1, 0, 0]
+    let dz = [0 as i32, 0, -1, 1]
+    loop k in 0..b.n {
+        let j = b.jobs[k]
+        if !mask_eq(j.stitch, mask_after(w, b, j.cx, j.cz, j.lod)) { return false }
+        if !j.target { continue }
+        loop d in 0..4 {
+            let nx = j.cx + dx[d]
+            let nz = j.cz + dz[d]
+            if in_batch(b, nx, nz) { continue }
+            let ni = w.find_chunk(nx, nz)
+            if ni < 0 || w.chunks.ptr[ni].is_volumetric { continue }
+            if !mask_eq(w.chunks.ptr[ni].stitch, mask_after(w, b, nx, nz, w.chunks.ptr[ni].lod)) { return false }
+        }
+    }
+    return true
+}
+
+fn recycle_gpu(w: *ts.TerrainWorld, ch: *tw.TerrainChunk) {
+    if ch.gpu_slot >= 0 { w.free_gpu_slots.push(ch.gpu_slot); ch.gpu_slot = -1 }
+    loop m in 0..8 {
+        if ch.mat_gpu_slots[m] >= 0 { w.free_gpu_slots.push(ch.mat_gpu_slots[m]); ch.mat_gpu_slots[m] = -1 }
+    }
+}
+
+// Owner, in `pump`: validate the whole batch, then commit it or drop it. Every built chunk is
+// taken here (the owner holds the build handles), so each is either moved into the world or
+// destroyed exactly once.
+fn on_batch(ctx: *u8, d: *rtm.Delivery) {
+    let b = ctx as *Batch
+    let at = b.at
+    let w = b.w
+    let rt = at.rt
+    var good = !b.submit_failed
+    var why: i64 = 0
+    if !good { why = 3 }
+    if good && b.world_rev != w.world_rev { good = false; why = 1 }
+    if good {
+        loop k in 0..b.n {
+            let s = rt.status(b.tasks[k]) catch { rtm.Status.Failed }
+            if s != rtm.Status.Succeeded { good = false; why = 3 }
+            let j = b.jobs[k]
+            if tile_at(at, j.cx, j.cz).gen != j.gen { good = false; if why == 0 { why = 1 } }
+        }
+    }
+    if good && !seams_hold(w, b) { good = false; why = 2 }
+    if good && at.cfg.fail_publish_next > 0 {
+        at.cfg.fail_publish_next -= 1
+        good = false
+        why = 4
+    }
+    // take every built chunk (the owner holds the build handles)
+    var built = [0 as u64; 24]
+    loop k in 0..b.n {
+        if b.tasks[k].index >= 0 {
+            let o = rt.take(b.tasks[k]) catch { rtm.Outcome {} }
+            let p = o.payload
+            if p != null { built[k] = p as u64 }
+            _ = rt.release(b.tasks[k])
+        }
+    }
+    // GPU publication, two-phase: upload the whole batch into fresh slots; swap only if every
+    // upload and the flush succeeded, otherwise release the fresh slots and keep the old tiles
+    var fresh = [Slots {}; 24]
+    let gpu = at.gpu
+    if good && gpu != null {
+        gpu.begin_uploads()
+        var up_ok = true
+        var uploaded: i64 = 0
+        loop k in 0..b.n {
+            if built[k] == 0 { continue }
+            if !upload_fresh(w, gpu, built[k] as *tw.TerrainChunk, &fresh[k]) { up_ok = false; break }
+            uploaded += 1
+            if at.cfg.fail_gpu_next > 0 && uploaded * 2 >= b.n { // simulated failure half-way through
+                at.cfg.fail_gpu_next -= 1
+                up_ok = false
+                break
+            }
+        }
+        let flushed = gpu.end_uploads()
+        if !up_ok || !flushed {
+            loop k in 0..b.n { release_slots(w, &fresh[k]) }
+            good = false
+            why = 5
+        }
+    }
+    loop k in 0..b.n {
+        let j = b.jobs[k]
+        if built[k] != 0 {
+            let c = built[k] as *tw.TerrainChunk
+            if good {
+                var next_ch = c.*
+                let idx = w.find_chunk(next_ch.cx, next_ch.cz)
+                if gpu != null {
+                    next_ch.mat_gpu_slots = fresh[k].s
+                    next_ch.gpu_slot = -1
+                    if idx >= 0 { recycle_gpu(w, &w.chunks.ptr[idx]) } // old buffers: reusable after the next flush
+                } else if idx >= 0 {
+                    next_ch.gpu_slot = w.chunks.ptr[idx].gpu_slot
+                    next_ch.mat_gpu_slots = w.chunks.ptr[idx].mat_gpu_slots
+                }
+                if idx >= 0 {
+                    w.chunks.ptr[idx].destroy()
+                    w.chunks.ptr[idx] = next_ch
+                } else {
+                    w.chunks.push(next_ch)
+                }
+                if next_ch.lod == 0 { at.stats.committed_lod0 += 1 }
+                mem.free_array[tw.TerrainChunk](&mem.heap, c, 1) // the contents moved into the world
+                _ = atomic.fetch_add[i64](&LIVE_CHUNKS, -1, atomic.Order.AcqRel)
+                at.stats.committed_chunks += 1
+            } else {
+                chunk_drop(c as *u8, sizeof(tw.TerrainChunk))
+            }
+        }
+        let t = tile_at(at, j.cx, j.cz)
+        t.inflight = false // a tile belongs to at most one batch at a time
+        if !good && (why == 4 || why == 5) { t.gen += 1 } // a failed publication: request again
+    }
+    if good && gpu != null { at.stats.gpu_published += 1 }
+    if !good && why == 5 { at.stats.gpu_rollbacks += 1 }
+    if good {
+        at.stats.committed_batches += 1
+    } else if why == 1 {
+        at.stats.rejected_stale += 1
+        at.stats.stale_after_commits = at.stats.committed_batches
+    } else if why == 2 {
+        at.stats.rejected_seam += 1
+    } else if why == 3 {
+        at.stats.rejected_failed += 1
+    } else if why == 4 {
+        at.stats.failed_publish += 1
+    }
+    _ = rt.release(b.done)
+    _ = rt.group_release(b.group)
+    mem.free_array[Batch](&mem.heap, b, 1)
+    at.inflight -= 1
+}
+
+up fn AsyncTerrain.new(rt: *rtm.Runtime, cfg: AsyncConfig) -> AsyncTerrain {
+    return AsyncTerrain { rt: rt, cfg: cfg }
+}
+
+/// Releases the current snapshot. Call once nothing is in flight (after `settle` or a runtime
+/// shutdown, which delivers every batch).
+up fn AsyncTerrain.destroy(at: *AsyncTerrain) {
+    let s = at.snap
+    if s != null { snap_release(s); _ = atomic.fetch_add[i64](&LIVE_SNAPS, -1, atomic.Order.AcqRel) }
+    at.snap = null
+}
+
+fn cmp_d2(a: Job, b: Job) -> bool {
+    if a.d2 != b.d2 { return a.d2 < b.d2 }
+    if a.cz != b.cz { return a.cz < b.cz }
+    return a.cx < b.cx
+}
+
+fn neighbour_inflight(at: *AsyncTerrain, cx: i32, cz: i32) -> bool {
+    let dx = [-1 as i32, 1, 0, 0, 0]
+    let dz = [0 as i32, 0, -1, 1, 0]
+    loop k in 0..5 {
+        let nx = cx + dx[k]
+        let nz = cz + dz[k]
+        if in_grid(nx, nz) && tile_at(at, nx, nz).inflight { return true }
+    }
+    return false
+}
+
+/// Owner, once per frame: evicts chunks outside the window, then plans and submits batches (up to
+/// the in-flight limit). Never waits for workers.
+up fn AsyncTerrain.plan(at: *AsyncTerrain, w: *ts.TerrainWorld, focus: v.Vec3) {
+    let cs = w.recipe.chunk_size
+    let hi_c = MIN_C + (GRID as i32) - 1
+    var fcx = tw.world_to_chunk(focus.x, cs)
+    var fcz = tw.world_to_chunk(focus.z, cs)
+    fcx = if fcx < MIN_C { MIN_C } else if fcx > hi_c { hi_c } else { fcx }
+    fcz = if fcz < MIN_C { MIN_C } else if fcz > hi_c { hi_c } else { fcz }
+    // the same anchor hysteresis as ChunkStreamer
+    if at.anchor_cx == 999999 {
+        at.anchor_cx = fcx
+        at.anchor_cz = fcz
+    } else {
+        let ax = ((at.anchor_cx as f64) + 0.5) * cs
+        let az = ((at.anchor_cz as f64) + 0.5) * cs
+        if math.abs_f64(focus.x - ax) > cs * 0.5 + 4.0 { at.anchor_cx = fcx }
+        if math.abs_f64(focus.z - az) > cs * 0.5 + 4.0 { at.anchor_cz = fcz }
+    }
+    let r = at.cfg.view_radius_chunks
+    let cx0 = if at.anchor_cx - r < MIN_C { MIN_C } else { at.anchor_cx - r }
+    let cx1 = if at.anchor_cx + r > hi_c { hi_c } else { at.anchor_cx + r }
+    let cz0 = if at.anchor_cz - r < MIN_C { MIN_C } else { at.anchor_cz - r }
+    let cz1 = if at.anchor_cz + r > hi_c { hi_c } else { at.anchor_cz + r }
+    // 1. evict outside the window; their in-flight results become stale
+    var i: i64 = 0
+    loop i < w.chunks.len {
+        let ch = &w.chunks.ptr[i]
+        if ch.cx < cx0 || ch.cx > cx1 || ch.cz < cz0 || ch.cz > cz1 {
+            if in_grid(ch.cx, ch.cz) { tile_at(at, ch.cx, ch.cz).gen += 1 }
+            recycle_gpu(w, ch)
+            ch.destroy()
+            let last = w.chunks.len - 1
+            if i != last { w.chunks.ptr[i] = w.chunks.ptr[last] }
+            w.chunks.len -= 1
+            at.stats.evicted += 1
+        } else {
+            i += 1
+        }
+    }
+    //    and requests still in flight for tiles that left the window are no longer wanted
+    loop gz in 0..GRID {
+        loop gx in 0..GRID {
+            let tcx = MIN_C + (gx as i32)
+            let tcz = MIN_C + (gz as i32)
+            let t = tile_at(at, tcx, tcz)
+            if t.inflight && (tcx < cx0 || tcx > cx1 || tcz < cz0 || tcz > cz1) { t.gen += 1 }
+        }
+    }
+    // 2. a snapshot of the current recipe revision
+    let cur = at.snap
+    if cur == null || cur.world_rev != w.world_rev {
+        if cur != null { snap_release(cur); _ = atomic.fetch_add[i64](&LIVE_SNAPS, -1, atomic.Order.AcqRel) }
+        at.snap = snapshot(w)
+        _ = atomic.fetch_add[i64](&LIVE_SNAPS, 1, atomic.Order.AcqRel)
+    }
+    // 3. candidates: missing or wrong LOD, nearest first
+    var cand = [Job {}; 121]
+    var nc: i64 = 0
+    var pending: i64 = 0
+    var cz = cz0
+    loop cz <= cz1 {
+        var cx = cx0
+        loop cx <= cx1 {
+            let dxw = ((cx as f64) + 0.5) * cs - focus.x
+            let dzw = ((cz as f64) + 0.5) * cs - focus.z
+            let d2 = dxw * dxw + dzw * dzw
+            let ex = w.find_chunk(cx, cz)
+            let prev = if ex >= 0 { w.chunks.ptr[ex].lod } else { 0 as i32 }
+            let cap = tw.chunk_lod_cap(&w.recipe, cx, cz)
+            var want = tw.select_chunk_lod(math.sqrt(d2), prev)
+            if cap < want { want = cap }
+            if ex < 0 || w.chunks.ptr[ex].lod != want {
+                pending += 1
+                if !neighbour_inflight(at, cx, cz) && nc < 121 {
+                    cand[nc] = Job { cx: cx, cz: cz, lod: want, d2: d2 }
+                    nc += 1
+                }
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    at.stats.pending = pending + at.inflight
+    // insertion sort (at most 121)
+    loop a in 1..nc {
+        let key = cand[a]
+        var bpos = a
+        loop bpos > 0 && cmp_d2(key, cand[bpos - 1]) { cand[bpos] = cand[bpos - 1]; bpos -= 1 }
+        cand[bpos] = key
+    }
+    // 4. batches: targets whose neighbourhood is free, plus the neighbours they re-stitch
+    var next: i64 = 0
+    loop at.inflight < at.cfg.max_batches_in_flight && next < nc {
+        let b = mem.alloc_array[Batch](&mem.heap, 1)
+        b.* = Batch { at: at, w: w, world_rev: w.world_rev }
+        loop next < nc && b.n < at.cfg.max_targets_per_batch {
+            let c = cand[next]
+            next += 1
+            if neighbour_inflight(at, c.cx, c.cz) { continue } // an earlier batch took a neighbour
+            b.jobs[b.n] = c
+            b.n += 1
+            tile_at(at, c.cx, c.cz).inflight = true
+        }
+        if b.n == 0 { mem.free_array[Batch](&mem.heap, b, 1); break }
+        let n_targets = b.n
+        loop k in 0..n_targets { b.jobs[k].stitch = mask_after(w, b, b.jobs[k].cx, b.jobs[k].cz, b.jobs[k].lod) }
+        let ndx = [-1 as i32, 1, 0, 0]
+        let ndz = [0 as i32, 0, -1, 1]
+        loop k in 0..n_targets {
+            loop dd in 0..4 {
+                let nx = b.jobs[k].cx + ndx[dd]
+                let nz = b.jobs[k].cz + ndz[dd]
+                if in_batch(b, nx, nz) || b.n >= MAX_JOBS { continue }
+                let ni = w.find_chunk(nx, nz)
+                if ni < 0 || w.chunks.ptr[ni].is_volumetric { continue }
+                let want = mask_after(w, b, nx, nz, w.chunks.ptr[ni].lod)
+                if mask_eq(want, w.chunks.ptr[ni].stitch) { continue }
+                b.jobs[b.n] = Job { cx: nx, cz: nz, lod: w.chunks.ptr[ni].lod, stitch: want, target: false }
+                b.n += 1
+                tile_at(at, nx, nz).inflight = true
+            }
+        }
+        // submit: one build per job into a group, then the completion (delivered to the owner)
+        b.group = at.rt.group_open() catch { panic("jobs_terrain: no group record") }
+        let snap = at.snap
+        loop k in 0..b.n {
+            let t = tile_at(at, b.jobs[k].cx, b.jobs[k].cz)
+            t.gen += 1
+            b.jobs[k].gen = t.gen
+            b.tasks[k] = rtm.Task {}
+            if b.submit_failed || snap == null { continue }
+            let bt = mem.alloc_array[BuildTask](&mem.heap, 1)
+            snap_retain(snap)
+            let slow = b.jobs[k].cx == at.cfg.slow_cx && b.jobs[k].cz == at.cfg.slow_cz
+            bt.* = BuildTask { snap: snap, job: b.jobs[k], rev: w.world_rev, slow_ms: if slow { at.cfg.slow_ms } else { 0 as i64 } }
+            let urg = if b.jobs[k].target && k == 0 { rtm.Urgency.Urgent } else { rtm.Urgency.Normal }
+            b.tasks[k] = at.rt.try_spawn(rtm.Class.Mid, rtm.Desc { run: build_body, ctx: bt as *u8, cleanup: build_cleanup, urgency: urg, group: b.group }) catch {
+                build_cleanup(bt as *u8) // refused: ours to clean up
+                b.submit_failed = true
+                rtm.Task {}
+            }
+            if !b.submit_failed { at.stats.builds += 1 }
+        }
+        _ = at.rt.group_seal(b.group)
+        let dg = [rtm.Dep.OnGroup(b.group)]
+        b.done = at.rt.after(rtm.Class.High, rtm.Desc { run: noop, deliver: on_batch, deliver_ctx: b as *u8 }, dg[0..1], rtm.Policy.AllSettled) catch {
+            panic("jobs_terrain: batch completion refused")
+        }
+        at.inflight += 1
+        at.stats.batches += 1
+    }
+}
+
+/// One owner frame: commit what has arrived (within the per-frame item and time limits), then
+/// plan. Returns the number of window tiles still needing work.
+up fn AsyncTerrain.frame(at: *AsyncTerrain, w: *ts.TerrainWorld, focus: v.Vec3) -> i64 {
+    _ = at.rt.pump(at.cfg.commits_per_frame, at.cfg.commit_budget_ns) catch { panic("jobs_terrain: pump off the owner thread") }
+    at.plan(w, focus)
+    return at.stats.pending
+}
+
+/// Frames until nothing is pending or in flight (bounded by `timeout_ms`). True when settled.
+up fn AsyncTerrain.settle(at: *AsyncTerrain, w: *ts.TerrainWorld, focus: v.Vec3, timeout_ms: i64) -> bool {
+    let deadline = time.now_ns() + timeout_ms * 1000000
+    loop time.now_ns() < deadline {
+        _ = at.rt.wait_owner_work(2)
+        if at.frame(w, focus) == 0 && at.inflight == 0 { return true }
+    }
+    return false
+}

@@ -2,12 +2,12 @@
 //! Separates height gen, erosion, unpruned vs pruned SDF extraction evals & time,
 //! full coastal chunk build, `.sterr` cold bake vs warm load, single edit latency,
 //! collision TriMesh build, kit.nav build, and zero steady-state query allocations.
-use kit.strata3d.geometry
-use kit.strata3d.sdf_field as sf
-use kit.strata3d.sdf_extract as se
-use kit.strata3d.terrain_gen as tg
-use kit.strata3d.terrain_world as tw
-use kit.strata3d.terrain_sim as ts
+use kit.strata3d.core.geometry
+use kit.strata3d.terrain.sdf_field as sf
+use kit.strata3d.terrain.sdf_extract as se
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.terrain_sim as ts
 use kit.jobs.pool as jp
 use kit.math.linalg as v
 use kit.nav.types as nt

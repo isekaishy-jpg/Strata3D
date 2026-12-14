@@ -1,0 +1,1278 @@
+//! Milestones 09 & 10 — Resident `TerrainWorld`, multi-layer ray/surface queries,
+//! real `kit.physics.mesh.TriMesh` + `kit.physics.pogo.Controller.tick_scene` collision adapter,
+//! real `kit.nav` raster/planning adapter, runtime brushes with undo/redo & player-embed safety,
+//! versioned `.sterr` binary tile cache, and ordinary indexed GLB export.
+use kit.strata3d.core.geometry
+use kit.strata3d.assets.gltf
+use kit.strata3d.core.material
+use kit.strata3d.mesh.model
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.terrain.sdf_field as sf
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.math.linalg as v
+use kit.physics.mesh as pmesh
+use kit.nav.types as nt
+use kit.nav.raster as nr
+use kit.nav.mesh as nm
+use kit.nav.dynamic as nd
+use kit.jobs.pool as jp
+use std.bin
+use std.hash
+use std.math
+use std.mem
+use std.sort
+use std.time
+use std.vec
+
+// ===========================================================================
+// Runtime Edit Brushes & Undo/Redo History (M10)
+// ===========================================================================
+
+up type EditKind: u8 =
+    | SubtractSphere = 0
+    | AddSphere = 1
+    | SplineTunnel = 2
+    | Flatten = 3
+    | PaintMaterial = 4
+
+up type EditReason: u8 =
+    | Applied = 0
+    | NoHit = 1
+    | StaleRevision = 2
+    | RebuildFailed = 3
+    | EmptyStack = 4
+
+up type EditResult = {
+    applied: bool = false,
+    rolled_back: bool = false,
+    reason: EditReason = EditReason.Applied,
+    chunks_rebuilt: i64 = 0,
+    world_rev: u64 = 0,
+}
+
+up type TerrainEdit = {
+    kind: EditKind = EditKind.SubtractSphere,
+    p0: v.Vec3 = v.Vec3 {},
+    p1: v.Vec3 = v.Vec3 {},
+    radius: f64 = 2.0,
+    mat: i32 = tg.MAT_BORED_ROCK,
+    op_index: i64 = -1, // index into recipe.vol_ops.ops, recipe.pads, or recipe.paint_stamps
+}
+
+up type TerrainWorld = {
+    alloc: mem.Allocator,
+    recipe: tg.TerrainRecipe,
+    chunks: vec.Vec[tw.TerrainChunk],
+    undo_stack: vec.Vec[TerrainEdit],
+    redo_stack: vec.Vec[TerrainEdit],
+    free_gpu_slots: vec.Vec[i64],
+    total_gpu_slots_allocated: i64 = 0,
+    world_rev: u64 = 1,
+    // Optional worker pool for chunk builds (borrowed; the owner creates and destroys it).
+    // Without one, every build runs on the calling thread.
+    pool: ?*jp.Pool = null,
+    // Optional external executor for chunk builds, used instead of `pool` when set (the Jobs 2
+    // trial injects a kit.jobs.runtime class here: see src/jobs_terrain.str). It must call
+    // `body(i, ctx)` exactly once for every i in 0..n and return only when all calls are done.
+    par_for: ?fn(i64, fn(i64, *u8), *u8, *u8) = null,
+    par_ctx: ?*u8 = null,
+}
+
+up fn TerrainWorld.new(alloc: mem.Allocator, recipe: tg.TerrainRecipe) -> TerrainWorld {
+    return TerrainWorld {
+        alloc: alloc,
+        recipe: recipe,
+        chunks: vec.Vec.new[tw.TerrainChunk](alloc),
+        undo_stack: vec.Vec.new[TerrainEdit](alloc),
+        redo_stack: vec.Vec.new[TerrainEdit](alloc),
+        free_gpu_slots: vec.Vec.new[i64](alloc),
+        total_gpu_slots_allocated: 0,
+        world_rev: 1,
+    }
+}
+
+up fn TerrainWorld.destroy(w: *TerrainWorld) {
+    loop i in 0..w.chunks.len { w.chunks.ptr[i].destroy() }
+    w.chunks.free()
+    w.undo_stack.free()
+    w.redo_stack.free()
+    w.free_gpu_slots.free()
+    w.recipe.destroy()
+}
+
+up fn TerrainWorld.find_chunk(w: *TerrainWorld, cx: i32, cz: i32) -> i64 {
+    loop i in 0..w.chunks.len {
+        if w.chunks.ptr[i].cx == cx && w.chunks.ptr[i].cz == cz { return i }
+    }
+    return -1
+}
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    return if a < b { a } else { b }
+}
+
+fn stitch_mask_eq(a: tw.EdgeStitchMask, b: tw.EdgeStitchMask) -> bool {
+    return a.coarser_nx == b.coarser_nx && a.coarser_px == b.coarser_px &&
+           a.coarser_nz == b.coarser_nz && a.coarser_pz == b.coarser_pz
+}
+
+/// Computes `EdgeStitchMask` for `(cx, cz)` at `lod` against its 4 cardinal neighbors in `w`.
+up fn TerrainWorld.compute_stitch_mask(w: *TerrainWorld, cx: i32, cz: i32, lod: i32) -> tw.EdgeStitchMask {
+    var mask = tw.EdgeStitchMask {}
+    let nx = w.find_chunk(cx - 1, cz)
+    if nx >= 0 && !w.chunks.ptr[nx].is_volumetric && w.chunks.ptr[nx].lod > lod { mask.coarser_nx = true }
+    let px = w.find_chunk(cx + 1, cz)
+    if px >= 0 && !w.chunks.ptr[px].is_volumetric && w.chunks.ptr[px].lod > lod { mask.coarser_px = true }
+    let nz = w.find_chunk(cx, cz - 1)
+    if nz >= 0 && !w.chunks.ptr[nz].is_volumetric && w.chunks.ptr[nz].lod > lod { mask.coarser_nz = true }
+    let pz = w.find_chunk(cx, cz + 1)
+    if pz >= 0 && !w.chunks.ptr[pz].is_volumetric && w.chunks.ptr[pz].lod > lod { mask.coarser_pz = true }
+    return mask
+}
+
+/// One chunk build planned by the streamer: a target (missing or wrong LOD) or a re-stitch of
+/// a resident heightfield neighbour whose stitch mask the batch changes.
+type BuildJob = {
+    cx: i32 = 0,
+    cz: i32 = 0,
+    lod: i32 = 0,
+    stitch: tw.EdgeStitchMask = tw.EdgeStitchMask {},
+    d2: f64 = 0.0,
+    target: bool = true,
+}
+
+fn cmp_job_d2(a: BuildJob, b: BuildJob) -> i64 {
+    if a.d2 < b.d2 { return -1 }
+    if a.d2 > b.d2 { return 1 }
+    // deterministic tie order
+    if a.cz != b.cz { return if a.cz < b.cz { -1 } else { 1 } }
+    if a.cx != b.cx { return if a.cx < b.cx { -1 } else { 1 } }
+    return 0
+}
+
+// LOD chunk (cx, cz) will have after this batch: planned jobs first, then residents; -1 if none.
+fn planned_lod(w: *TerrainWorld, jobs: *vec.Vec[BuildJob], cx: i32, cz: i32) -> i32 {
+    loop i in 0..jobs.len {
+        if jobs.ptr[i].cx == cx && jobs.ptr[i].cz == cz { return jobs.ptr[i].lod }
+    }
+    let ex = w.find_chunk(cx, cz)
+    return if ex >= 0 { w.chunks.ptr[ex].lod } else { -1 as i32 }
+}
+
+fn planned_mask(w: *TerrainWorld, jobs: *vec.Vec[BuildJob], cx: i32, cz: i32, lod: i32) -> tw.EdgeStitchMask {
+    var m = tw.EdgeStitchMask {}
+    if tw.chunk_is_volumetric(&w.recipe, cx, cz) { return m }
+    let dx = [-1 as i32, 1, 0, 0]
+    let dz = [0 as i32, 0, -1, 1]
+    loop k in 0..4 {
+        let nx = cx + dx[k]
+        let nz = cz + dz[k]
+        let nl = planned_lod(w, jobs, nx, nz)
+        if nl > lod && !tw.chunk_is_volumetric(&w.recipe, nx, nz) {
+            if k == 0 { m.coarser_nx = true }
+            if k == 1 { m.coarser_px = true }
+            if k == 2 { m.coarser_nz = true }
+            if k == 3 { m.coarser_pz = true }
+        }
+    }
+    return m
+}
+
+type BuildCtx = {
+    w: *TerrainWorld,
+    jobs: *BuildJob,
+    out: *tw.TerrainChunk,
+    rev: u64,
+}
+
+fn build_job_body(i: i64, ctx: *u8) {
+    let c = ctx as *BuildCtx
+    let j = c.jobs[i]
+    // Temporaries come from the thread-safe process heap: the world's own allocator need not be
+    c.out[i] = tw.build_chunk_stitched(&mem.heap, &c.w.recipe, j.cx, j.cz, j.lod, c.rev, j.stitch)
+}
+
+/// Builds every job's chunk into `out` (appended in job order). Builds only read the recipe
+/// (see `tw.build_chunk_stitched`) and each writes its own slot, so with `w.pool` set they run
+/// in parallel and give exactly the serial result.
+fn build_jobs(w: *TerrainWorld, jobs: *vec.Vec[BuildJob], out: *vec.Vec[tw.TerrainChunk], rev: u64) {
+    if jobs.len == 0 { return }
+    out.reserve(jobs.len)
+    let base = out.len
+    out.len = base + jobs.len // every slot is written below
+    var ctx = BuildCtx { w: w, jobs: jobs.ptr, out: &out.ptr[base], rev: rev }
+    let pool = w.pool
+    let pf = w.par_for
+    let pc = w.par_ctx
+    if pf != null && pc != null && jobs.len > 1 {
+        pf(jobs.len, build_job_body, (&ctx) as *u8, pc)
+    } else if pool != null && jobs.len > 1 {
+        jp.parallel_for(pool, jobs.len, build_job_body, (&ctx) as *u8)
+    } else {
+        loop i in 0..jobs.len { build_job_body(i, (&ctx) as *u8) }
+    }
+}
+
+/// Builds resident chunks covering `[cx0..cx1] x [cz0..cz1]` around `cam_pos` (selecting LOD 0/1/2)
+/// and stitches all unequal heightfield LOD boundaries automatically.
+up fn TerrainWorld.build_region(w: *TerrainWorld, cx0: i32, cx1: i32, cz0: i32, cz1: i32, cam_pos: v.Vec3, force_lod0: bool) {
+    let cs = w.recipe.chunk_size
+    // Plan every missing chunk's LOD, then stitch masks against those planned LODs, so each
+    // chunk is built once (in parallel when `w.pool` is set) instead of built and re-stitched
+    var jobs = vec.Vec.new[BuildJob](w.alloc); defer jobs.free()
+    var cz = cz0
+    loop cz <= cz1 {
+        var cx = cx0
+        loop cx <= cx1 {
+            if w.find_chunk(cx, cz) < 0 {
+                let ctr = v.vec3(((cx as f64) + 0.5) * cs, 0.0, ((cz as f64) + 0.5) * cs)
+                let d = math.sqrt((ctr.x - cam_pos.x) * (ctr.x - cam_pos.x) + (ctr.z - cam_pos.z) * (ctr.z - cam_pos.z))
+                let lod = if force_lod0 { 0 as i32 } else { min_i32(tw.select_chunk_lod(d, 0), tw.chunk_lod_cap(&w.recipe, cx, cz)) }
+                jobs.push(BuildJob { cx: cx, cz: cz, lod: lod })
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    let n_new = jobs.len
+    loop k in 0..n_new { jobs.ptr[k].stitch = planned_mask(w, &jobs, jobs.ptr[k].cx, jobs.ptr[k].cz, jobs.ptr[k].lod) }
+    // Re-stitch resident heightfield chunks whose masks the new chunks change
+    loop i in 0..w.chunks.len {
+        let ch = &w.chunks.ptr[i]
+        if ch.is_volumetric { continue }
+        let want = planned_mask(w, &jobs, ch.cx, ch.cz, ch.lod)
+        if !stitch_mask_eq(want, ch.stitch) {
+            jobs.push(BuildJob { cx: ch.cx, cz: ch.cz, lod: ch.lod, stitch: want, target: false })
+        }
+    }
+    var built = vec.Vec.new[tw.TerrainChunk](w.alloc); defer built.free()
+    build_jobs(w, &jobs, &built, w.world_rev)
+    loop k in 0..built.len {
+        let next_ch = built.ptr[k]
+        let idx = w.find_chunk(next_ch.cx, next_ch.cz)
+        if idx >= 0 {
+            var keep = next_ch
+            keep.revision = w.chunks.ptr[idx].revision
+            keep.mat_gpu_slots = w.chunks.ptr[idx].mat_gpu_slots
+            keep.gpu_slot = w.chunks.ptr[idx].gpu_slot
+            w.chunks.ptr[idx].destroy()
+            w.chunks.ptr[idx] = keep
+        } else {
+            w.chunks.push(next_ch)
+        }
+    }
+}
+
+fn alloc_or_reuse_gpu_slot(w: *TerrainWorld, gpu: *vulkan.Gpu, existing: i64, mesh: *geometry.Mesh) -> i64 {
+    if existing >= 0 {
+        let s = gpu.store_mesh(existing, mesh)
+        return if s != null { existing } else { -1 }
+    }
+    if w.free_gpu_slots.len > 0 {
+        let slot = w.free_gpu_slots.ptr[w.free_gpu_slots.len - 1]
+        w.free_gpu_slots.len -= 1
+        let s = gpu.store_mesh(slot, mesh)
+        return if s != null { slot } else { -1 }
+    }
+    let s = gpu.upload(mesh)
+    if s == null { return -1 }
+    w.total_gpu_slots_allocated += 1
+    return s
+}
+
+fn recycle_chunk_gpu_slots(w: *TerrainWorld, ch: *tw.TerrainChunk) {
+    if ch.gpu_slot >= 0 {
+        w.free_gpu_slots.push(ch.gpu_slot)
+        ch.gpu_slot = -1
+    }
+    loop m in 0..8 {
+        if ch.mat_gpu_slots[m] >= 0 {
+            w.free_gpu_slots.push(ch.mat_gpu_slots[m])
+            ch.mat_gpu_slots[m] = -1
+        }
+    }
+}
+
+/// Uploads ONLY per-material indexed submeshes (`mat_meshes[0..7]`) for `ch`, recycling vacated
+/// slots into `w.free_gpu_slots`. Eliminates duplicate `gpu_slot` uploads and propagates GPU errors.
+fn upload_chunk_gpu(w: *TerrainWorld, ch: *tw.TerrainChunk, gpu: *vulkan.Gpu) -> bool {
+    if ch.gpu_slot >= 0 {
+        w.free_gpu_slots.push(ch.gpu_slot)
+        ch.gpu_slot = -1
+    }
+    loop m in 0..8 {
+        if ch.mat_meshes[m].valid() {
+            let ms = alloc_or_reuse_gpu_slot(w, gpu, ch.mat_gpu_slots[m], &ch.mat_meshes[m])
+            if ms < 0 { return false }
+            ch.mat_gpu_slots[m] = ms
+        } else if ch.mat_gpu_slots[m] >= 0 {
+            w.free_gpu_slots.push(ch.mat_gpu_slots[m])
+            ch.mat_gpu_slots[m] = -1
+        }
+    }
+    return true
+}
+
+/// Stitch mask for `(cx, cz)` at `lod` against resident neighbours, using planned LODs and
+/// post-edit volumetric flags (indexed like `w.chunks`).
+fn planned_stitch_mask(
+    w: *TerrainWorld, plan_lod: *vec.Vec[i32], new_vol: *vec.Vec[u8], cx: i32, cz: i32, lod: i32,
+) -> tw.EdgeStitchMask {
+    var mask = tw.EdgeStitchMask {}
+    let nx = w.find_chunk(cx - 1, cz)
+    if nx >= 0 && new_vol.ptr[nx] == 0 && plan_lod.ptr[nx] > lod { mask.coarser_nx = true }
+    let px = w.find_chunk(cx + 1, cz)
+    if px >= 0 && new_vol.ptr[px] == 0 && plan_lod.ptr[px] > lod { mask.coarser_px = true }
+    let nz = w.find_chunk(cx, cz - 1)
+    if nz >= 0 && new_vol.ptr[nz] == 0 && plan_lod.ptr[nz] > lod { mask.coarser_nz = true }
+    let pz = w.find_chunk(cx, cz + 1)
+    if pz >= 0 && new_vol.ptr[pz] == 0 && plan_lod.ptr[pz] > lod { mask.coarser_pz = true }
+    return mask
+}
+
+/// Uploads or updates all resident chunks on `gpu` via `upload_chunk_gpu`. Returns false on any GPU failure.
+up fn TerrainWorld.sync_gpu(w: *TerrainWorld, gpu: *vulkan.Gpu) -> bool {
+    gpu.begin_uploads()
+    var good = true
+    loop i in 0..w.chunks.len {
+        if !upload_chunk_gpu(w, &w.chunks.ptr[i], gpu) { good = false; break }
+    }
+    return gpu.end_uploads() && good
+}
+
+/// Staged transactional chunk rebuild: builds ALL affected chunks into temporary storage first;
+/// if `inject_fail_after >= 0` triggers or any GPU upload fails, destroys all staged chunks and
+/// leaves the prior resident chunks, revision, and GPU slots 100% intact!
+fn rebuild_dirty_chunks_tx(
+    w: *TerrainWorld, lo: v.Vec3, hi: v.Vec3, gpu: ?*vulkan.Gpu,
+    inject_fail_after: i64, out_rebuilt: *i64,
+) -> bool {
+    let cs = w.recipe.chunk_size
+    let pad = 2.0
+    let cx0 = tw.world_to_chunk(lo.x - pad, cs)
+    let cx1 = tw.world_to_chunk(hi.x + pad, cs)
+    let cz0 = tw.world_to_chunk(lo.z - pad, cs)
+    let cz1 = tw.world_to_chunk(hi.z + pad, cs)
+    let n_res = w.chunks.len
+
+    // 1. Chunks the edit touches geometrically. When a chunk's volumetric status flips, the
+    //    seam ownership of its 8 neighbours and the LOD caps of the next ring change too.
+    var mark = vec.Vec.new[u8](w.alloc); defer mark.free()
+    var plan_lod = vec.Vec.new[i32](w.alloc); defer plan_lod.free()
+    var new_vol = vec.Vec.new[u8](w.alloc); defer new_vol.free()
+    loop i in 0..n_res {
+        let ch = &w.chunks.ptr[i]
+        let in_range = ch.cx >= cx0 && ch.cx <= cx1 && ch.cz >= cz0 && ch.cz <= cz1
+        mark.push(if in_range { 1 as u8 } else { 0 as u8 })
+        plan_lod.push(ch.lod)
+        new_vol.push(if tw.chunk_is_volumetric(&w.recipe, ch.cx, ch.cz) { 1 as u8 } else { 0 as u8 })
+    }
+    loop i in 0..n_res {
+        let ch = &w.chunks.ptr[i]
+        if ch.is_volumetric == (new_vol.ptr[i] != 0) { continue }
+        loop j in 0..n_res {
+            let o = &w.chunks.ptr[j]
+            if o.cx >= ch.cx - 2 && o.cx <= ch.cx + 2 && o.cz >= ch.cz - 2 && o.cz <= ch.cz + 2 { mark.ptr[j] = 1 }
+        }
+    }
+    loop i in 0..n_res {
+        if mark.ptr[i] == 0 { continue }
+        let ch = &w.chunks.ptr[i]
+        plan_lod.ptr[i] = min_i32(ch.lod, tw.chunk_lod_cap(&w.recipe, ch.cx, ch.cz))
+    }
+
+    // 2. Close over heightfield neighbours whose stitch mask changes under the planned LODs
+    var stitch_plan = vec.Vec.new[tw.EdgeStitchMask](w.alloc); defer stitch_plan.free()
+    loop i in 0..n_res { stitch_plan.push(w.chunks.ptr[i].stitch) }
+    var changed = true
+    loop changed {
+        changed = false
+        loop i in 0..n_res {
+            if new_vol.ptr[i] != 0 { stitch_plan.ptr[i] = tw.EdgeStitchMask {}; continue }
+            let ch = &w.chunks.ptr[i]
+            let want = planned_stitch_mask(w, &plan_lod, &new_vol, ch.cx, ch.cz, plan_lod.ptr[i])
+            stitch_plan.ptr[i] = want
+            if mark.ptr[i] == 0 && !stitch_mask_eq(want, ch.stitch) {
+                mark.ptr[i] = 1
+                changed = true
+            }
+        }
+    }
+
+    // 3. Stage every marked chunk before touching resident state
+    var dirty_idx = vec.Vec.new[i64](w.alloc); defer dirty_idx.free()
+    var staged = vec.Vec.new[tw.TerrainChunk](w.alloc)
+    let next_rev = w.world_rev + 1
+
+    var rjobs = vec.Vec.new[BuildJob](w.alloc); defer rjobs.free()
+    loop i in 0..n_res {
+        if mark.ptr[i] == 0 { continue }
+        let ch = &w.chunks.ptr[i]
+        dirty_idx.push(i)
+        rjobs.push(BuildJob { cx: ch.cx, cz: ch.cz, lod: plan_lod.ptr[i], stitch: stitch_plan.ptr[i] })
+    }
+    if inject_fail_after >= 0 && inject_fail_after < rjobs.len {
+        // Test hook: fail mid-transaction after `inject_fail_after` staged builds
+        rjobs.len = inject_fail_after
+        build_jobs(w, &rjobs, &staged, next_rev)
+        loop k in 0..staged.len { staged.ptr[k].destroy() }
+        staged.free()
+        out_rebuilt.* = 0
+        return false
+    }
+    build_jobs(w, &rjobs, &staged, next_rev)
+
+    // Commit atomically (strict GPU error propagation!), with one upload flush for all chunks
+    var gpu_ok = true
+    if gpu != null { gpu.begin_uploads() }
+    loop k in 0..staged.len {
+        let idx = dirty_idx.ptr[k]
+        let old = &w.chunks.ptr[idx]
+        let old_slot = old.gpu_slot
+        let old_mat_slots = old.mat_gpu_slots
+        old.destroy()
+
+        var next_ch = staged.ptr[k]
+        next_ch.gpu_slot = old_slot
+        next_ch.mat_gpu_slots = old_mat_slots
+        w.chunks.ptr[idx] = next_ch
+
+        if gpu != null {
+            if !upload_chunk_gpu(w, &w.chunks.ptr[idx], gpu) { gpu_ok = false }
+        }
+    }
+    if gpu != null { if !gpu.end_uploads() { gpu_ok = false } }
+    let count = staged.len
+    staged.free()
+    if !gpu_ok { out_rebuilt.* = 0; return false }
+    w.world_rev = next_rev
+    out_rebuilt.* = count
+    return true
+}
+
+fn edit_bounds(w: *TerrainWorld, ed: *TerrainEdit) -> (v.Vec3, v.Vec3) {
+    if ed.kind == EditKind.Flatten {
+        let r = ed.radius + 4.0
+        return (v.vec3(ed.p0.x - r, ed.p0.y - r, ed.p0.z - r), v.vec3(ed.p0.x + r, ed.p0.y + r, ed.p0.z + r))
+    }
+    if ed.kind == EditKind.PaintMaterial {
+        let r = ed.radius + 1.0
+        return (v.vec3(ed.p0.x - r, ed.p0.y - r, ed.p0.z - r), v.vec3(ed.p0.x + r, ed.p0.y + r, ed.p0.z + r))
+    }
+    let op = w.recipe.vol_ops.ops.ptr[ed.op_index]
+    return (op.lo, op.hi)
+}
+
+fn set_edit_active(w: *TerrainWorld, ed: *TerrainEdit, active: bool) {
+    if ed.kind == EditKind.Flatten {
+        w.recipe.pads.ptr[ed.op_index].active = active
+    } else if ed.kind == EditKind.PaintMaterial {
+        w.recipe.paint_stamps.ptr[ed.op_index].active = active
+    } else {
+        w.recipe.vol_ops.ops.ptr[ed.op_index].active = active
+    }
+}
+
+/// Transactional runtime edit with stale-revision check and atomic rollback on failure.
+up fn TerrainWorld.apply_edit_tx(
+    w: *TerrainWorld, edit_in: TerrainEdit, gpu: ?*vulkan.Gpu,
+    expected_rev: u64, inject_fail_after: i64,
+) -> EditResult {
+    if expected_rev != 0 && expected_rev != w.world_rev {
+        return EditResult { applied: false, rolled_back: false, reason: EditReason.StaleRevision, world_rev: w.world_rev }
+    }
+    var ed = edit_in
+    let prev_lip = w.recipe.vol_ops.lipschitz_bound
+    if ed.kind == EditKind.Flatten {
+        ed.op_index = w.recipe.pads.len
+        w.recipe.pads.push(tg.PadStamp {
+            x: ed.p0.x, z: ed.p0.z, radius: ed.radius, falloff: 3.5, target_y: ed.p0.y, mat: ed.mat, active: true,
+        })
+    } else if ed.kind == EditKind.PaintMaterial {
+        ed.op_index = w.recipe.paint_stamps.len
+        w.recipe.paint_stamps.push(tg.PaintStamp {
+            x: ed.p0.x, z: ed.p0.z, radius: ed.radius, mat: ed.mat, active: true,
+        })
+    } else {
+        var op = sf.FieldOp {
+            mat: ed.mat, cut_mat: ed.mat, smooth_k: 0.25, radius: ed.radius, p0: ed.p0, p1: ed.p1,
+        }
+        if ed.kind == EditKind.SubtractSphere {
+            op.prim = sf.PrimKind.Sphere; op.combine = sf.CombineKind.Cut
+        } else if ed.kind == EditKind.AddSphere {
+            op.prim = sf.PrimKind.Sphere; op.combine = sf.CombineKind.Union
+        } else {
+            op.prim = sf.PrimKind.Capsule; op.combine = sf.CombineKind.Cut
+        }
+        ed.op_index = w.recipe.vol_ops.ops.len
+        _ = w.recipe.vol_ops.add(op)
+    }
+
+    let (lo, hi) = edit_bounds(w, &ed)
+    var rebuilt: i64 = 0
+    if !rebuild_dirty_chunks_tx(w, lo, hi, gpu, inject_fail_after, &rebuilt) {
+        // True atomic rollback: pop the newly appended op and restore lipschitz_bound!
+        if ed.kind == EditKind.Flatten {
+            if w.recipe.pads.len > ed.op_index { w.recipe.pads.len = ed.op_index }
+        } else if ed.kind == EditKind.PaintMaterial {
+            if w.recipe.paint_stamps.len > ed.op_index { w.recipe.paint_stamps.len = ed.op_index }
+        } else {
+            if w.recipe.vol_ops.ops.len > ed.op_index { w.recipe.vol_ops.ops.len = ed.op_index }
+            w.recipe.vol_ops.lipschitz_bound = prev_lip
+        }
+        return EditResult { applied: false, rolled_back: true, reason: EditReason.RebuildFailed, chunks_rebuilt: 0, world_rev: w.world_rev }
+    }
+    w.undo_stack.push(ed)
+    w.redo_stack.len = 0
+    return EditResult { applied: true, rolled_back: false, reason: EditReason.Applied, chunks_rebuilt: rebuilt, world_rev: w.world_rev }
+}
+
+/// Applies a runtime edit brush, pushes to undo stack, clears redo stack, and rebuilds only dirty chunks.
+up fn TerrainWorld.apply_edit(w: *TerrainWorld, edit_in: TerrainEdit, gpu: ?*vulkan.Gpu) -> i64 {
+    let res = w.apply_edit_tx(edit_in, gpu, 0, -1)
+    return if res.applied { res.chunks_rebuilt } else { -1 }
+}
+
+up fn TerrainWorld.undo(w: *TerrainWorld, gpu: ?*vulkan.Gpu) -> bool {
+    if w.undo_stack.len == 0 { return false }
+    var ed = w.undo_stack.ptr[w.undo_stack.len - 1]
+    set_edit_active(w, &ed, false)
+    let (lo, hi) = edit_bounds(w, &ed)
+    var rebuilt: i64 = 0
+    if !rebuild_dirty_chunks_tx(w, lo, hi, gpu, -1, &rebuilt) {
+        set_edit_active(w, &ed, true)
+        return false
+    }
+    w.undo_stack.len -= 1
+    w.redo_stack.push(ed)
+    return true
+}
+
+up fn TerrainWorld.redo(w: *TerrainWorld, gpu: ?*vulkan.Gpu) -> bool {
+    if w.redo_stack.len == 0 { return false }
+    var ed = w.redo_stack.ptr[w.redo_stack.len - 1]
+    set_edit_active(w, &ed, true)
+    let (lo, hi) = edit_bounds(w, &ed)
+    var rebuilt: i64 = 0
+    if !rebuild_dirty_chunks_tx(w, lo, hi, gpu, -1, &rebuilt) {
+        set_edit_active(w, &ed, false)
+        return false
+    }
+    w.redo_stack.len -= 1
+    w.undo_stack.push(ed)
+    return true
+}
+
+/// If a runtime Add edit embeds a player (`d < 0`), lifts them safely along the surface gradient.
+up fn TerrainWorld.unembed_player(w: *TerrainWorld, pos: v.Vec3) -> v.Vec3 {
+    var hv = tw.HybridVolume { recipe: &w.recipe }
+    var p = pos
+    loop _ in 0..8 {
+        let d = hv.distance(p)
+        if d >= 0.05 { break }
+        p = p.add(v.vec3(0.0, math.max_f64(0.15, -d + 0.1), 0.0))
+    }
+    return p
+}
+
+// ===========================================================================
+// Milestone 09 — Collision (`kit.physics.mesh.TriMesh`) & Navigation (`kit.nav`) Adapters
+// ===========================================================================
+
+/// Builds a real `kit.physics.mesh.TriMesh` directly from the actual generated terrain chunk triangles!
+up fn TerrainWorld.build_collision_mesh(w: *TerrainWorld, alloc: mem.Allocator) -> pmesh.TriMesh {
+    var tm = pmesh.TriMesh.new(alloc)
+    var pts = vec.Vec.new[v.Vec3](alloc); defer pts.free()
+    loop ci in 0..w.chunks.len {
+        let m = &w.chunks.ptr[ci].mesh
+        if !m.valid() { continue }
+        pts.len = 0
+        loop vi in 0..m.vertices.len { pts.push(m.vertices.ptr[vi].point()) }
+        _ = tm.add_indexed_transformed(
+            pts.ptr[0..pts.len],
+            m.indices.ptr[0..m.indices.len],
+            v.Vec3 {}, 0.0, v.vec3(1.0, 1.0, 1.0),
+        )
+    }
+    _ = tm.build()
+    return tm
+}
+
+/// Feeds actual generated terrain chunk triangles into `kit.nav.raster.InputScene` and builds a `NavMesh`!
+fn chunk_nav_scene(ch: *tw.TerrainChunk, sc: *nr.InputScene, pts: *vec.Vec[v.Vec3], idx_i32: *vec.Vec[i32]) {
+    let m = &ch.mesh
+    if !m.valid() { return }
+    pts.len = 0; idx_i32.len = 0
+    loop vi in 0..m.vertices.len { pts.push(m.vertices.ptr[vi].point()) }
+    loop ii in 0..m.indices.len { idx_i32.push(m.indices.ptr[ii] as i32) }
+    _ = sc.add_indexed_mesh(pts.ptr[0..pts.len], idx_i32.ptr[0..idx_i32.len], nt.AreaId.Walkable, false)
+}
+
+/// Builds a full `kit.nav` NavMesh from every resident chunk (all tiles, every time).
+/// For edits and streaming prefer `TerrainNav`, which rebuilds only the tiles that changed.
+up fn TerrainWorld.build_navmesh(w: *TerrainWorld, alloc: mem.Allocator, cfg: nt.BuildConfig) -> nm.NavMesh ! nt.NavStatus {
+    var sc = nr.InputScene.new(alloc); defer sc.destroy()
+    var pts = vec.Vec.new[v.Vec3](alloc); defer pts.free()
+    var idx_i32 = vec.Vec.new[i32](alloc); defer idx_i32.free()
+    loop ci in 0..w.chunks.len { chunk_nav_scene(&w.chunks.ptr[ci], &sc, &pts, &idx_i32) }
+    return nm.build_navmesh(alloc, &sc, cfg)
+}
+
+/// Incremental navigation for a `TerrainWorld`: one `kit.nav.dynamic` geometry group per
+/// resident chunk. `sync` compares each chunk's geometry hash with what the navmesh was built
+/// from, replaces only changed or new chunks, drops evicted ones, and rebuilds just the tiles
+/// they reach. It needs no notification from edits, streaming or re-stitching.
+up type TerrainNav = {
+    alloc: mem.Allocator,
+    world: nd.NavWorld,
+    keys: vec.Vec[i64],
+    hashes: vec.Vec[u64],
+    last_changed_chunks: i64 = 0,
+    last_rebuilt_tiles: i64 = 0,
+}
+
+up fn TerrainNav.new(alloc: mem.Allocator, cfg: nt.BuildConfig) -> TerrainNav ! nt.NavStatus {
+    var empty = nr.InputScene.new(alloc); defer empty.destroy()
+    let world = nd.NavWorld.build(alloc, &empty, cfg) catch |e| { return err(e) }
+    return ok(TerrainNav {
+        alloc: alloc,
+        world: world,
+        keys: vec.Vec.new[i64](alloc),
+        hashes: vec.Vec.new[u64](alloc),
+    })
+}
+
+up fn TerrainNav.destroy(n: *TerrainNav) {
+    n.world.destroy()
+    n.keys.free()
+    n.hashes.free()
+}
+
+fn chunk_geometry_hash(ch: *tw.TerrainChunk) -> u64 {
+    let m = &ch.mesh
+    let vsz = sizeof(geometry.Vertex) as i64
+    // Positions sit at the start of each vertex; hashing whole vertices is simpler and still cheap
+    let hv = hash.xxhash64_bytes((m.vertices.ptr as *u8)[0..(m.vertices.len * vsz)], 0)
+    return hash.xxhash64_bytes((m.indices.ptr as *u8)[0..(m.indices.len * 4)], hv)
+}
+
+/// Brings the navmesh up to date with `w`'s resident chunks, building tiles with `cfg`.
+///
+/// Returns the commit's stats, or the first error: a chunk `NavWorld` rejected (left out and
+/// retried on the next sync) or a failed commit. A failed commit publishes nothing, keeps the
+/// previous navmesh valid, and leaves the changes pending inside `NavWorld`, so the next
+/// `sync` retries them even if no chunk changes again. `last_changed_chunks` and
+/// `last_rebuilt_tiles` describe successful syncs only.
+up fn TerrainNav.sync_with_cfg(n: *TerrainNav, w: *TerrainWorld, cfg: nt.BuildConfig) -> nd.UpdateStats {
+    var sc = nr.InputScene.new(n.alloc); defer sc.destroy()
+    var pts = vec.Vec.new[v.Vec3](n.alloc); defer pts.free()
+    var idx_i32 = vec.Vec.new[i32](n.alloc); defer idx_i32.free()
+    var changed: i64 = 0
+    var first_err = nt.NavStatus.Ok
+
+    // Drop groups whose chunk is no longer resident
+    var i: i64 = 0
+    loop i < n.keys.len {
+        let key = n.keys.ptr[i]
+        var resident = false
+        loop ci in 0..w.chunks.len {
+            if tw.chunk_key(w.chunks.ptr[ci].cx, w.chunks.ptr[ci].cz) == key { resident = true; break }
+        }
+        if resident { i += 1; continue }
+        _ = n.world.remove_group(key as u64)
+        let last = n.keys.len - 1
+        loop j in i..last { n.keys.ptr[j] = n.keys.ptr[j + 1]; n.hashes.ptr[j] = n.hashes.ptr[j + 1] }
+        n.keys.len = last
+        n.hashes.len = last
+        changed += 1
+    }
+    // Add new chunks and replace changed ones
+    loop ci in 0..w.chunks.len {
+        let ch = &w.chunks.ptr[ci]
+        let key = tw.chunk_key(ch.cx, ch.cz)
+        let h = chunk_geometry_hash(ch)
+        var slot: i64 = -1
+        loop k in 0..n.keys.len { if n.keys.ptr[k] == key { slot = k; break } }
+        if slot >= 0 && n.hashes.ptr[slot] == h { continue }
+        sc.tris.len = 0
+        sc.areas.len = 0
+        sc.has_bounds = false
+        chunk_nav_scene(ch, &sc, &pts, &idx_i32)
+        let gs = n.world.set_group(key as u64, &sc)
+        if gs != nt.NavStatus.Ok {
+            // Not recorded as synced, so the next sync tries this chunk again
+            if first_err == nt.NavStatus.Ok { first_err = gs }
+            continue
+        }
+        if slot >= 0 { n.hashes.ptr[slot] = h } else { n.keys.push(key); n.hashes.push(h) }
+        changed += 1
+    }
+    let st = n.world.commit_dirty_with_cfg(cfg)
+    if st.status != nt.NavStatus.Ok { return st }
+    n.last_changed_chunks = changed
+    n.last_rebuilt_tiles = st.rebuilt_tiles
+    if first_err != nt.NavStatus.Ok {
+        return nd.UpdateStats { status: first_err, dirty_tiles: st.dirty_tiles, rebuilt_tiles: st.rebuilt_tiles }
+    }
+    return st
+}
+
+/// `sync_with_cfg` with the navmesh's own build configuration.
+up fn TerrainNav.sync(n: *TerrainNav, w: *TerrainWorld) -> nd.UpdateStats {
+    return n.sync_with_cfg(w, n.world.mesh.cfg)
+}
+
+// ===========================================================================
+// Terrain 2 — Raycast, Decoupled LOD0 Collision Neighborhood & 512m Streamer
+// ===========================================================================
+
+up type RayHit = {
+    hit: bool = false,
+    pos: v.Vec3 = v.Vec3 {},
+    normal: v.Vec3 = v.Vec3 { y: 1.0 },
+    dist: f64 = 1e30,
+    tri_idx: i64 = -1,
+}
+
+/// Raycast against `tm` using `kit.physics.mesh.TriMesh.raycast` (BVH, double-sided, normal
+/// facing the ray). Returns `hit = false` when aiming at empty space.
+up fn raycast_trimesh(tm: *pmesh.TriMesh, origin: v.Vec3, dir_in: v.Vec3, max_dist: f64) -> RayHit {
+    var best = RayHit { hit: false, dist: max_dist }
+    let dl = dir_in.length()
+    if dl <= 1e-12 { return best }
+    let h = tm.raycast(origin, dir_in, max_dist, 0xffffffff)
+    if h == null { return best }
+    let dist = h.fraction * max_dist
+    return RayHit {
+        hit: true,
+        pos: origin.add(dir_in.scale(dist / dl)),
+        normal: h.normal,
+        dist: dist,
+        tri_idx: h.index,
+    }
+}
+
+/// Independent near-player LOD0 collision residency decoupled from camera visual LOD!
+/// Moving a free camera 200m away never alters the player's collision `TriMesh` or floor height.
+up type CollisionNeighborhood = {
+    alloc: mem.Allocator,
+    chunks: vec.Vec[tw.TerrainChunk],
+    trimesh: pmesh.TriMesh,
+    center_cx: i32 = 999999,
+    center_cz: i32 = 999999,
+    radius_chunks: i32 = 1, // 3x3 LOD0 chunks around player
+    world_rev: u64 = 0,
+    rebuild_count: i64 = 0,
+    reused_chunks: i64 = 0,
+    built_chunks: i64 = 0,
+}
+
+up fn CollisionNeighborhood.new(alloc: mem.Allocator, radius_chunks: i32) -> CollisionNeighborhood {
+    return CollisionNeighborhood {
+        alloc: alloc,
+        chunks: vec.Vec.new[tw.TerrainChunk](alloc),
+        trimesh: pmesh.TriMesh.new(alloc),
+        center_cx: 999999,
+        center_cz: 999999,
+        radius_chunks: radius_chunks,
+        world_rev: 0,
+        rebuild_count: 0,
+        reused_chunks: 0,
+        built_chunks: 0,
+    }
+}
+
+up fn CollisionNeighborhood.destroy(cn: *CollisionNeighborhood) {
+    loop i in 0..cn.chunks.len { cn.chunks.ptr[i].destroy() }
+    cn.chunks.free()
+    cn.trimesh.free()
+}
+
+fn clone_collision_chunk(src: *tw.TerrainChunk) -> tw.TerrainChunk {
+    var ch = tw.TerrainChunk.new_empty(src.cx, src.cz, 0, src.is_volumetric, src.revision, src.dominant_mat)
+    ch.tri_count = src.tri_count
+    ch.mesh.vertices.reserve(src.mesh.vertices.len)
+    loop i in 0..src.mesh.vertices.len { ch.mesh.vertices.push(src.mesh.vertices.ptr[i]) }
+    ch.mesh.indices.reserve(src.mesh.indices.len)
+    loop i in 0..src.mesh.indices.len { ch.mesh.indices.push(src.mesh.indices.ptr[i]) }
+    return ch
+}
+
+/// Synchronizes LOD0 collision chunks around `player_pos` ONLY when the player changes chunk
+/// or `w.world_rev` advances. When `radius_chunks == 0`, uses a fast 2x2 quadrant window
+/// (4 chunks, >=16m LOD0 margin in every direction, 2.3x faster TriMesh BVH rebuilds!).
+/// When `radius_chunks >= 1`, uses `(2*r+1)x(2*r+1)`. Incrementally retains unchanged chunks
+/// and clones matching resident LOD0 chunks from `w`.
+up fn CollisionNeighborhood.sync(cn: *CollisionNeighborhood, w: *TerrainWorld, player_pos: v.Vec3) -> bool {
+    let cs = w.recipe.chunk_size
+    let use_quad = cn.radius_chunks <= 0
+    let pcx = if use_quad { math.floor(player_pos.x / cs - 0.5) as i32 } else { tw.world_to_chunk(player_pos.x, cs) }
+    let pcz = if use_quad { math.floor(player_pos.z / cs - 0.5) as i32 } else { tw.world_to_chunk(player_pos.z, cs) }
+    if cn.center_cx == pcx && cn.center_cz == pcz && cn.world_rev == w.world_rev && cn.trimesh.tris.len > 0 {
+        return false
+    }
+
+    let x_lo = if use_quad { pcx } else { pcx - cn.radius_chunks }
+    let x_hi = if use_quad { pcx + 1 } else { pcx + cn.radius_chunks }
+    let z_lo = if use_quad { pcz } else { pcz - cn.radius_chunks }
+    let z_hi = if use_quad { pcz + 1 } else { pcz + cn.radius_chunks }
+
+    let rev_same = cn.world_rev == w.world_rev
+    var kept = vec.Vec.new[tw.TerrainChunk](cn.alloc)
+    loop i in 0..cn.chunks.len {
+        let ch = &cn.chunks.ptr[i]
+        let in_win = rev_same && ch.cx >= x_lo && ch.cx <= x_hi && ch.cz >= z_lo && ch.cz <= z_hi
+        if in_win {
+            kept.push(cn.chunks.ptr[i])
+        } else {
+            ch.destroy()
+        }
+    }
+    cn.chunks.free()
+    cn.chunks = kept
+
+    var tcz = z_lo
+    loop tcz <= z_hi {
+        var tcx = x_lo
+        loop tcx <= x_hi {
+            var found = false
+            loop k in 0..cn.chunks.len {
+                if cn.chunks.ptr[k].cx == tcx && cn.chunks.ptr[k].cz == tcz {
+                    found = true
+                    cn.reused_chunks += 1
+                    break
+                }
+            }
+            if !found {
+                let wi = w.find_chunk(tcx, tcz)
+                if wi >= 0 && w.chunks.ptr[wi].lod == 0 && w.chunks.ptr[wi].revision == w.world_rev && w.chunks.ptr[wi].mesh.valid() {
+                    cn.chunks.push(clone_collision_chunk(&w.chunks.ptr[wi]))
+                    cn.reused_chunks += 1
+                } else {
+                    cn.chunks.push(tw.build_chunk(cn.alloc, &w.recipe, tcx, tcz, 0, w.world_rev))
+                    cn.built_chunks += 1
+                }
+            }
+            tcx += 1
+        }
+        tcz += 1
+    }
+
+    cn.trimesh.free()
+    cn.trimesh = pmesh.TriMesh.new(cn.alloc)
+    var pts = vec.Vec.new[v.Vec3](cn.alloc); defer pts.free()
+    loop ci in 0..cn.chunks.len {
+        let m = &cn.chunks.ptr[ci].mesh
+        if !m.valid() { continue }
+        pts.len = 0
+        loop vi in 0..m.vertices.len { pts.push(m.vertices.ptr[vi].point()) }
+        _ = cn.trimesh.add_indexed_transformed(
+            pts.ptr[0..pts.len],
+            m.indices.ptr[0..m.indices.len],
+            v.Vec3 {}, 0.0, v.vec3(1.0, 1.0, 1.0),
+        )
+    }
+    _ = cn.trimesh.build()
+    cn.center_cx = pcx
+    cn.center_cz = pcz
+    cn.world_rev = w.world_rev
+    cn.rebuild_count += 1
+    return true
+}
+
+/// Bounded streaming manager across the full 512m x 512m coast (`[-8..7] x [-8..7]`).
+/// Enforces `max_resident` chunk cap, `max_builds_per_frame` work budget, prioritized nearest-first
+/// builds, hysteresis LOD transitions, and GPU slot free-list recycling via `Gpu.store_mesh`.
+up type ChunkStreamer = {
+    view_radius_chunks: i32 = 2, // 5x5 default (TerrainSession sets 5 => 11x11 = 352m horizon!)
+    max_resident: i64 = 25,
+    max_builds_per_frame: i64 = 2,
+    max_frame_build_us: i64 = 0, // >0 enforces per-frame time budget in microseconds (e.g. 4000us = 4ms)
+    min_chunk: i32 = -8,         // -256m
+    max_chunk: i32 = 7,          // +256m
+    anchor_cx: i32 = 999999,
+    anchor_cz: i32 = 999999,
+    high_water_chunks: i64 = 0,
+    high_water_gpu_slots: i64 = 0,
+    total_builds: i64 = 0,
+    total_evictions: i64 = 0,
+    pending_builds: i64 = 0,
+    last_step_builds: i64 = 0,  // chunks built by the last `step`
+    last_build_us: i64 = 0,     // CPU time the last `step` spent building and re-stitching
+    last_upload_us: i64 = 0,    // time the last `step` spent flushing GPU uploads
+    avg_build_us: i64 = 0,      // running average cost of one target build (sizes batches)
+}
+
+fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+/// Streaming work for one `step` (uploads, if any, are batched by the caller).
+fn ChunkStreamer.step_inner(st: *ChunkStreamer, w: *TerrainWorld, focus_pos: v.Vec3, gpu: ?*vulkan.Gpu) -> bool {
+    let cs = w.recipe.chunk_size
+    let raw_fcx = clamp_i32(tw.world_to_chunk(focus_pos.x, cs), st.min_chunk, st.max_chunk)
+    let raw_fcz = clamp_i32(tw.world_to_chunk(focus_pos.z, cs), st.min_chunk, st.max_chunk)
+    if st.anchor_cx == 999999 {
+        st.anchor_cx = raw_fcx
+        st.anchor_cz = raw_fcz
+    } else {
+        let ax = ((st.anchor_cx as f64) + 0.5) * cs
+        let az = ((st.anchor_cz as f64) + 0.5) * cs
+        if math.abs_f64(focus_pos.x - ax) > cs * 0.5 + 4.0 { st.anchor_cx = raw_fcx }
+        if math.abs_f64(focus_pos.z - az) > cs * 0.5 + 4.0 { st.anchor_cz = raw_fcz }
+    }
+    let fcx = st.anchor_cx
+    let fcz = st.anchor_cz
+    let cx0 = clamp_i32(fcx - st.view_radius_chunks, st.min_chunk, st.max_chunk)
+    let cx1 = clamp_i32(fcx + st.view_radius_chunks, st.min_chunk, st.max_chunk)
+    let cz0 = clamp_i32(fcz - st.view_radius_chunks, st.min_chunk, st.max_chunk)
+    let cz1 = clamp_i32(fcz + st.view_radius_chunks, st.min_chunk, st.max_chunk)
+
+    // 1. Evict resident chunks outside active window (or over max_resident), recycling GPU slots!
+    var i: i64 = 0
+    loop i < w.chunks.len {
+        let ch = &w.chunks.ptr[i]
+        let out_of_window = ch.cx < cx0 || ch.cx > cx1 || ch.cz < cz0 || ch.cz > cz1
+        if out_of_window {
+            recycle_chunk_gpu_slots(w, ch)
+            ch.destroy()
+            let last = w.chunks.len - 1
+            if i != last { w.chunks.ptr[i] = w.chunks.ptr[last] }
+            w.chunks.len -= 1
+            st.total_evictions += 1
+        } else {
+            i += 1
+        }
+    }
+
+    // LOD caps keep seams conforming next to volumetric chunks (see `tw.chunk_lod_cap`).
+    // Volumetric flags for the window plus a 2-chunk margin are evaluated once per step.
+    let vg_x0 = cx0 - 2
+    let vg_z0 = cz0 - 2
+    let vg_w = (cx1 - cx0 + 5) as i64
+    let vg_h = (cz1 - cz0 + 5) as i64
+    var vol_grid = [false; 1600]
+    let use_grid = vg_w * vg_h <= 1600
+    if use_grid {
+        loop gz in 0..vg_h {
+            loop gx in 0..vg_w {
+                vol_grid[gz * vg_w + gx] = tw.chunk_is_volumetric(&w.recipe, vg_x0 + (gx as i32), vg_z0 + (gz as i32))
+            }
+        }
+    }
+
+    // 2. Select: every window chunk that is missing or at the wrong LOD, nearest first
+    var jobs = vec.Vec.new[BuildJob](w.alloc); defer jobs.free()
+    var cz = cz0
+    loop cz <= cz1 {
+        var cx = cx0
+        loop cx <= cx1 {
+            let dx = ((cx as f64) + 0.5) * cs - focus_pos.x
+            let dz = ((cz as f64) + 0.5) * cs - focus_pos.z
+            let d2 = dx * dx + dz * dz
+            let ex = w.find_chunk(cx, cz)
+            let prev_lod = if ex >= 0 { w.chunks.ptr[ex].lod } else { 0 as i32 }
+            var cap: i32 = 2
+            if use_grid {
+                let gx = (cx - vg_x0) as i64
+                let gz = (cz - vg_z0) as i64
+                loop oz in 0..5 {
+                    loop ox in 0..5 {
+                        if !vol_grid[(gz + oz - 2) * vg_w + (gx + ox - 2)] { continue }
+                        let near = ox >= 1 && ox <= 3 && oz >= 1 && oz <= 3
+                        if near { cap = 0 } else if cap > 1 { cap = 1 }
+                    }
+                }
+            } else {
+                cap = tw.chunk_lod_cap(&w.recipe, cx, cz)
+            }
+            let want_lod = min_i32(tw.select_chunk_lod(math.sqrt(d2), prev_lod), cap)
+            if ex < 0 || w.chunks.ptr[ex].lod != want_lod {
+                jobs.push(BuildJob { cx: cx, cz: cz, lod: want_lod, d2: d2 })
+            }
+            cx += 1
+        }
+        cz += 1
+    }
+    let needed = jobs.len
+    st.pending_builds = needed
+    if needed == 0 { return true }
+    sort.quicksort[BuildJob](jobs.ptr[0..jobs.len], cmp_job_d2)
+
+    // Batch size: the build budget divided by the running average cost of one target
+    var batch = st.max_builds_per_frame
+    if st.max_frame_build_us > 0 && st.avg_build_us > 0 {
+        let fit = st.max_frame_build_us / st.avg_build_us
+        if fit < batch { batch = if fit < 1 { 1 as i64 } else { fit } }
+    }
+    if jobs.len > batch { jobs.len = batch }
+
+    // Make room for new chunks: evict the farthest resident chunks that are not targets
+    var new_count: i64 = 0
+    loop k in 0..jobs.len { if w.find_chunk(jobs.ptr[k].cx, jobs.ptr[k].cz) < 0 { new_count += 1 } }
+    loop w.chunks.len + new_count > st.max_resident && w.chunks.len > 0 {
+        var far_i: i64 = -1; var far_d2 = -1.0
+        loop k in 0..w.chunks.len {
+            let c = &w.chunks.ptr[k]
+            var is_target = false
+            loop t in 0..jobs.len { if jobs.ptr[t].cx == c.cx && jobs.ptr[t].cz == c.cz { is_target = true; break } }
+            if is_target { continue }
+            let ddx = ((c.cx as f64) + 0.5) * cs - focus_pos.x
+            let ddz = ((c.cz as f64) + 0.5) * cs - focus_pos.z
+            let dd = ddx * ddx + ddz * ddz
+            if dd > far_d2 { far_d2 = dd; far_i = k }
+        }
+        if far_i < 0 { break }
+        recycle_chunk_gpu_slots(w, &w.chunks.ptr[far_i])
+        w.chunks.ptr[far_i].destroy()
+        let last = w.chunks.len - 1
+        if far_i != last { w.chunks.ptr[far_i] = w.chunks.ptr[last] }
+        w.chunks.len -= 1
+        st.total_evictions += 1
+    }
+
+    // 3. Plan stitch masks against the LODs this batch produces, and re-stitch every resident
+    //    heightfield neighbour whose mask changes because of it
+    let n_targets = jobs.len
+    loop k in 0..n_targets {
+        jobs.ptr[k].stitch = planned_mask(w, &jobs, jobs.ptr[k].cx, jobs.ptr[k].cz, jobs.ptr[k].lod)
+    }
+    let ndx = [-1 as i32, 1, 0, 0]
+    let ndz = [0 as i32, 0, -1, 1]
+    loop k in 0..n_targets {
+        loop d in 0..4 {
+            let nx = jobs.ptr[k].cx + ndx[d]
+            let nz = jobs.ptr[k].cz + ndz[d]
+            var queued = false
+            loop t in 0..jobs.len { if jobs.ptr[t].cx == nx && jobs.ptr[t].cz == nz { queued = true; break } }
+            if queued { continue }
+            let ni = w.find_chunk(nx, nz)
+            if ni < 0 || w.chunks.ptr[ni].is_volumetric { continue }
+            let nb = &w.chunks.ptr[ni]
+            let want = planned_mask(w, &jobs, nx, nz, nb.lod)
+            if stitch_mask_eq(want, nb.stitch) { continue }
+            jobs.push(BuildJob { cx: nx, cz: nz, lod: nb.lod, stitch: want, target: false })
+        }
+    }
+
+    // 4. Build (read-only, parallelizable), then commit on this thread
+    var built = vec.Vec.new[tw.TerrainChunk](w.alloc); defer built.free()
+    let t0 = time.now_ns()
+    build_jobs(w, &jobs, &built, w.world_rev)
+    let per_target = (time.now_ns() - t0) / 1000 / n_targets
+    st.avg_build_us = if st.avg_build_us > 0 { (st.avg_build_us * 3 + per_target) / 4 } else { per_target }
+
+    loop k in 0..built.len {
+        var next_ch = built.ptr[k]
+        var idx = w.find_chunk(next_ch.cx, next_ch.cz)
+        if idx >= 0 {
+            let old = &w.chunks.ptr[idx]
+            next_ch.gpu_slot = old.gpu_slot
+            next_ch.mat_gpu_slots = old.mat_gpu_slots
+            old.destroy()
+            w.chunks.ptr[idx] = next_ch
+        } else {
+            w.chunks.push(next_ch)
+            idx = w.chunks.len - 1
+        }
+        if gpu != null {
+            if !upload_chunk_gpu(w, &w.chunks.ptr[idx], gpu) { return false }
+        }
+    }
+    st.total_builds += n_targets
+    st.pending_builds = needed - n_targets
+
+    if w.chunks.len > st.high_water_chunks { st.high_water_chunks = w.chunks.len }
+    if w.total_gpu_slots_allocated > st.high_water_gpu_slots {
+        st.high_water_gpu_slots = w.total_gpu_slots_allocated
+    }
+    return true
+}
+
+/// Steps streaming around `focus_pos` within `max_builds_per_frame` budget.
+up fn ChunkStreamer.step(st: *ChunkStreamer, w: *TerrainWorld, focus_pos: v.Vec3, gpu: ?*vulkan.Gpu) -> bool {
+    // Every chunk built this step (and every neighbour re-stitched) shares one upload flush
+    let b0 = st.total_builds
+    let t0 = time.now_ns()
+    if gpu == null {
+        let r = st.step_inner(w, focus_pos, null)
+        st.last_build_us = (time.now_ns() - t0) / 1000
+        st.last_upload_us = 0
+        st.last_step_builds = st.total_builds - b0
+        return r
+    }
+    gpu.begin_uploads()
+    let good = st.step_inner(w, focus_pos, gpu)
+    let t1 = time.now_ns()
+    let flushed = gpu.end_uploads()
+    st.last_build_us = (t1 - t0) / 1000
+    st.last_upload_us = (time.now_ns() - t1) / 1000
+    st.last_step_builds = st.total_builds - b0
+    return good && flushed
+}
+
+// ===========================================================================
+// Milestone 10 — Versioned `.sterr` Binary Tile Cache + GLB Export
+// ===========================================================================
+
+/// `.sterr` v2 layout (little-endian):
+/// header  "STER", version u32, style u32, chunk_count u32, seed u64, chunk_size f64, world_rev u64
+/// chunk   cx i32, cz i32, lod u32, flags u32 (bit 0 volumetric, bits 1-4 stitch -x +x -z +z),
+///         nv u32, ni u32, nv raw `geometry.Vertex`, ni u32 indices, ni/3 u8 triangle materials
+/// trailer xxhash64 (seed 0) of every preceding byte
+up let STERR_VERSION: u32 = 2
+up let STERR_HEADER_BYTES: i64 = 40
+
+up type CacheErr: u8 =
+    | Truncated = 0
+    | BadMagic = 1
+    | UnsupportedVersion = 2
+    | ChecksumMismatch = 3
+    | InvalidData = 4
+
+/// Serializes `w`'s resident chunks deterministically to versioned `.sterr` bytes.
+up fn save_cache(alloc: mem.Allocator, w: *TerrainWorld) -> vec.Vec[u8] {
+    let vsz = sizeof(geometry.Vertex) as i64
+    var out = bin.Writer.new(alloc, 1 << 20)
+    out.write_str("STER")
+    out.write_u32_le(STERR_VERSION)
+    out.write_u32_le(w.recipe.style as u32)
+    out.write_u32_le(w.chunks.len as u32)
+    out.write_u64_le(w.recipe.seed)
+    out.write_f64_le(w.recipe.chunk_size)
+    out.write_u64_le(w.world_rev)
+    loop ci in 0..w.chunks.len {
+        let ch = &w.chunks.ptr[ci]
+        var flags: u32 = if ch.is_volumetric { 1 } else { 0 }
+        if ch.stitch.coarser_nx { flags = flags | 2 }
+        if ch.stitch.coarser_px { flags = flags | 4 }
+        if ch.stitch.coarser_nz { flags = flags | 8 }
+        if ch.stitch.coarser_pz { flags = flags | 16 }
+        out.write_u32_le(ch.cx as u32)
+        out.write_u32_le(ch.cz as u32)
+        out.write_u32_le(ch.lod as u32)
+        out.write_u32_le(flags)
+        out.write_u32_le(ch.mesh.vertices.len as u32)
+        out.write_u32_le(ch.mesh.indices.len as u32)
+        out.write_bytes((ch.mesh.vertices.ptr as *u8)[0..(ch.mesh.vertices.len * vsz)])
+        out.write_bytes((ch.mesh.indices.ptr as *u8)[0..(ch.mesh.indices.len * 4)])
+        out.write_bytes(ch.tri_mats.ptr[0..ch.tri_mats.len])
+    }
+    out.write_u64_le(hash.xxhash64_bytes(out.bytes(), 0))
+    return out.buf
+}
+
+fn load_chunk(r: *bin.Reader, rev: u64) -> tw.TerrainChunk ! CacheErr {
+    let vsz = sizeof(geometry.Vertex) as i64
+    let cx = (r.read_u32_le() catch { return err(CacheErr.Truncated) }) as i32
+    let cz = (r.read_u32_le() catch { return err(CacheErr.Truncated) }) as i32
+    let lod = (r.read_u32_le() catch { return err(CacheErr.Truncated) }) as i32
+    let flags = r.read_u32_le() catch { return err(CacheErr.Truncated) }
+    let nv = (r.read_u32_le() catch { return err(CacheErr.Truncated) }) as i64
+    let ni = (r.read_u32_le() catch { return err(CacheErr.Truncated) }) as i64
+    if lod < 0 || lod > 2 || nv > 200000 || ni > 600000 || (ni % 3) != 0 { return err(CacheErr.InvalidData) }
+    let vbytes = r.read_bytes(nv * vsz) catch { return err(CacheErr.Truncated) }
+    let ibytes = r.read_bytes(ni * 4) catch { return err(CacheErr.Truncated) }
+    let mbytes = r.read_bytes(ni / 3) catch { return err(CacheErr.Truncated) }
+
+    var ch = tw.TerrainChunk.new_empty(cx, cz, lod, (flags & 1) != 0, rev, tg.MAT_GRASS)
+    ch.stitch = tw.EdgeStitchMask {
+        coarser_nx: (flags & 2) != 0, coarser_px: (flags & 4) != 0,
+        coarser_nz: (flags & 8) != 0, coarser_pz: (flags & 16) != 0,
+    }
+    ch.mesh.vertices.reserve(nv)
+    mem.copy_bytes(ch.mesh.vertices.ptr as *u8, vbytes.ptr, vbytes.len)
+    ch.mesh.vertices.len = nv
+    ch.mesh.indices.reserve(ni)
+    mem.copy_bytes(ch.mesh.indices.ptr as *u8, ibytes.ptr, ibytes.len)
+    ch.mesh.indices.len = ni
+    ch.tri_mats.reserve(ni / 3)
+    mem.copy_bytes(ch.tri_mats.ptr, mbytes.ptr, mbytes.len)
+    ch.tri_mats.len = ni / 3
+
+    // Validate what the renderer and physics will trust
+    loop vi in 0..nv {
+        let p = ch.mesh.vertices.ptr[vi].point()
+        if !sf.is_finite_v3(p) { ch.destroy(); return err(CacheErr.InvalidData) }
+        if vi == 0 { ch.mesh.lo = p; ch.mesh.hi = p }
+        ch.mesh.lo = v.vec3(math.min_f64(ch.mesh.lo.x, p.x), math.min_f64(ch.mesh.lo.y, p.y), math.min_f64(ch.mesh.lo.z, p.z))
+        ch.mesh.hi = v.vec3(math.max_f64(ch.mesh.hi.x, p.x), math.max_f64(ch.mesh.hi.y, p.y), math.max_f64(ch.mesh.hi.z, p.z))
+    }
+    loop ii in 0..ni {
+        if ch.mesh.indices.ptr[ii] as i64 >= nv { ch.destroy(); return err(CacheErr.InvalidData) }
+    }
+    loop t in 0..ch.tri_mats.len {
+        if ch.tri_mats.ptr[t] >= 8 { ch.destroy(); return err(CacheErr.InvalidData) }
+    }
+    ch.tri_count = ni / 3
+    tw.split_chunk_by_tri_mats(&ch)
+    return ok(ch)
+}
+
+/// Validates and loads a `.sterr` tile cache into a `TerrainWorld`. Geometry and materials come
+/// from the file; the recipe is rebuilt from style and seed but never evaluated.
+up fn load_cache(alloc: mem.Allocator, data: []u8) -> TerrainWorld ! CacheErr {
+    if data.len < STERR_HEADER_BYTES + 8 { return err(CacheErr.Truncated) }
+    if data[0] != ('S' as u8) || data[1] != ('T' as u8) || data[2] != ('E' as u8) || data[3] != ('R' as u8) {
+        return err(CacheErr.BadMagic)
+    }
+    var r = bin.Reader.new(data[0..(data.len - 8)])
+    _ = r.skip(4) catch { return err(CacheErr.Truncated) }
+    let version = r.read_u32_le() catch { return err(CacheErr.Truncated) }
+    if version != STERR_VERSION { return err(CacheErr.UnsupportedVersion) }
+    var tr = bin.Reader.new(data[(data.len - 8)..data.len])
+    let expected = tr.read_u64_le() catch { return err(CacheErr.Truncated) }
+    if hash.xxhash64_bytes(data[0..(data.len - 8)], 0) != expected { return err(CacheErr.ChecksumMismatch) }
+
+    let style_u = r.read_u32_le() catch { return err(CacheErr.Truncated) }
+    let n_chunks = (r.read_u32_le() catch { return err(CacheErr.Truncated) }) as i64
+    let seed = r.read_u64_le() catch { return err(CacheErr.Truncated) }
+    let chunk_size = r.read_f64_le() catch { return err(CacheErr.Truncated) }
+    let rev = r.read_u64_le() catch { return err(CacheErr.Truncated) }
+    if n_chunks > 4096 || !sf.is_finite(chunk_size) || chunk_size <= 0.0 || style_u > 2 { return err(CacheErr.InvalidData) }
+
+    let rec = if style_u == 1 { tg.TerrainRecipe.inland_highland(alloc, seed) } else if style_u == 2 { tg.TerrainRecipe.compact_fixture(alloc) } else { tg.TerrainRecipe.breakwater_reach(alloc, seed) }
+    var w = TerrainWorld.new(alloc, rec)
+    w.world_rev = rev
+    loop _ in 0..n_chunks {
+        let ch = load_chunk(&r, rev) catch |e| { w.destroy(); return err(e) }
+        w.chunks.push(ch)
+    }
+    if r.remaining() != 0 { w.destroy(); return err(CacheErr.InvalidData) }
+    return ok(w)
+}
+
+/// Exports resident terrain chunks to an ordinary indexed GLB 2.0 file using `engine.gltf`!
+up fn export_glb_file(w: *TerrainWorld, path: str) -> i64 {
+    var mdl = model.Model.new(); defer mdl.destroy()
+    loop ci in 0..w.chunks.len {
+        let ch = &w.chunks.ptr[ci]
+        if !ch.mesh.valid() { continue }
+        let m = &ch.mesh
+        let part = mdl.part(ch.dominant_mat as i64, 0)
+        let base = part.vertices.len as u32
+        loop vi in 0..m.vertices.len {
+            let vt = m.vertices.ptr[vi]
+            let p = vt.point()
+            let n = v.vec3(vt.normal[0] as f64, vt.normal[1] as f64, vt.normal[2] as f64)
+            let t = v.vec3(vt.tangent[0] as f64, vt.tangent[1] as f64, vt.tangent[2] as f64)
+            _ = part.add(p, n, t, vt.uv[0] as f64, vt.uv[1] as f64)
+        }
+        var ii: i64 = 0
+        loop ii + 2 < m.indices.len {
+            part.face(base + m.indices.ptr[ii], base + m.indices.ptr[ii + 1], base + m.indices.ptr[ii + 2])
+            ii += 3
+        }
+    }
+    var mats = [
+        tw.terrain_surface(0), tw.terrain_surface(1), tw.terrain_surface(2), tw.terrain_surface(3),
+        tw.terrain_surface(4), tw.terrain_surface(5), tw.terrain_surface(6), tw.terrain_surface(7),
+    ]
+    var sc = gltf.Scene.from_model(&mdl, mats[0..8])
+    defer sc.destroy()
+    let written = gltf.save_glb(path, &sc) catch { return -1 }
+    return written
+}

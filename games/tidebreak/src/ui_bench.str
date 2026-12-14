@@ -1,6 +1,6 @@
 //! Alternate a clean frame, HUD and pause screen at a fixed camera.
 //! GPU display includes tone mapping. CPU time covers the overlay submission.
-use kit.strata3d.render
+use kit.strata3d.render.render
 use tide_art
 use tide_world
 use tide_scene

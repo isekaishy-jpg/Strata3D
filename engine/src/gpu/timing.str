@@ -1,0 +1,58 @@
+// Optional GPU timestamps, read only when the owning frame is already complete.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vkprocs
+up type Profile = {
+    period_ns: f64 = 0.0,
+    mask: u64 = 0,
+    enabled: bool = false,
+    samples: i64 = 0,
+    lights_us: i64 = 0,
+    incident_us: i64 = 0,
+    forward_us: i64 = 0,
+    display_us: i64 = 0,
+}
+
+up type Queries = {
+    pool: vk.VkQueryPool = null,
+    pending: bool = false,
+}
+
+up fn Queries.destroy(q: *Queries, d: *u8, f: *vkprocs.Procs) {
+    if q.pool != null { f.destroyQueryPool(d,q.pool,null) }
+    q.* = Queries {}
+}
+
+up fn Queries.begin(q: *Queries, d: *u8, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, p: *Profile) {
+    q.pending = false
+    if !p.enabled || p.period_ns <= 0.0 { return }
+    if q.pool == null {
+        var info = vk.VkQueryPoolCreateInfo { queryType: vk.VK_QUERY_TYPE_TIMESTAMP, queryCount: 5 }
+        if f.createQueryPool(d,&info,null,&q.pool) != 0 { return }
+    }
+    f.cmdResetQueryPool(cmd,q.pool,0,5)
+    f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,q.pool,0)
+    q.pending = true
+}
+
+up fn Queries.mark(q: *Queries, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, index: u32) {
+    if q.pending { f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,q.pool,index) }
+}
+
+fn elapsed(p: *Profile, start: u64, stop: u64) -> i64 {
+    let a = start & p.mask
+    let b = stop & p.mask
+    let ticks = if b >= a { b-a } else { (p.mask-a)+b+1 }
+    return (ticks as f64*p.period_ns/1000.0+0.5) as i64
+}
+
+up fn Queries.collect(q: *Queries, d: *u8, f: *vkprocs.Procs, p: *Profile) {
+    if !q.pending { return }
+    q.pending = false
+    var times: [5]u64 = [0;5]
+    if f.getQueryPoolResults(d,q.pool,0,5,40,&times[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT) != 0 { return }
+    p.lights_us = elapsed(p,times[0],times[1])
+    p.incident_us = elapsed(p,times[1],times[2])
+    p.forward_us = elapsed(p,times[2],times[3])
+    p.display_us = elapsed(p,times[3],times[4])
+    p.samples += 1
+}
