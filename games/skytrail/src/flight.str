@@ -12,6 +12,7 @@ up fn gate(i: i64) -> v.Vec3 {
 
 up type Flight = {
     pos: v.Vec3 = v.Vec3 { y: 6.0 },
+    prev: v.Vec3 = v.Vec3 { y: 6.0 },   // where it was at the last tick, for drawing between ticks
     vx: f64 = 0.0,
     vy: f64 = 0.0,
     passed: i64 = 0,
@@ -32,7 +33,11 @@ fn clamp(a: f64, lo: f64, hi: f64) -> f64 {
     return if a < lo { lo } else { if a > hi { hi } else { a } }
 }
 
+/// Where to draw the plane `alpha` (0 to 1) of the way through the current tick.
+up fn Flight.at(g: *Flight, alpha: f64) -> v.Vec3 { return g.prev.lerp(g.pos, alpha) }
+
 up fn Flight.tick(g: *Flight, steer: f64, climb: f64) {
+    g.prev = g.pos
     if !g.active || g.finished() { return }
     let dt = clock.STEP
     g.flash = clamp(g.flash - dt, 0.0, 1.0)

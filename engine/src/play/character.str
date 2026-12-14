@@ -1,0 +1,293 @@
+//! A character: a pose that movement modes advance one fixed tick at a time.
+//!
+//! Built-in modes keep every setting in view: `walk` is the physics kit's whole `pogo.Controller`
+//! (`character.walk.tuning` is a `pogo.Tuning`), `fly` is free flight, `script` leaves the pose to
+//! code or a path. A game adds its own modes (ladders, swimming, wall runs) by implementing `Mode` and
+//! registering it with `add_mode`; a mode can hand over to another by returning its id.
+use kit.math.linalg as v
+use kit.physics.world as w
+use kit.physics.pogo
+use kit.camera.stabilize as st
+use kit.camera.pogo_adapter as pa
+use std.math
+use kit.strata3d.play.follow
+use kit.strata3d.play.intent
+use kit.strata3d.play.look
+use kit.strata3d.play.scene
+
+up let WALK: i32 = 0
+up let FLY: i32 = 1
+up let SCRIPT: i32 = 2
+/// The first id `add_mode` gives out.
+up let CUSTOM: i32 = 8
+/// What a mode returns to keep running.
+up let STAY: i32 = -1
+
+/// One fixed tick, as a mode sees it.
+up type Step = { scene: *scene.Scene, intent: intent.Intent, dt: f64 }
+
+/// A movement mode. Advance `c` by `t.dt` and return `STAY`, or the id of the mode to run next.
+up type Mode = interface { fn tick(self, c: *Character, t: *Step) -> i32 }
+
+/// Free flight. With `collide` the flyer slides along colliders; without it, it passes through.
+up type Fly = {
+    speed: f64 = 7.0,
+    boost: f64 = 3.0,          // speed multiplier while sprinting
+    acceleration: f64 = 24.0,  // how quickly it reaches the wished speed, per second; 0 is instant
+    collide: bool = false,
+    shape: w.Capsule = w.Capsule { radius: 0.3, half: 0.0 },
+}
+
+/// Switches a game flips at runtime without touching any tuning.
+up type Abilities = { move: bool = true, jump: bool = true, sprint: bool = true, crouch: bool = true }
+
+/// What happened during the last tick.
+up type Events = {
+    jumped: bool = false,
+    landed: bool = false,
+    fall_speed: f64 = 0.0,      // downward speed at landing, m/s
+    wall: bool = false,
+    ceiling: bool = false,
+    blocked: bool = false,
+    mode_changed: bool = false,
+    teleported: bool = false,
+}
+
+up type Character = {
+    walk: pogo.Controller = pogo.Controller {},
+    fly: Fly = Fly {},
+    can: Abilities = Abilities {},
+    /// Where the eye sits above the body centre, standing and crouched; feeds first-person cameras.
+    eyes: pa.EyeOffsets = pa.EyeOffsets {},
+    mode: i32 = WALK,
+    // Authoritative outside `walk`; mirrors the controller while walking.
+    position: v.Vec3 = v.Vec3 {},
+    velocity: v.Vec3 = v.Vec3 {},
+    yaw: f64 = 0.0,                // the look the intent is relative to
+    pitch: f64 = 0.0,
+    /// Which way the body faces. Follows `yaw`, or with `face_motion` turns toward where it moves
+    /// (third person) at `turn_rate` radians per second.
+    facing: f64 = 0.0,
+    face_motion: bool = false,
+    turn_rate: f64 = 10.0,
+    intent: intent.Intent = intent.Intent {},
+    events: Events = Events {},
+    custom: [8]?Mode = [null; 8],
+    custom_count: i64 = 0,
+    // Where `respawn` returns to.
+    home_feet: v.Vec3 = v.Vec3 {},
+    home_yaw: f64 = 0.0,
+    cuts: u64 = 0,
+    pending_cut: bool = false,
+    pending_mode: bool = false,
+    adapter: pa.PogoAdapter = pa.PogoAdapter {},
+    sample: st.Sample = st.Sample {},
+}
+
+/// Places the character standing at `feet`, walking with `tuning`, and makes that its respawn point.
+up fn Character.spawn(c: *Character, feet: v.Vec3, tuning: pogo.Tuning) {
+    c.walk = pogo.spawn(feet, tuning)
+    c.mode = WALK
+    c.position = c.walk.center
+    c.velocity = v.Vec3 {}
+    c.home_feet = feet
+    c.home_yaw = c.yaw
+    c.facing = c.yaw
+    c.pending_cut = true
+    c.cuts += 1
+}
+
+/// Moves the character's feet to `feet` without changing its mode or tuning. Cameras cut.
+up fn Character.teleport(c: *Character, feet: v.Vec3) {
+    if c.mode == WALK {
+        c.walk = pogo.spawn(feet, c.walk.tuning)
+        c.position = c.walk.center
+    } else {
+        c.position = feet.add(v.vec3(0.0, c.walk.tuning.height(), 0.0))
+    }
+    c.velocity = v.Vec3 {}
+    c.pending_cut = true
+    c.cuts += 1
+}
+
+/// Marks a discontinuity without moving anything: after the game repositions the body itself, the
+/// next tick and frame start fresh instead of blending across the jump.
+up fn Character.cut(c: *Character) {
+    c.position = if c.mode == WALK { c.walk.center } else { c.position }
+    c.pending_cut = true
+    c.cuts += 1
+}
+
+/// Back to the spawn point, walking, facing the way it faced at spawn.
+up fn Character.respawn(c: *Character) {
+    c.mode = WALK
+    c.yaw = c.home_yaw
+    c.facing = c.home_yaw
+    c.teleport(c.home_feet)
+}
+
+/// Registers a custom mode and returns its id. `m` must point at a value that stays where it is
+/// (a field of the game's own state, set up once).
+up fn Character.add_mode(c: *Character, m: Mode) -> i32 {
+    if c.custom_count >= 8 { return STAY }
+    c.custom[c.custom_count] = m
+    c.custom_count += 1
+    return CUSTOM + (c.custom_count - 1) as i32
+}
+
+up fn Character.feet(c: *Character) -> v.Vec3 {
+    if c.mode == WALK { return c.walk.feet() }
+    return c.position.sub(v.vec3(0.0, c.walk.tuning.height(), 0.0))
+}
+
+/// Switches mode, keeping the body where it is. Walking resumes from the current feet.
+up fn Character.set_mode(c: *Character, mode: i32) {
+    if mode == c.mode || mode == STAY { return }
+    if c.mode == WALK { c.position = c.walk.center c.velocity = c.walk.velocity }
+    if mode == WALK {
+        let keep = c.velocity
+        c.walk = pogo.spawn(c.feet(), c.walk.tuning)
+        c.walk.velocity = keep
+        c.position = c.walk.center
+    }
+    if c.mode == WALK || mode == WALK { c.adapter.reset() }
+    c.mode = mode
+    c.pending_mode = true
+}
+
+/// Lifts a walking character clear of whatever it was put inside (after a teleport or leaving
+/// flight in a wall): stays if it is clear, else tries 0.25 m steps up to 2 m. False if still stuck.
+up fn Character.unembed(c: *Character, sc: *scene.Scene) -> bool {
+    if c.mode != WALK { return true }
+    sc.begin(0.0)
+    let shape = c.walk.tuning.shape
+    let mask = c.walk.tuning.mask
+    var m = w.slide(sc.colliders(), shape, c.walk.center, v.Vec3 {}, 0.0, 1.0/120.0, mask)
+    if m.blocked {
+        loop step in 1..9 {
+            let probe = c.walk.center.add(v.vec3(0.0, step as f64 * 0.25, 0.0))
+            let test = w.slide(sc.colliders(), shape, probe, v.Vec3 {}, 0.0, 1.0/120.0, mask)
+            if !test.blocked {
+                m = test
+                break
+            }
+        }
+    }
+    c.walk.center = m.center
+    c.walk.velocity = v.Vec3 {}
+    c.position = c.walk.center
+    c.velocity = v.Vec3 {}
+    return !m.blocked
+}
+
+/// Sets what the player asks for this tick, with the look direction it is relative to.
+up fn Character.drive(c: *Character, i: intent.Intent, yaw: f64, pitch: f64) {
+    c.intent = i
+    c.yaw = yaw
+    c.pitch = pitch
+}
+
+/// The nominal eye: above the body centre, lower when crouched.
+up fn Character.eye(c: *Character) -> v.Vec3 {
+    if c.mode == WALK { return c.walk.eye_pos(c.eyes.stand_offset, c.eyes.crouch_offset) }
+    return c.position.add(v.vec3(0.0, c.eyes.stand_offset, 0.0))
+}
+
+fn Character.tick_walk(c: *Character, sc: *scene.Scene, dt: f64) {
+    let i = c.intent
+    var wish = v.Vec3 {}
+    if c.can.move { wish = if i.world { i.wish } else { look.wish(i.move_x, i.move_z, c.yaw) } }
+    let input = pogo.Input { wish: wish, jump: i.jump && c.can.jump, sprint: i.sprint && c.can.sprint,
+        crouch: i.crouch && c.can.crouch }
+    let falling = c.walk.velocity.y
+    let ids = sc.collider_ids()
+    if ids.len > 0 {
+        _ = c.walk.tick_scene_ids(sc.colliders(), ids, sc.space, sc.mesh, input, dt)
+    } else {
+        _ = c.walk.tick_scene(sc.colliders(), sc.space, sc.mesh, input, dt)
+    }
+    c.events.jumped = c.walk.jumped
+    c.events.landed = c.walk.landed
+    if c.walk.landed { c.events.fall_speed = -falling }
+    c.events.wall = c.walk.wall
+    c.events.ceiling = c.walk.ceiling
+    c.events.blocked = c.walk.blocked
+    c.position = c.walk.center
+    c.velocity = c.walk.velocity
+    if sc.rigid_mode == scene.Rigid.Shared && wish.length() > 1e-3 { sc.push_contact(c.walk.last_wall_contact, wish) }
+}
+
+fn Character.tick_fly(c: *Character, sc: *scene.Scene, dt: f64) {
+    let i = c.intent
+    let f = c.fly
+    var dir = v.Vec3 {}
+    if c.can.move {
+        let ahead = follow.forward(c.yaw, c.pitch)
+        let side = v.vec3(math.cos(c.yaw), 0.0, -math.sin(c.yaw))
+        dir = if i.world { i.wish } else { ahead.scale(i.move_z).add(side.scale(i.move_x)) }
+        dir = dir.add(v.vec3(0.0, i.rise, 0.0))
+        let n = dir.length()
+        if n > 1.0 { dir = dir.scale(1.0 / n) }
+    }
+    let target = dir.scale(f.speed * (if i.sprint && c.can.sprint { f.boost } else { 1.0 }))
+    let k = if f.acceleration <= 0.0 { 1.0 } else { 1.0 - math.exp(-f.acceleration * dt / f.speed) }
+    c.velocity = c.velocity.add(target.sub(c.velocity).scale(k))
+    if f.collide {
+        let m = sc.move(f.shape, c.position, c.velocity, dt)
+        c.position = m.center
+        c.velocity = m.velocity
+        c.events.wall = m.wall
+        c.events.ceiling = m.ceiling
+    } else {
+        c.position = c.position.add(c.velocity.scale(dt))
+    }
+}
+
+/// Advances the character one fixed tick in the scene. Call between `scene.begin` and `scene.end`.
+up fn Character.tick(c: *Character, sc: *scene.Scene, dt: f64) {
+    // A spawn, teleport or mode switch requested since the last tick is reported by this one.
+    let cut = c.pending_cut
+    c.events = Events { teleported: cut, mode_changed: c.pending_mode }
+    c.pending_cut = false
+    c.pending_mode = false
+    var next = STAY
+    if c.mode == WALK {
+        c.tick_walk(sc, dt)
+    } else if c.mode == FLY {
+        c.tick_fly(sc, dt)
+    } else if c.mode >= CUSTOM {
+        let m = c.custom[(c.mode - CUSTOM) as i64]
+        if m != null {
+            var t = Step { scene: sc, intent: c.intent, dt: dt }
+            next = m.tick(c, &t)
+        }
+    }
+    if c.face_motion {
+        let flat = math.sqrt(c.velocity.x*c.velocity.x + c.velocity.z*c.velocity.z)
+        if flat > 0.2 {
+            let step = c.turn_rate * dt
+            c.facing += math.clamp_f64(follow.turn(c.facing, follow.atan2(c.velocity.x, c.velocity.z)), -step, step)
+        }
+    } else {
+        c.facing = c.yaw
+    }
+    if c.mode == WALK {
+        c.adapter.offsets = c.eyes     // the camera's eye is the character's eye
+        c.sample = c.adapter.sample(&c.walk, dt, cut)
+    } else {
+        c.sample = st.Sample { nominal_eye: c.eye(), grounded: false, vertical_intent_vy: c.velocity.y,
+            discontinuous: cut }
+    }
+    if next != STAY {
+        c.set_mode(next)
+        c.pending_mode = false
+        c.events.mode_changed = true
+    }
+}
+
+/// What cameras follow.
+up fn Character.anchor(c: *Character) -> follow.Anchor {
+    return follow.Anchor { position: c.position, eye: c.eye(), velocity: c.velocity, yaw: c.facing,
+        grounded: c.mode == WALK && c.walk.grounded, landed: c.events.landed, fall_speed: c.events.fall_speed,
+        sample: c.sample, cut: c.cuts }
+}

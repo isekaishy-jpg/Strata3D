@@ -5,7 +5,7 @@ Restore a coastal relay and clear the channel for a pilot boat. This standalone 
 
 Run `.\build.ps1 tide` or use `.\build.ps1 tide-build` to produce `build/release/Tidebreak.exe`. The build needs a matching Strata checkout with `kit.ui.runtime`, `kit.text.label`, `kit.text.slug`, `kit.text.slug_gdi`, `kit.vector` and the allocator-aware audio device API. The executable runs without an asset directory or an audio endpoint.
 
-Click to look around, move with **WASD**, sprint with **Shift** and jump with **Space**. The yellow diamond marks the next objective. Head left up the stairs to the power workshop. Use **E** to pick up the cell and bring it back to the east lift. Try **Q** to throw it into the socket. Hold **E** at the brake wheel until the turbine starts. Wait for the bridge to rise and its edge lights to turn green. Jump the remaining 1.5 m gap, open the gate and light the beacon. Watch the water from the end of the pier.
+A new game opens with a short fly-through of the relay that lands in your view; press any key or click to skip it. Click to look around, move with **WASD**, sprint with **Shift** and jump with **Space**. The yellow diamond marks the next objective. Head left up the stairs to the power workshop. Use **E** to pick up the cell and bring it back to the east lift. Try **Q** to throw it into the socket. Hold **E** at the brake wheel until the turbine starts. Wait for the bridge to rise and its edge lights to turn green. Jump the remaining 1.5 m gap, open the gate and light the beacon. Watch the water from the end of the pier.
 
 **C** crouches, **Left Alt** releases the mouse, **F11** toggles fullscreen, **H** hides the HUD, **M** mutes sound, **R** restarts and **Esc** pauses or resumes. Arrow keys also turn the camera.
 

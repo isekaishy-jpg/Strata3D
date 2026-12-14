@@ -7,10 +7,36 @@ use kit.strata3d.ui.gpu as sgpu
 use kit.strata3d.ui.pixels as ui_pixels
 use kit.ui.draw as ui
 use std.math
+use kit.math.linalg as v
+use kit.strata3d.play.follow
+use kit.strata3d.play.intent
+use kit.strata3d.play.camera as vcam
+use kit.strata3d.play.director
+use kit.strata3d.play.shot
+use kit.strata3d.core.clock
 use flight
 use settings
 use scene
 use course_hud
+
+// The classic chase view as a spring arm: 2.45 m above and 8.5 m behind the plane, looking 0.14
+// down per metre ahead, with a little lag so steering shows.
+fn chase_camera() -> vcam.VirtualCamera {
+    var c = vcam.VirtualCamera { body: vcam.BodyKind.Boom }
+    let b = &c.boom
+    b.height = 2.45 - 8.5*0.14
+    b.distance = 8.5*math.sqrt(1.0 + 0.14*0.14)
+    b.min_distance = 2.0
+    b.max_distance = 20.0
+    b.shoulder = 0.0
+    b.follow_lag = 0.06
+    b.vertical_lag = 0.12
+    c.pov.min_pitch = -1.2
+    c.pov.max_pitch = 1.2
+    c.pov.set(0.0, follow.angles(v.vec3(0.0, -0.14, 1.0))[1])
+    c.lens.focal = 0.86
+    return c
+}
 
 up type Skytrail = {
     win: controls.Window = controls.Window {},
@@ -26,6 +52,50 @@ up type Skytrail = {
     // HUD and settings text, both renderers: one label layer, one glyph atlas.
     ui: layer.Layer = layer.Layer.new(),
     ui_ok: bool = true,  // whether the last frame's HUD or panel reached its renderer
+    // The plane is a controller of its own: it publishes an anchor, and a chase camera follows it.
+    chase: vcam.VirtualCamera = chase_camera(),
+    director: director.Director = director.Director {},
+    finale: shot.Cinematic = shot.Cinematic {},
+    finale_shown: bool = false,
+    cuts: u64 = 0,
+}
+
+/// What cameras follow: the plane, cut whenever the course starts over.
+up fn Skytrail.anchor(self: *Skytrail) -> follow.Anchor {
+    let g = &self.flight
+    let ahead = if g.active { 18.0 } else { 0.0 }
+    return follow.Anchor { position: g.pos, eye: g.pos, velocity: v.vec3(g.vx, g.vy, ahead), cut: self.cuts }
+}
+
+// The camera follows the plane and the director shows it, wherever this game now is.
+fn Skytrail.link(self: *Skytrail) {
+    self.chase.set_target(self)
+    if self.director.count == 0 { _ = self.director.add(&self.chase, 0) } else { self.director.cameras[0] = &self.chase }
+    if !self.chase.ready { self.chase.prime() }
+}
+
+// A new course: the camera cuts, and a finish flyover still playing stops.
+fn Skytrail.restart_view(self: *Skytrail) {
+    self.link()
+    self.cuts += 1
+    self.finale.stop(&self.director)
+    self.finale_shown = false
+}
+
+// On finishing: circle the plane once, then settle back behind it.
+fn Skytrail.start_finale(self: *Skytrail) {
+    let c = self.flight.pos
+    var orbit = shot.Shot { at: c.add(v.vec3(0.0, 0.4, 0.0)), at_end: c.add(v.vec3(0.0, 0.4, 0.0)), seconds: 7.0 }
+    loop k in 0..9 {
+        let a = math.PI + k as f64*math.TAU/8.0
+        _ = orbit.add(c.add(v.vec3(math.sin(a)*10.0, 3.0, math.cos(a)*10.0)))
+    }
+    self.finale.seq.count = 0
+    _ = self.finale.seq.add(orbit)
+    self.finale.enter = director.Blend { seconds: 1.0 }
+    self.finale.land = director.Blend { seconds: 1.2 }
+    self.finale.start(&self.director, 0)
+    self.finale_shown = true
 }
 
 up fn Skytrail.free(self: *Skytrail) { self.panel.free() self.ui.free() }
@@ -43,6 +113,7 @@ fn Skytrail.cancel_drag(self: *Skytrail) {
 
 fn Skytrail.toggle(self: *Skytrail) {
     self.cancel_drag()
+    if self.flight.finished() { self.restart_view() }
     self.flight.toggle()
     self.win.want_grab = self.flight.active && self.panel.grab
 }
@@ -126,7 +197,7 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
             if key == run.F1 || (key == run.ESCAPE && self.panel.open) { self.options() return true }
             if self.panel.open { self.panel_input(r, ev) return true }
             if key == run.SPACE { self.toggle() return true }
-            if key == run.R { self.win.release() self.cancel_drag() self.flight = flight.Flight {} return true }
+            if key == run.R { self.win.release() self.cancel_drag() self.flight = flight.Flight {} self.restart_view() return true }
         }
         run.EventKind.RawMouseMotion(dx,dy) => {
             if self.win.grabbed && self.win.want_grab && self.running() {
@@ -221,6 +292,10 @@ up fn Skytrail.update(self: *Skytrail, app: *run.App) {
     }
     self.flight.tick(x, y)
     if self.flight.finished() { self.win.release() self.cancel_drag() }
+    self.link()
+    if self.flight.finished() && !self.finale_shown { self.start_finale() }
+    self.finale.tick(&self.director)
+    self.director.tick(null, intent.Intent {}, clock.STEP)
 }
 
 // The HUD and panel on either renderer. A native Vulkan frame takes the list at client
@@ -264,7 +339,9 @@ fn Skytrail.overlay(self: *Skytrail, r: *render.Renderer) -> bool {
 }
 
 up fn Skytrail.draw(self: *Skytrail, renderer: *render.Renderer) {
-    scene.draw(renderer, &self.flight, self.panel.marker)
+    self.link()
+    let view = self.director.view(&renderer.view_frame)
+    scene.draw_from(renderer, &self.flight, self.panel.marker, view, self.flight.at(renderer.view_frame.alpha))
     let p = &renderer.canvas
     if self.dragging {
         let x = self.anchor_x

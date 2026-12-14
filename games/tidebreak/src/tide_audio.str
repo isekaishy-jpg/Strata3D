@@ -15,16 +15,16 @@ up type Sound = {
 up fn Sound.silence(a: *Sound) { atomic.store(&a.control,0,atomic.Order.Release) }
 
 up fn Sound.update(a: *Sound,s: *game.Station) {
-    let v = s.mover.velocity
-    if s.mover.grounded { a.distance += math.sqrt(v.x*v.x+v.z*v.z)/120.0 }
-    if a.distance >= 1.85 || s.mover.landed {
+    let v = s.player.character.walk.velocity
+    if s.player.character.walk.grounded { a.distance += math.sqrt(v.x*v.x+v.z*v.z)/120.0 }
+    if a.distance >= 1.85 || s.player.character.walk.landed {
         a.distance = 0.0
         a.step = 1-a.step
     }
     var motor: i64 = 0
     if s.stage == game.VALVE && !s.upper { motor = 90 }
     if s.stage >= game.GATE { motor = (s.rpm*70.0) as i64 }
-    if s.stage >= game.SIGNAL && s.bodies.ptr[s.lift+2].velocity.x < 0.0 { motor = 120 }
+    if s.stage >= game.SIGNAL && s.sc.bodies.ptr[s.lift+2].velocity.x < 0.0 { motor = 120 }
     let packed = 1+s.stage+a.step*16+motor*32
     atomic.store(&a.control,packed,atomic.Order.Release)
 }

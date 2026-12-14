@@ -1,0 +1,502 @@
+//! Virtual cameras. Each fixed tick a camera runs a small pipeline on what it follows:
+//!
+//!     target Anchor -> body (where the camera is) -> aim (where it looks) -> effects -> lens -> Pose
+//!
+//! Every built-in stage is a field holding its settings, and `body` / `aim` choose which runs, so a
+//! game can switch stage and switch back without losing tuning. A custom stage is any value with a
+//! `place` (body) or `aim` method, set with `set_body` / `set_aim`; a custom effect is added to
+//! `effects`.
+use kit.math.linalg as v
+use kit.camera.stabilize as st
+use kit.camera.clearance as cl
+use std.math
+use kit.strata3d.play.follow
+use kit.strata3d.play.intent
+use kit.strata3d.play.look
+use kit.strata3d.play.scene
+use kit.strata3d.play.effects as fx
+
+up type BodyKind = | Attach | Boom | Orbit | Free | Fixed | Custom
+up type AimKind = | Pov | LookAt | Custom
+
+/// First person: the eye of what it follows, stabilized on stairs and kept out of ceilings.
+up type Attach = {
+    /// `kit.camera`'s stabilizer; `stab.config` holds its settings (`Config.disabled()` passes through).
+    stab: st.Stabilizer = st.Stabilizer.new(st.Config.walking()),
+    clear: bool = true,          // keep the eye out of low ceilings and beams
+    clearance: f64 = 0.12,       // camera sphere radius for that, in metres
+}
+
+/// Third person: a spring arm from a pivot above what it follows, out behind the look direction,
+/// swept against the scene so walls never come between the camera and the character.
+up type Boom = {
+    height: f64 = 0.55,          // pivot above the followed centre
+    distance: f64 = 3.2,         // the arm's wanted length
+    min_distance: f64 = 1.2,     // zoom range
+    max_distance: f64 = 7.0,
+    shoulder: f64 = 0.55,        // sideways offset of the arm's root
+    side: f64 = 1.0,             // 1 over the right shoulder, -1 over the left
+    follow_lag: f64 = 0.05,      // seconds for the pivot to settle horizontally (0 follows exactly)
+    vertical_lag: f64 = 0.12,    // and vertically: smooths jumps and stairs
+    radius: f64 = 0.2,           // the camera sphere kept clear of geometry
+    recover: f64 = 3.0,          // metres per second the arm extends again after an obstruction
+    auto_align: bool = false,    // swing behind the direction of motion when the player is not looking around
+    align_rate: f64 = 1.6,       // radians per second
+    align_delay: f64 = 0.8,      // seconds after the last look input
+    // State, interpolated when shown.
+    pivot: v.Vec3 = v.Vec3 {},
+    prev_pivot: v.Vec3 = v.Vec3 {},
+    reach: f64 = 0.0,            // shoulder offset left after collision
+    prev_reach: f64 = 0.0,
+    length: f64 = 0.0,           // arm length left after collision
+    prev_length: f64 = 0.0,
+    ready: bool = false,
+}
+
+/// Turns around a point, for editors and inspection: the followed thing or a fixed `center`.
+up type Orbit = {
+    follow: bool = false,
+    center: v.Vec3 = v.Vec3 {},
+    height: f64 = 0.5,           // above the followed centre, when following
+    pan: v.Vec3 = v.Vec3 {},     // added to the point
+    distance: f64 = 6.0,
+    min_distance: f64 = 1.0,
+    max_distance: f64 = 40.0,
+    focus: v.Vec3 = v.Vec3 {},
+    prev_focus: v.Vec3 = v.Vec3 {},
+}
+
+/// A free camera that flies with the move intent, for spectators and editors.
+up type Free = {
+    position: v.Vec3 = v.Vec3 {},
+    velocity: v.Vec3 = v.Vec3 {},
+    speed: f64 = 6.0,
+    boost: f64 = 3.0,
+    acceleration: f64 = 20.0,
+}
+
+/// A placed camera.
+up type Fixed = { position: v.Vec3 = v.Vec3 {} }
+
+/// Looks at a point: the followed thing (plus `offset`) or a fixed `point`, optionally with lag.
+up type LookAt = {
+    follow: bool = true,
+    offset: v.Vec3 = v.Vec3 { y: 0.5 },
+    point: v.Vec3 = v.Vec3 {},
+    lag: f64 = 0.0,              // seconds to settle on a moving target; 0 follows exactly
+    current: v.Vec3 = v.Vec3 {},
+    ready: bool = false,
+}
+
+/// `focal` in image heights; `fov`, when above 0, sets the vertical field of view in degrees instead.
+up type Lens = { focal: f64 = 0.79, near: f64 = 0.2, fov: f64 = 0.0 }
+
+up fn Lens.length(l: *Lens) -> f64 { return if l.fov > 0.0 { follow.focal_for_fov(l.fov) } else { l.focal } }
+
+/// One fixed tick, as a stage sees it.
+up type CameraStep = {
+    anchor: follow.Anchor = follow.Anchor {},
+    has_anchor: bool = false,
+    cut: bool = false,           // the followed thing jumped; start fresh
+    intent: intent.Intent = intent.Intent {},
+    scene: ?*scene.Scene = null,
+    dt: f64 = 0.0,
+}
+
+/// A custom body sets `pose.eye`. A custom aim sets `pose.yaw`, `pose.pitch` (and `roll`).
+up type BodyStage = interface { fn place(self, t: *CameraStep, pose: *follow.Pose) }
+up type AimStage = interface { fn aim(self, t: *CameraStep, pose: *follow.Pose) }
+
+up type VirtualCamera = {
+    target: ?follow.Follow = null,
+    body: BodyKind = BodyKind.Attach,
+    attach: Attach = Attach {},
+    boom: Boom = Boom {},
+    orbit: Orbit = Orbit {},
+    free: Free = Free {},
+    fixed: Fixed = Fixed {},
+    custom_body: ?BodyStage = null,
+    aim: AimKind = AimKind.Pov,
+    pov: look.Look = look.Look {},
+    look_at: LookAt = LookAt {},
+    custom_aim: ?AimStage = null,
+    effects: fx.Effects = fx.Effects {},
+    lens: Lens = Lens {},
+    // The pose before effects at the last two ticks, and the effects' offsets at each.
+    pose: follow.Pose = follow.Pose {},
+    previous: follow.Pose = follow.Pose {},
+    offsets: fx.Offsets = fx.Offsets {},
+    prev_offsets: fx.Offsets = fx.Offsets {},
+    continuous: bool = false,    // `previous` belongs to the same unbroken shot
+    ready: bool = false,
+    seen_cut: u64 = 0,
+    look_idle: f64 = 0.0,        // seconds since the last look input
+}
+
+/// Follows `t` (a character, or any value with an `anchor` method).
+up fn VirtualCamera.set_target(c: *VirtualCamera, t: follow.Follow) { c.target = t }
+
+/// Uses a custom body stage (any value with a `place` method) in place of the built-in ones.
+up fn VirtualCamera.set_body(c: *VirtualCamera, b: BodyStage) {
+    c.custom_body = b
+    c.body = BodyKind.Custom
+}
+
+/// Uses a custom aim stage (any value with an `aim` method) in place of the built-in ones.
+up fn VirtualCamera.set_aim(c: *VirtualCamera, a: AimStage) {
+    c.custom_aim = a
+    c.aim = AimKind.Custom
+}
+
+/// Mouse look.
+up fn VirtualCamera.mouse(c: *VirtualCamera, dx: f64, dy: f64) {
+    c.pov.mouse(dx, dy)
+    if dx != 0.0 || dy != 0.0 { c.look_idle = 0.0 }
+}
+
+/// Keyboard look for one tick.
+up fn VirtualCamera.keys(c: *VirtualCamera, turn_x: f64, turn_y: f64, dt: f64) {
+    c.pov.keys(turn_x, turn_y, dt)
+    if turn_x != 0.0 || turn_y != 0.0 { c.look_idle = 0.0 }
+}
+
+/// Moves a third-person or orbit camera in (negative) or out, within its range.
+up fn VirtualCamera.zoom(c: *VirtualCamera, amount: f64) {
+    let b = &c.boom
+    b.distance = math.clamp_f64(b.distance + amount, b.min_distance, b.max_distance)
+    let o = &c.orbit
+    o.distance = math.clamp_f64(o.distance + amount, o.min_distance, o.max_distance)
+}
+
+/// Swaps the third-person shoulder.
+up fn VirtualCamera.swap_shoulder(c: *VirtualCamera) { c.boom.side = -c.boom.side }
+
+fn settle(current: f64, target: f64, seconds: f64, dt: f64) -> f64 {
+    if seconds <= 0.0 { return target }
+    return current + (target - current)*(1.0 - math.exp(-dt/seconds))
+}
+
+fn right(yaw: f64) -> v.Vec3 { return v.vec3(math.cos(yaw), 0.0, -math.sin(yaw)) }
+
+fn VirtualCamera.place_attach(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose) {
+    if !t.has_anchor { return }
+    var sample = t.anchor.sample
+    if t.cut { sample.discontinuous = true }
+    let res = c.attach.stab.step(sample, t.dt)
+    var eye = res.eye
+    let sc = t.scene
+    if c.attach.clear && sc != null {
+        var pc = cl.PhysicsClearance { bodies: sc.colliders(), tri_mesh: sc.mesh, mask: sc.mask }
+        eye = pc.resolve(res.raw_eye, eye, c.attach.clearance).eye
+        c.attach.stab.eye = eye
+    }
+    p.eye = eye
+}
+
+// How far a camera sphere gets from `from` toward `to` before meeting the scene.
+fn clear_distance(sc: ?*scene.Scene, from: v.Vec3, to: v.Vec3, radius: f64) -> f64 {
+    let full = to.sub(from).length()
+    if sc == null || full < 1e-9 { return full }
+    var pc = cl.PhysicsClearance { bodies: sc.colliders(), tri_mesh: sc.mesh, mask: sc.mask }
+    let r = pc.resolve(from, to, radius)
+    return r.eye.sub(from).length()
+}
+
+fn boom_eye(b: *Boom, pivot: v.Vec3, reach: f64, length: f64, yaw: f64, pitch: f64) -> v.Vec3 {
+    let root = pivot.add(right(yaw).scale(reach*b.side))
+    return root.sub(follow.forward(yaw, pitch).scale(length))
+}
+
+fn VirtualCamera.place_boom(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose) {
+    if !t.has_anchor { return }
+    let b = &c.boom
+    let goal = t.anchor.position.add(v.vec3(0.0, b.height, 0.0))
+    b.prev_pivot = b.pivot
+    b.prev_reach = b.reach
+    b.prev_length = b.length
+    if !b.ready || t.cut {
+        b.pivot = goal
+        b.length = b.distance
+        b.ready = true
+    } else {
+        b.pivot = v.vec3(settle(b.pivot.x, goal.x, b.follow_lag, t.dt), settle(b.pivot.y, goal.y, b.vertical_lag, t.dt),
+            settle(b.pivot.z, goal.z, b.follow_lag, t.dt))
+    }
+    // Swing behind the motion when the player has not looked around for a while.
+    let vel = t.anchor.velocity
+    if b.auto_align && c.look_idle >= b.align_delay && vel.x*vel.x + vel.z*vel.z > 0.25 {
+        let step = b.align_rate*t.dt
+        c.pov.yaw += math.clamp_f64(follow.turn(c.pov.yaw, follow.atan2(vel.x, vel.z)), -step, step)
+    }
+    let yaw = c.pov.yaw
+    let pitch = c.pov.pitch
+    // The shoulder offset, then the arm, each stopped short of what it meets.
+    let shoulder_to = b.pivot.add(right(yaw).scale(b.shoulder*b.side))
+    b.reach = clear_distance(t.scene, b.pivot, shoulder_to, b.radius)
+    let root = b.pivot.add(right(yaw).scale(b.reach*b.side))
+    let room = clear_distance(t.scene, root, root.sub(follow.forward(yaw, pitch).scale(b.distance)), b.radius)
+    if t.cut || room < b.length { b.length = room } else { b.length = math.min_f64(room, b.length + b.recover*t.dt) }
+    if t.cut { b.prev_pivot = b.pivot b.prev_reach = b.reach b.prev_length = b.length }
+    p.eye = boom_eye(b, b.pivot, b.reach, b.length, yaw, pitch)
+}
+
+fn VirtualCamera.place_orbit(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose) {
+    let o = &c.orbit
+    var point = o.center
+    if o.follow && t.has_anchor { point = t.anchor.position.add(v.vec3(0.0, o.height, 0.0)) }
+    o.prev_focus = o.focus
+    o.focus = point.add(o.pan)
+    if t.cut { o.prev_focus = o.focus }
+    p.eye = o.focus.sub(follow.forward(c.pov.yaw, c.pov.pitch).scale(o.distance))
+}
+
+fn VirtualCamera.place_free(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose) {
+    let f = &c.free
+    let i = t.intent
+    let ahead = follow.forward(c.pov.yaw, c.pov.pitch)
+    var dir = ahead.scale(i.move_z).add(c.pov.right().scale(i.move_x)).add(v.vec3(0.0, i.rise, 0.0))
+    let n = dir.length()
+    if n > 1.0 { dir = dir.scale(1.0 / n) }
+    let target = dir.scale(f.speed * (if i.sprint { f.boost } else { 1.0 }))
+    let k = 1.0 - math.exp(-f.acceleration * t.dt / f.speed)
+    f.velocity = f.velocity.add(target.sub(f.velocity).scale(k))
+    f.position = f.position.add(f.velocity.scale(t.dt))
+    p.eye = f.position
+}
+
+fn VirtualCamera.aim_at(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose) {
+    let a = &c.look_at
+    var goal = a.point
+    if a.follow && t.has_anchor { goal = t.anchor.position.add(a.offset) }
+    if !a.ready || t.cut || a.lag <= 0.0 {
+        a.current = goal
+        a.ready = true
+    } else {
+        a.current = a.current.add(goal.sub(a.current).scale(1.0 - math.exp(-t.dt / a.lag)))
+    }
+    let ang = follow.angles(a.current.sub(p.eye))
+    p.yaw = ang[0]
+    p.pitch = ang[1]
+}
+
+// Body, aim and lens for one step; shared by `tick` and `prime`.
+fn VirtualCamera.run(c: *VirtualCamera, t: *CameraStep) -> follow.Pose {
+    var p = c.pose
+    p.focal = c.lens.length()    // before the stages, so a custom stage can change the lens
+    p.roll = 0.0
+    if c.body == BodyKind.Attach {
+        if t.dt > 0.0 { c.place_attach(t, &p) } else if t.has_anchor { p.eye = t.anchor.eye }
+    }
+    if c.body == BodyKind.Boom { c.place_boom(t, &p) }
+    if c.body == BodyKind.Orbit { c.place_orbit(t, &p) }
+    if c.body == BodyKind.Free {
+        if t.dt > 0.0 { c.place_free(t, &p) } else { p.eye = c.free.position }
+    }
+    if c.body == BodyKind.Fixed { p.eye = c.fixed.position }
+    if c.body == BodyKind.Custom {
+        let b = c.custom_body
+        if b != null { b.place(t, &p) }
+    }
+    if c.aim == AimKind.Pov { p.yaw = c.pov.yaw p.pitch = c.pov.pitch }
+    if c.aim == AimKind.LookAt { c.aim_at(t, &p) }
+    if c.aim == AimKind.Custom {
+        let a = c.custom_aim
+        if a != null { a.aim(t, &p) }
+    }
+    return p
+}
+
+fn VirtualCamera.feel(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose) -> fx.Offsets {
+    var f = fx.Feel { anchor: t.anchor, has_anchor: t.has_anchor, yaw: p.yaw, pitch: p.pitch, dt: t.dt, cut: t.cut }
+    return c.effects.step(&f)
+}
+
+/// Advances the camera one fixed tick.
+up fn VirtualCamera.tick(c: *VirtualCamera, sc: ?*scene.Scene, i: intent.Intent, dt: f64) {
+    var t = CameraStep { intent: i, scene: sc, dt: dt }
+    let target = c.target
+    if target != null {
+        t.anchor = target.anchor()
+        t.has_anchor = true
+    }
+    t.cut = !c.ready || (t.has_anchor && t.anchor.cut != c.seen_cut)
+    if t.cut { c.attach.stab.reset() }
+    c.seen_cut = t.anchor.cut
+    c.look_idle += dt
+    if i.zoom != 0.0 { c.zoom(i.zoom) }
+    c.previous = c.pose
+    c.prev_offsets = c.offsets
+    let p = c.run(&t)
+    c.offsets = c.feel(&t, &p)
+    c.pose = p
+    if t.cut { c.previous = p c.prev_offsets = c.offsets }
+    c.continuous = c.ready && !t.cut
+    c.ready = true
+}
+
+/// Seats the camera on its target now (at spawn or before a blend), so the next tick continues
+/// from here.
+up fn VirtualCamera.prime(c: *VirtualCamera) {
+    var t = CameraStep { cut: true }
+    let target = c.target
+    if target != null {
+        t.anchor = target.anchor()
+        t.has_anchor = true
+    }
+    let p = c.run(&t)
+    c.pose = p
+    c.previous = p
+    c.offsets = fx.Offsets {}
+    c.prev_offsets = c.offsets
+    c.seen_cut = t.anchor.cut
+    c.ready = true
+    c.continuous = false
+}
+
+/// Starts the next tick as a fresh shot: no interpolation from where the camera was.
+up fn VirtualCamera.cut(c: *VirtualCamera) {
+    c.ready = false
+    c.continuous = false
+    c.boom.ready = false
+}
+
+/// The pose to show `alpha` (0 to 1) of the way from the last tick to this one, with effects.
+/// A `pov` aim uses the live look angles, so turning never lags; a third-person arm or orbit
+/// swings around its point with them.
+up fn VirtualCamera.view(c: *VirtualCamera, alpha: f64) -> follow.Pose {
+    // A teleport or respawn since the last tick: show the new place now, not a blend toward the old.
+    let target = c.target
+    if target != null && target.anchor().cut != c.seen_cut { c.prime() }
+    let a = if c.continuous { math.clamp_f64(alpha, 0.0, 1.0) } else { 1.0 }
+    let q = c.previous
+    var p = c.pose
+    if a < 1.0 {
+        p.eye = q.eye.lerp(c.pose.eye, a)
+        p.yaw = q.yaw + follow.turn(q.yaw, c.pose.yaw) * a
+        p.pitch = q.pitch + (c.pose.pitch - q.pitch) * a
+        p.roll = q.roll + (c.pose.roll - q.roll) * a
+        p.focal = q.focal + (c.pose.focal - q.focal) * a
+    }
+    if c.aim == AimKind.Pov {
+        p.yaw = c.pov.yaw
+        p.pitch = c.pov.pitch
+        if c.body == BodyKind.Boom && c.boom.ready {
+            let b = &c.boom
+            p.eye = boom_eye(b, b.prev_pivot.lerp(b.pivot, a), b.prev_reach + (b.reach - b.prev_reach)*a,
+                b.prev_length + (b.length - b.prev_length)*a, p.yaw, p.pitch)
+        }
+        if c.body == BodyKind.Orbit {
+            let o = &c.orbit
+            p.eye = o.prev_focus.lerp(o.focus, a).sub(follow.forward(p.yaw, p.pitch).scale(o.distance))
+        }
+    }
+    let o = c.prev_offsets.mix(&c.offsets, a)
+    p.eye = p.eye.add(o.eye)
+    p.yaw += o.yaw
+    p.pitch += o.pitch
+    p.roll += o.roll
+    if o.fov != 0.0 { p.focal = follow.focal_for_fov(follow.fov_for_focal(p.focal) + o.fov) }
+    return p
+}
+
+// ---- presets ---------------------------------------------------------------------------------
+
+/// First person with `kit.camera`'s walking stabilization and ceiling clearance.
+up fn first_person() -> VirtualCamera { return VirtualCamera {} }
+
+/// First person with the raw eye: no stabilization, exact pass-through.
+up fn first_person_raw() -> VirtualCamera {
+    var c = VirtualCamera {}
+    c.attach.stab = st.Stabilizer.new(st.Config.disabled())
+    return c
+}
+
+/// First person with body: head bob, a sprint field-of-view kick, a lean into strafes and a dip on
+/// hard landings.
+up fn first_person_lively() -> VirtualCamera {
+    var c = VirtualCamera {}
+    c.effects.bob.enabled = true
+    c.effects.fov_kick.enabled = true
+    c.effects.lean.enabled = true
+    c.effects.dip.enabled = true
+    c.effects.shake.landing = 0.05
+    return c
+}
+
+/// Third person over the right shoulder, close: exploring and aiming.
+up fn shoulder() -> VirtualCamera {
+    var c = VirtualCamera { body: BodyKind.Boom }
+    c.pov.min_pitch = -1.15
+    c.pov.max_pitch = 0.95
+    return c
+}
+
+/// Third person behind and above, swinging behind the run: action and traversal.
+up fn chase() -> VirtualCamera {
+    var c = shoulder()
+    c.boom.shoulder = 0.0
+    c.boom.height = 0.9
+    c.boom.distance = 4.5
+    c.boom.follow_lag = 0.1
+    c.boom.auto_align = true
+    c.pov.pitch = -0.25
+    return c
+}
+
+/// Third person far and high, for platforming over a wide area.
+up fn wide() -> VirtualCamera {
+    var c = chase()
+    c.boom.height = 1.2
+    c.boom.distance = 8.0
+    c.boom.max_distance = 14.0
+    c.pov.pitch = -0.45
+    return c
+}
+
+/// Looking down from high above at a fixed angle; the mouse turns the view around.
+up fn top_down() -> VirtualCamera {
+    var c = shoulder()
+    c.boom.shoulder = 0.0
+    c.boom.distance = 12.0
+    c.boom.max_distance = 30.0
+    c.boom.follow_lag = 0.15
+    c.boom.vertical_lag = 0.25
+    c.pov.min_pitch = -1.15
+    c.pov.max_pitch = -1.15
+    c.pov.pitch = -1.15
+    return c
+}
+
+/// Turns around a fixed point at `distance`: inspecting a model or a scene in an editor.
+up fn inspect(center: v.Vec3, distance: f64) -> VirtualCamera {
+    var c = VirtualCamera { body: BodyKind.Orbit }
+    c.orbit.center = center
+    c.orbit.distance = distance
+    c.pov.min_pitch = -1.5
+    c.pov.max_pitch = 1.5
+    c.pov.pitch = -0.4
+    return c
+}
+
+/// A free-flying spectator starting at `at`, looking along `yaw` and `pitch`.
+up fn spectator(at: v.Vec3, yaw: f64, pitch: f64) -> VirtualCamera {
+    var c = VirtualCamera { body: BodyKind.Free }
+    c.free.position = at
+    c.pov.set(yaw, pitch)
+    return c
+}
+
+/// A placed camera that keeps what it follows in view.
+up fn watcher(at: v.Vec3) -> VirtualCamera {
+    var c = VirtualCamera { body: BodyKind.Fixed, aim: AimKind.LookAt }
+    c.fixed.position = at
+    return c
+}
+
+/// A placed camera looking at a fixed point.
+up fn shot(at: v.Vec3, point: v.Vec3) -> VirtualCamera {
+    var c = watcher(at)
+    c.look_at.follow = false
+    c.look_at.point = point
+    return c
+}

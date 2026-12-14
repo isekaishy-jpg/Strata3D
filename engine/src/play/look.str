@@ -1,0 +1,42 @@
+//! Where a player is looking: yaw and pitch with limits, mouse and keyboard rates, and the directions
+//! that follow from them. A first-person or third-person camera's `pov` aim holds one.
+use kit.math.linalg as v
+use std.math
+use kit.strata3d.play.follow
+
+up type Look = {
+    yaw: f64 = 0.0,
+    pitch: f64 = 0.0,
+    min_pitch: f64 = -1.48,
+    max_pitch: f64 = 1.48,
+    sensitivity: f64 = 0.0025,   // radians per mouse count
+    invert: bool = false,
+    turn_rate: f64 = 2.0,        // keyboard turning, radians per second
+    tilt_rate: f64 = 1.6,
+}
+
+up fn Look.set(l: *Look, yaw: f64, pitch: f64) {
+    l.yaw = yaw
+    l.pitch = math.clamp_f64(pitch, l.min_pitch, l.max_pitch)
+}
+
+up fn Look.mouse(l: *Look, dx: f64, dy: f64) {
+    let y = if l.invert { -dy } else { dy }
+    l.set(l.yaw + dx*l.sensitivity, l.pitch - y*l.sensitivity)
+}
+
+/// Keyboard look for one tick: `turn_x` and `turn_y` in -1 .. 1.
+up fn Look.keys(l: *Look, turn_x: f64, turn_y: f64, dt: f64) {
+    l.set(l.yaw + turn_x*l.turn_rate*dt, l.pitch + turn_y*l.tilt_rate*dt)
+}
+
+up fn Look.forward(l: *Look) -> v.Vec3 { return follow.forward(l.yaw, l.pitch) }
+up fn Look.flat_forward(l: *Look) -> v.Vec3 { return v.vec3(math.sin(l.yaw), 0.0, math.cos(l.yaw)) }
+up fn Look.right(l: *Look) -> v.Vec3 { return v.vec3(math.cos(l.yaw), 0.0, -math.sin(l.yaw)) }
+
+/// A horizontal move direction from strafe and forward axes, turned by `yaw`.
+up fn wish(move_x: f64, move_z: f64, yaw: f64) -> v.Vec3 {
+    let a = math.cos(yaw)
+    let b = math.sin(yaw)
+    return v.vec3(a*move_x + b*move_z, 0.0, a*move_z - b*move_x)
+}

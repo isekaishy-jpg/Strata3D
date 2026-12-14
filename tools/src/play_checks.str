@@ -1,0 +1,926 @@
+//! Checks for the engine's play layer: presets, the scene's tick, characters and their modes,
+//! cameras and the director. Run by build.ps1 test (tools).
+use kit.math.linalg as v
+use kit.physics.world as w
+use kit.physics.pogo
+use std.math
+use kit.strata3d.core.camera as ecam
+use kit.strata3d.physics.physics as phys
+use kit.strata3d.assets.world
+use kit.strata3d.play.follow
+use kit.strata3d.play.intent
+use kit.strata3d.play.look
+use kit.strata3d.play.movement
+use kit.strata3d.play.scene
+use kit.strata3d.play.character as ch
+use kit.strata3d.play.camera as vcam
+use kit.strata3d.play.director
+use kit.strata3d.play.setup
+use kit.strata3d.play.effects as fx
+use kit.strata3d.play.movers
+use kit.strata3d.play.zones
+use kit.strata3d.play.interact
+use kit.strata3d.play.shot
+use kit.camera.pogo_adapter as pa
+use kit.strata3d.play.options
+use kit.strata3d.play.options_panel as opanel
+use kit.text.label
+use kit.window.run
+use std.mem
+
+fn block(x: f64, y: f64, z: f64, a: f64, b: f64, c: f64) -> w.Body { return w.box(v.vec3(x,y,z),v.vec3(a,b,c)) }
+
+// Pogo Lab's course: floor, four stairs, a ramp top, a moving lift, a far deck, walls and an arch.
+fn course(sc: *scene.Scene) {
+    _ = sc.add(block(-5.0,-0.5,-6.0,5.0,0.0,7.0))
+    _ = sc.add(block(-1.6,0.0,1.0,1.6,0.22,1.9))
+    _ = sc.add(block(-1.6,0.0,1.9,1.6,0.44,2.8))
+    _ = sc.add(block(-1.6,0.0,2.8,1.6,0.66,3.7))
+    _ = sc.add(block(-1.6,0.0,3.7,1.6,0.88,4.6))
+    _ = sc.add(block(-2.0,0.0,4.6,2.0,1.1,7.0))
+    _ = sc.add(block(-1.35,0.7,8.6,1.35,1.1,11.5))
+    _ = sc.add(block(-4.0,0.0,13.0,4.0,1.1,19.0))
+    _ = sc.add(block(-4.8,0.0,0.0,-4.5,2.8,6.7))
+    _ = sc.add(block(4.5,0.0,0.0,4.8,2.8,6.7))
+}
+
+fn lift(bodies: []w.Body, time: f64, dt: f64) {
+    let b = &bodies[6]
+    let next = 1.85*math.sin(time*1.15)
+    b.velocity.x = (next-(b.lo.x+b.hi.x)*0.5)/dt
+}
+
+// A scripted walk: forward up the stairs, a jump, a turn, sprinting.
+fn scripted(tick: i64) -> intent.Intent {
+    var i = intent.Intent { move_z: 1.0 }
+    if tick > 200 && tick < 260 { i.move_x = 0.6 }
+    if tick == 300 || tick == 520 { i.jump = true }
+    if tick > 400 { i.sprint = true }
+    return i
+}
+
+fn bits(x: f64) -> u64 { return math.f64_to_bits(x) }
+
+fn same(a: v.Vec3, b: v.Vec3) -> bool { return bits(a.x) == bits(b.x) && bits(a.y) == bits(b.y) && bits(a.z) == bits(b.z) }
+
+test "presets: legacy is pogo's defaults, the others keep their promises" {
+    let l = movement.legacy()
+    let d = pogo.Tuning {}
+    assert(l.speed == d.speed && l.jump_speed == d.jump_speed && l.step_up == 0.0 && l.support_radius == 0.0)
+    let wk = movement.walker()
+    assert(wk.step_up == 0.25 && wk.step_down == 0.24 && wk.support_radius == 0.14)
+    // Explorer and platformer change gravity but keep the jump height: v^2 / (2 g).
+    let h0 = d.jump_speed*d.jump_speed/(2.0*d.gravity*d.gravity_scale)
+    let e = movement.explorer()
+    let p = movement.platformer()
+    assert(math.abs_f64(e.jump_speed*e.jump_speed/(2.0*e.gravity*e.gravity_scale)-h0) < 1e-9)
+    assert(math.abs_f64(p.jump_speed*p.jump_speed/(2.0*p.gravity*p.gravity_scale)-h0) < 1e-9)
+    assert(p.jump_cut < 1.0 && movement.arena().stop_speed > 0.0 && movement.rugged().enable_skirt_pogo)
+    assert(movement.heavy().mass > d.mass)
+}
+
+test "angles: atan2, look angles and lens conversions round-trip" {
+    var yaw = -3.0
+    loop yaw < 3.1 {
+        var pitch = -1.4
+        loop pitch < 1.45 {
+            let a = follow.angles(follow.forward(yaw, pitch))
+            assert(math.abs_f64(a[0]-yaw) < 1e-12 && math.abs_f64(a[1]-pitch) < 1e-12)
+            pitch += 0.35
+        }
+        yaw += 0.5
+    }
+    assert(math.abs_f64(follow.atan2(1.0, 1.0)-math.PI/4.0) < 1e-15)
+    assert(math.abs_f64(follow.atan2(-2.0, -2.0)+3.0*math.PI/4.0) < 1e-15)
+    assert(math.abs_f64(follow.fov_for_focal(follow.focal_for_fov(70.0))-70.0) < 1e-10)
+    assert(math.abs_f64(follow.turn(3.0, -3.0)-(math.TAU-6.0)) < 1e-12)
+}
+
+test "a character on legacy tuning moves exactly as the bare controller does" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    var bare = scene.Scene.new()
+    defer bare.free()
+    course(&bare)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,-3.0), movement.legacy())
+    var ctrl = pogo.spawn(v.vec3(0.0,0.0,-3.0), pogo.Tuning {})
+    let dt = 1.0/120.0
+    loop t in 0..720 {
+        let i = scripted(t)
+        lift(sc.bodies.ptr[0..sc.bodies.len], t as f64*dt, dt)
+        lift(bare.bodies.ptr[0..bare.bodies.len], t as f64*dt, dt)
+        c.drive(i, 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        sc.end(dt)
+        let input = pogo.Input { wish: look.wish(i.move_x, i.move_z, 0.0), jump: i.jump, sprint: i.sprint }
+        _ = ctrl.tick(bare.bodies.ptr[0..bare.bodies.len], input, dt)
+        w.advance(bare.bodies.ptr[0..bare.bodies.len], dt)
+        assert(same(c.walk.center, ctrl.center))
+    }
+    assert(c.walk.center.z > 8.0)
+}
+
+fn run_with(cam: *vcam.VirtualCamera) -> v.Vec3 {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,-3.0), movement.walker())
+    cam.set_target(&c)
+    let dt = 1.0/120.0
+    loop t in 0..600 {
+        lift(sc.bodies.ptr[0..sc.bodies.len], t as f64*dt, dt)
+        // A fixed move direction: what is checked is that no camera reaches into the physics.
+        c.drive(scripted(t), 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        sc.end(dt)
+        cam.tick(&sc, scripted(t), dt)
+    }
+    return c.walk.center
+}
+
+test "the camera never changes the path" {
+    var a = vcam.first_person()
+    var b = vcam.first_person_raw()
+    var s = vcam.spectator(v.vec3(0.0,5.0,-8.0), 0.0, -0.3)
+    var x = vcam.watcher(v.vec3(3.0,4.0,-6.0))
+    var l = vcam.first_person_lively()
+    l.effects.shake.add(1.0)
+    var t3 = vcam.chase()
+    var o = vcam.inspect(v.vec3(0.0,1.0,0.0), 6.0)
+    let pa = run_with(&a)
+    assert(same(pa, run_with(&b)) && same(pa, run_with(&s)) && same(pa, run_with(&x)))
+    assert(same(pa, run_with(&l)) && same(pa, run_with(&t3)) && same(pa, run_with(&o)))
+}
+
+test "first person: stabilization is active on stairs within its bound, raw passes through" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    var f = setup.FirstPerson {}
+    f.setup(v.vec3(0.0,0.0,-3.0), 0.0, 0.0, movement.walker())
+    var highest = 0.0
+    var largest = 0.0
+    let bound = f.camera.attach.stab.config.max_offset
+    let dt = 1.0/120.0
+    loop t in 0..300 {
+        f.tick(&sc, intent.Intent { move_z: 1.0 }, dt)
+        highest = math.max_f64(highest, f.character.walk.feet().y)
+        let offset = math.abs_f64(f.camera.pose.eye.y - f.character.eye().y)
+        assert(offset <= bound + 1e-9)
+        largest = math.max_f64(largest, offset)
+        // Horizontal position is never touched.
+        assert(f.camera.pose.eye.x == f.character.eye().x && f.camera.pose.eye.z == f.character.eye().z)
+    }
+    assert(highest > 1.05)                     // up the stairs onto the ramp top (1.1 m)
+    assert(largest > 0.02)                     // the stairs were smoothed
+    var g = setup.FirstPerson {}
+    g.camera = vcam.first_person_raw()
+    g.setup(v.vec3(0.0,0.0,-3.0), 0.0, 0.0, movement.walker())
+    loop t in 0..200 {
+        g.tick(&sc, intent.Intent { move_z: 1.0 }, dt)
+        assert(same(g.camera.pose.eye, g.character.eye()))
+    }
+}
+
+test "teleports cut the camera; the next frame does not interpolate across them" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    var f = setup.FirstPerson {}
+    f.setup(v.vec3(0.0,0.0,-3.0), 0.0, 0.0, movement.walker())
+    let dt = 1.0/120.0
+    loop t in 0..30 { f.tick(&sc, intent.Intent { move_z: 1.0 }, dt) }
+    assert(f.camera.continuous)
+    f.character.teleport(v.vec3(0.0,1.1,15.0))
+    f.tick(&sc, intent.Intent {}, dt)
+    assert(!f.camera.continuous && f.character.events.teleported)
+    var frame = ecam.Frame { alpha: 0.25 }
+    let p = f.director.pose(&frame)
+    assert(same(p.eye, f.camera.pose.eye) && p.eye.z > 14.0)
+    f.tick(&sc, intent.Intent {}, dt)
+    assert(f.camera.continuous && !f.character.events.teleported)
+    // A teleport after a tick shows at the very next frame, before any tick.
+    f.character.teleport(v.vec3(0.0,0.0,-4.0))
+    var later = ecam.Frame { alpha: 0.5 }
+    let q = f.director.pose(&later)
+    assert(same(q.eye, f.character.eye()) && !later.moving)
+}
+
+// A ladder: a custom mode that climbs a vertical axis and hands back to walking at the top.
+type Ladder = { x: f64 = 0.0, z: f64 = -1.0, top: f64 = 2.0, speed: f64 = 2.0 }
+
+fn Ladder.tick(l: *Ladder, c: *ch.Character, t: *ch.Step) -> i32 {
+    c.position = v.vec3(l.x, c.position.y + t.intent.move_z*l.speed*t.dt, l.z)
+    c.velocity = v.vec3(0.0, t.intent.move_z*l.speed, 0.0)
+    if c.position.y >= l.top { return ch.WALK }
+    return ch.STAY
+}
+
+test "custom modes plug in; flying goes up and walking resumes from the feet" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,-3.0), movement.walker())
+    var ladder = Ladder {}
+    let id = c.add_mode(&ladder)
+    assert(id == ch.CUSTOM)
+    let dt = 1.0/120.0
+    c.set_mode(id)
+    var ticks = 0
+    loop c.mode == id && ticks < 600 {
+        c.drive(intent.Intent { move_z: 1.0 }, 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        sc.end(dt)
+        ticks += 1
+    }
+    assert(c.mode == ch.WALK && c.events.mode_changed && c.walk.center.y >= 2.0)
+    c.set_mode(ch.FLY)
+    let before = c.position.y
+    loop t in 0..120 {
+        c.drive(intent.Intent { rise: 1.0 }, 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        sc.end(dt)
+    }
+    assert(c.position.y > before + 3.0)
+    let feet = c.feet()
+    c.set_mode(ch.WALK)
+    assert(same(c.walk.feet(), feet))
+}
+
+test "a colliding flyer stops at a wall; scene queries find the course" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    let floor = sc.ground(v.vec3(0.0,2.0,-3.0), 5.0)
+    assert(floor != null && floor.index == 0)
+    let hit = sc.raycast(v.vec3(0.0,1.5,0.5), v.vec3(1.0,0.0,0.0), 10.0)
+    assert(hit != null && hit.index == 9)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,0.5), movement.walker())
+    c.fly.collide = true
+    c.set_mode(ch.FLY)
+    let dt = 1.0/120.0
+    loop t in 0..240 {
+        c.drive(intent.Intent { move_x: 1.0 }, 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        sc.end(dt)
+    }
+    assert(c.position.x < 4.5 && c.position.x > 3.5)
+}
+
+test "a rigid world joins the scene: a character stands on a rigid box" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    sc.rigid_mode = scene.Rigid.Shared
+    _ = sc.rigid.add_box(phys.BodyKind.Static, v.vec3(0.0,1.0,20.0), world.quat_identity(), v.vec3(1.5,1.0,1.5), 0.0,
+        world.INVALID_ENTITY)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,3.0,20.0), movement.walker())
+    let dt = 1.0/120.0
+    loop t in 0..240 {
+        c.drive(intent.Intent {}, 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        sc.end(dt)
+    }
+    assert(sc.colliders().len == sc.bodies.len + 1 && sc.collider_ids().len == sc.colliders().len)
+    assert(c.walk.grounded && math.abs_f64(c.walk.feet().y - 2.0) < 0.05)
+}
+
+// A custom camera body: a fixed height above what it follows.
+type Overhead = { height: f64 = 6.0 }
+
+fn Overhead.place(o: *Overhead, t: *vcam.CameraStep, p: *follow.Pose) {
+    p.eye = t.anchor.position.add(v.vec3(0.0, o.height, -0.01))
+}
+
+test "custom camera stages, look-at aim and director cuts" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    var f = setup.FirstPerson {}
+    f.setup(v.vec3(0.0,0.0,-3.0), 0.0, 0.0, movement.walker())
+    var above = Overhead {}
+    var top = vcam.VirtualCamera { aim: vcam.AimKind.LookAt }
+    top.set_body(&above)
+    top.look_at.offset = v.Vec3 {}
+    top.set_target(&f.character)
+    let id = f.director.add(&top, 0)
+    let dt = 1.0/120.0
+    loop t in 0..10 { f.tick(&sc, intent.Intent { move_z: 1.0 }, dt) }
+    f.director.cut(id)
+    f.tick(&sc, intent.Intent { move_z: 1.0 }, dt)
+    assert(!top.continuous)
+    let p = top.pose
+    let want = f.character.position.sub(p.eye).normalize()
+    let got = follow.forward(p.yaw, p.pitch)
+    assert(want.sub(got).length() < 1e-9)
+    assert(math.abs_f64(p.eye.y - f.character.position.y - 6.0) < 1e-9)
+    var frame = ecam.Frame { alpha: 1.0 }
+    let view = f.director.view(&frame)
+    assert(view.forward.y < -0.99)
+}
+
+// ---- P2: third person, orbit, effects, blends ----------------------------------------------
+
+fn flat(sc: *scene.Scene) { _ = sc.solid(v.vec3(-40.0,-0.5,-40.0), v.vec3(40.0,0.0,40.0)) }
+
+fn near(a: v.Vec3, b: v.Vec3, tol: f64) -> bool { return a.sub(b).length() < tol }
+
+test "third person: the arm sits behind the pivot, a wall pulls it in, and it recovers gradually" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var f = setup.ThirdPerson {}
+    f.setup(v.vec3(0.0,0.0,0.0), 0.0, 0.0, movement.walker())
+    let dt = 1.0/120.0
+    loop t in 0..30 { f.tick(&sc, intent.Intent {}, dt) }
+    let b = f.camera.boom
+    let pivot = f.character.position.add(v.vec3(0.0, b.height, 0.0))
+    let want = pivot.add(v.vec3(b.shoulder, 0.0, -b.distance))
+    assert(near(f.camera.pose.eye, want, 1e-6))
+    // A wall between the character and the camera.
+    let wall = sc.solid(v.vec3(-3.0,0.0,-1.7), v.vec3(3.0,3.0,-1.5))
+    f.tick(&sc, intent.Intent {}, dt)
+    assert(f.camera.pose.eye.z > -1.5 + f.camera.boom.radius - 1e-6)
+    // Gone again: the arm extends at its recovery speed, never jumping back.
+    let w = sc.body(wall)
+    w.lo = w.lo.add(v.vec3(0.0,-50.0,0.0))
+    w.hi = w.hi.add(v.vec3(0.0,-50.0,0.0))
+    var last = f.camera.boom.length
+    var ticks = 0
+    loop f.camera.boom.length < b.distance - 1e-9 && ticks < 600 {
+        f.tick(&sc, intent.Intent {}, dt)
+        let grown = f.camera.boom.length - last
+        assert(grown >= 0.0 && grown <= f.camera.boom.recover*dt + 1e-9)
+        last = f.camera.boom.length
+        ticks += 1
+    }
+    assert(ticks > 10 && ticks < 600)
+}
+
+test "third person: moving follows the camera, and the body turns to face it" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var f = setup.ThirdPerson {}
+    f.setup(v.vec3(0.0,0.0,0.0), 1.0, -0.2, movement.walker())
+    let dt = 1.0/120.0
+    assert(math.abs_f64(f.character.facing - 1.0) < 1e-12)
+    f.camera.pov.set(-0.8, -0.2)
+    loop t in 0..120 { f.tick(&sc, intent.Intent { move_z: 1.0 }, dt) }
+    let vel = f.character.velocity
+    assert(math.abs_f64(follow.atan2(vel.x, vel.z) + 0.8) < 1e-6)
+    assert(math.abs_f64(f.character.facing + 0.8) < 1e-6)
+}
+
+test "chase camera swings behind the run after the player stops looking around" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var f = setup.ThirdPerson {}
+    f.camera = vcam.chase()
+    f.setup(v.vec3(0.0,0.0,0.0), 0.0, -0.25, movement.walker())
+    let dt = 1.0/120.0
+    // Strafe right: motion along +x, the camera looking along +z.
+    loop t in 0..60 {
+        f.mouse(1.0, 0.0)           // still looking around: no swing
+        f.tick(&sc, intent.Intent { move_x: 1.0 }, dt)
+    }
+    let held = f.camera.pov.yaw
+    assert(math.abs_f64(held - 60.0*f.camera.pov.sensitivity) < 1e-9)
+    loop t in 0..360 { f.tick(&sc, intent.Intent { move_x: 1.0 }, dt) }
+    assert(f.camera.pov.yaw > held + 0.3)
+}
+
+test "orbit keeps its point centred at its distance" {
+    var cam = vcam.inspect(v.vec3(1.0,2.0,3.0), 5.0)
+    cam.pov.set(0.7, -0.3)
+    cam.tick(null, intent.Intent {}, 1.0/120.0)
+    let want = v.vec3(1.0,2.0,3.0).sub(follow.forward(0.7, -0.3).scale(5.0))
+    assert(near(cam.pose.eye, want, 1e-12))
+    cam.zoom(100.0)
+    assert(cam.orbit.distance == cam.orbit.max_distance)
+}
+
+test "blends start on the old view, land on the new one, and pass between" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var f = setup.Player {}
+    f.setup(v.vec3(0.0,0.0,0.0), 0.3, -0.1, movement.walker())
+    let dt = 1.0/120.0
+    loop t in 0..20 { f.tick(&sc, intent.Intent {}, dt) }
+    var frame = ecam.Frame { alpha: 0.0 }
+    let before = f.director.pose(&frame)
+    f.toggle()
+    assert(f.director.blending() && f.outside() && f.character.face_motion)
+    var start = ecam.Frame { alpha: 0.0 }
+    assert(near(f.director.pose(&start).eye, before.eye, 1e-9))
+    let ticks = (f.blend.seconds/dt) as i64
+    var mid_ok = false
+    loop t in 0..(ticks+1) {
+        f.tick(&sc, intent.Intent {}, dt)
+        if t == ticks/2 {
+            var m = ecam.Frame { alpha: 1.0 }
+            let p = f.director.pose(&m)
+            let a = f.first.view(1.0).eye
+            let b = f.third.view(1.0).eye
+            mid_ok = p.eye.sub(a).length() < b.sub(a).length() && p.eye.sub(b).length() < b.sub(a).length()
+        }
+    }
+    assert(mid_ok && !f.director.blending())
+    var end = ecam.Frame { alpha: 0.5 }
+    let shown = f.director.pose(&end)
+    assert(same(shown.eye, f.third.view(0.5).eye))
+    // The look carried across, and mouse look now turns the third-person camera.
+    assert(math.abs_f64(f.third.pov.yaw - 0.3) < 1e-12)
+    f.mouse(10.0, 0.0)
+    assert(f.third.pov.yaw > 0.3)
+}
+
+test "auto picks the highest enabled priority with the blend set for the pair" {
+    var a = vcam.shot(v.vec3(0.0,5.0,-5.0), v.Vec3 {})
+    var b = vcam.shot(v.vec3(5.0,5.0,0.0), v.Vec3 {})
+    var c = vcam.shot(v.vec3(0.0,9.0,0.0), v.Vec3 {})
+    var d = director.Director { auto: true }
+    let ia = d.add(&a, 1)
+    let ib = d.add(&b, 5)
+    let ic = d.add(&c, 3)
+    d.override_blend(ia, ib, director.Blend { seconds: 1.25 })
+    d.tick(null, intent.Intent {}, 1.0/120.0)
+    assert(d.live == ib && d.blending() && d.blend.seconds == 1.25)
+    d.enabled[ib] = false
+    d.tick(null, intent.Intent {}, 1.0/120.0)
+    assert(d.live == ic && d.blend.seconds == d.default_blend.seconds)
+    d.cut(ia)
+    assert(d.live == ia && !d.blending())
+    assert(director.ease(director.Ease.Smooth, 0.5) == 0.5 && director.ease(director.Ease.In, 0.5) == 0.25)
+}
+
+fn lively_run(c: *vcam.VirtualCamera, i: intent.Intent, ticks: i64, from_y: f64) -> fx.Offsets {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var ch1 = ch.Character {}
+    ch1.spawn(v.vec3(0.0,from_y,0.0), movement.walker())
+    c.set_target(&ch1)
+    c.prime()
+    let dt = 1.0/120.0
+    loop t in 0..ticks {
+        ch1.drive(i, c.pov.yaw, c.pov.pitch)
+        sc.begin(dt)
+        ch1.tick(&sc, dt)
+        sc.end(dt)
+        c.tick(&sc, i, dt)
+    }
+    return c.offsets
+}
+
+test "effects: shake decays, bob walks, fov widens with speed, lean rolls into strafes" {
+    var quiet = vcam.first_person()
+    let none = lively_run(&quiet, intent.Intent { move_z: 1.0 }, 60, 0.0)
+    assert(none.eye.length() == 0.0 && none.roll == 0.0 && none.fov == 0.0)
+    var shaken = vcam.first_person()
+    shaken.effects.shake.add(1.0)
+    let early = lively_run(&shaken, intent.Intent {}, 10, 0.0)
+    assert(early.eye.length() > 0.0)
+    let late = lively_run(&shaken, intent.Intent {}, 120, 0.0)
+    assert(shaken.effects.shake.trauma == 0.0 && late.eye.length() == 0.0)
+    var walker = vcam.first_person_lively()
+    var biggest = 0.0
+    loop k in 0..8 {
+        let o = lively_run(&walker, intent.Intent { move_z: 1.0, sprint: true }, 20 + k*7, 0.0)
+        biggest = math.max_f64(biggest, math.abs_f64(o.eye.y))
+        assert(o.fov > 0.0)
+    }
+    assert(biggest > 0.005)
+    var strafer = vcam.first_person_lively()
+    let o = lively_run(&strafer, intent.Intent { move_x: 1.0 }, 90, 0.0)
+    assert(o.roll < 0.0)
+}
+
+test "effects: a hard landing dips the eye and it springs back" {
+    var cam = vcam.first_person_lively()
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,4.0,0.0), movement.walker())
+    cam.set_target(&c)
+    cam.prime()
+    let dt = 1.0/120.0
+    var lowest = 0.0
+    var landed = false
+    loop t in 0..360 {
+        c.drive(intent.Intent {}, 0.0, 0.0)
+        sc.begin(dt)
+        c.tick(&sc, dt)
+        sc.end(dt)
+        cam.tick(&sc, intent.Intent {}, dt)
+        if c.events.landed { landed = true }
+        lowest = math.min_f64(lowest, cam.effects.dip.offset)
+    }
+    assert(landed && lowest < -0.03 && lowest >= -cam.effects.dip.max*1.05)
+    assert(math.abs_f64(cam.effects.dip.offset) < 1e-3)
+}
+
+test "a rolled view stays square" {
+    let cam = director.view(follow.Pose { eye: v.Vec3 {}, yaw: 0.4, pitch: 0.2, roll: 0.3, focal: 0.8 }, 0.2)
+    assert(math.abs_f64(cam.right.dot(cam.vertical)) < 1e-12 && math.abs_f64(cam.right.length() - 1.0) < 1e-12)
+    assert(math.abs_f64(cam.forward.dot(cam.right)) < 1e-12 && cam.right.y > 0.0)
+}
+
+// ---- P3: movers, zones, interaction, the shared rigid world -----------------------------------
+
+fn tick_one(sc: *scene.Scene, c: *ch.Character, i: intent.Intent, dt: f64) {
+    c.drive(i, c.yaw, 0.0)
+    sc.begin(dt)
+    c.tick(sc, dt)
+    sc.end(dt)
+}
+
+test "slide movers: the exact clamp, a mirrored partner, easing, and riders carried" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    let lift = sc.solid(v.vec3(-1.0,-0.5,-1.0), v.vec3(1.0,0.0,1.0))
+    let door = sc.solid(v.vec3(5.0,0.0,5.0), v.vec3(6.0,2.0,5.2))
+    let leaf = sc.solid(v.vec3(6.0,0.0,5.0), v.vec3(7.0,2.0,5.2))
+    var rise = movers.Slide { body: lift, axis: movers.Axis.Y, edge: movers.Edge.High, target: 3.0, max_speed: 2.0, active: true }
+    var open = movers.Slide { body: door, axis: movers.Axis.X, edge: movers.Edge.High, target: 5.2, max_speed: 1.0,
+        partner: leaf, active: true }
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,0.0), movement.walker())
+    let dt = 1.0/120.0
+    loop t in 0..240 {
+        // The formula games used by hand: clamp((target - edge) / dt, -max, max).
+        let want = math.clamp_f64((3.0 - sc.body(lift).hi.y)/dt, -2.0, 2.0)
+        rise.tick(&sc, dt)
+        open.tick(&sc, dt)
+        assert(sc.body(lift).velocity.y == want && sc.body(leaf).velocity.x == -sc.body(door).velocity.x)
+        tick_one(&sc, &c, intent.Intent {}, dt)
+    }
+    assert(rise.arrived(&sc) && open.arrived(&sc) && math.abs_f64(sc.body(leaf).lo.x - 6.8) < 1e-6)
+    assert(c.walk.grounded && math.abs_f64(c.walk.feet().y - 3.0) < 0.02)
+    // With acceleration it starts slowly and still stops on the target.
+    var eased = movers.Slide { body: lift, axis: movers.Axis.Y, edge: movers.Edge.High, target: 0.0, max_speed: 2.0,
+        acceleration: 4.0, active: true }
+    eased.tick(&sc, dt)
+    assert(math.abs_f64(sc.body(lift).velocity.y + 4.0*dt) < 1e-12)
+    loop t in 0..480 {
+        eased.tick(&sc, dt)
+        tick_one(&sc, &c, intent.Intent {}, dt)
+        assert(sc.body(lift).hi.y >= -1e-9)
+    }
+    assert(eased.arrived(&sc))
+}
+
+test "turn and path movers" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    let deck = sc.solid(v.vec3(-1.0,0.0,-1.0), v.vec3(1.0,0.2,1.0))
+    var spin = movers.Turn { body: deck, target: 1.2, max_rate: 0.8, active: true }
+    let dt = 1.0/120.0
+    loop t in 0..240 { spin.tick(&sc, dt) sc.begin(dt) sc.end(dt) }
+    assert(spin.arrived(&sc))
+    var ride = movers.Path { body: deck, speed: 2.0 }
+    assert(ride.add(v.vec3(0.0,0.1,0.0)) && ride.add(v.vec3(4.0,0.1,0.0)) && ride.add(v.vec3(4.0,0.1,3.0)))
+    ride.active = true
+    var far = 0.0
+    loop t in 0..480 {
+        ride.tick(&sc, dt)
+        sc.begin(dt)
+        sc.end(dt)
+        let b = sc.body(deck)
+        let centre = b.lo.add(b.hi).scale(0.5)
+        assert(near(centre, ride.at(ride.travelled), 1e-9))
+        far = math.max_f64(far, ride.travelled)
+    }
+    assert(far > 6.99 && ride.backward)    // reached the end (7 m) and turned back
+    assert(near(ride.at(5.5), v.vec3(4.0,0.1,1.5), 1e-12))
+}
+
+test "zones: kill below, save on entry, launch, and gravity while inside" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,0.0), movement.walker())
+    var zs = zones.Zones {}
+    _ = zs.add(zones.below(-3.0))
+    var save = zones.area(v.vec3(2.0,-1.0,-1.0), v.vec3(4.0,2.0,1.0), zones.Action.Save)
+    save.checkpoint = zones.Checkpoint { feet: v.vec3(3.0,0.0,0.0), yaw: 1.0 }
+    let si = zs.add(save)
+    var pad = zones.area(v.vec3(6.0,-1.0,-1.0), v.vec3(7.0,1.0,1.0), zones.Action.Launch)
+    pad.launch = v.vec3(0.0,9.0,0.0)
+    _ = zs.add(pad)
+    let dt = 1.0/120.0
+    var saved = false
+    var launched = 0.0
+    c.yaw = 1.5707963267948966
+    loop t in 0..240 {
+        tick_one(&sc, &c, intent.Intent { move_z: 1.0 }, dt)
+        let r = zs.tick(&c)
+        if r.saved { saved = true assert((r.entered & ((1 as u32) << (si as u32))) != 0) }
+        launched = math.max_f64(launched, c.walk.feet().y)
+        assert(!r.killed)
+    }
+    assert(saved && zs.checkpoint.yaw == 1.0 && launched > 1.0)
+    c.teleport(v.vec3(30.0,-5.0,30.0))
+    assert(zs.tick(&c).killed)
+}
+
+test "carry: pick a loose body, hold it at the hold point, throw it; statics refuse" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    sc.share(0, 1)
+    sc.rigid_mode = scene.Rigid.Stepped
+    let crate_id = sc.rigid.add_box(phys.BodyKind.Dynamic, v.vec3(0.0,0.3,2.0), world.quat_identity(), v.vec3(0.3,0.3,0.3),
+        1.0, world.INVALID_ENTITY)
+    let eye = v.vec3(0.0,1.6,0.0)
+    var look_for = interact.Focus {}
+    assert(look_for.find(&sc, eye, follow.forward(0.0, -0.5)) && look_for.body == crate_id)
+    var hands = interact.light()
+    assert(!hands.pick(&sc, 0, eye, 0.0, 0.0))
+    assert(hands.pick(&sc, crate_id, eye, 0.0, 0.0) && hands.holding(&sc))
+    let dt = 1.0/120.0
+    loop t in 0..240 { hands.tick(&sc, eye, 0.0, 0.0) sc.begin(dt) sc.end(dt) }
+    let held = sc.rigid.bodies.ptr[crate_id as i64].position
+    assert(held.sub(hands.point(eye, 0.0, 0.0)).length() < 0.15)
+    assert(hands.throw(&sc, 0.0, 0.0, v.vec3(1.0,0.0,0.0)) && !hands.holding(&sc))
+    let thrown = sc.rigid.bodies.ptr[crate_id as i64].linear_vel
+    assert(thrown.z > 5.0 && thrown.x > 0.5)
+    var u = interact.Use {}
+    assert(u.pressed(true) && !u.pressed(true) && !u.pressed(false) && u.pressed(true))
+    assert(u.hold(true, 0.5) == 0.5 && u.hold(true, 0.25) == 0.75 && u.hold(false, 0.25) == 0.0)
+}
+
+test "a shared rigid world: walking into a loose box pushes it, backing away does not" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    sc.share(0, 1)
+    sc.rigid_mode = scene.Rigid.Shared
+    let box = sc.rigid.add_box(phys.BodyKind.Dynamic, v.vec3(0.0,0.4,1.2), world.quat_identity(), v.vec3(0.4,0.4,0.4),
+        5.0, world.INVALID_ENTITY)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,0.0), movement.walker())
+    let dt = 1.0/120.0
+    let start = sc.rigid.bodies.ptr[box as i64].position
+    loop t in 0..60 { tick_one(&sc, &c, intent.Intent { move_z: 1.0 }, dt) }
+    let pushed = sc.rigid.bodies.ptr[box as i64].position
+    assert(pushed.z > start.z + 0.05)
+    // Loose objects never push back into the character: it was stopped by the box, not moved through.
+    assert(c.position.z < pushed.z)
+    var quiet = scene.Scene.new()
+    defer quiet.free()
+    flat(&quiet)
+    quiet.share(0, 1)
+    quiet.rigid_mode = scene.Rigid.Shared
+    quiet.push = false
+    let still = quiet.rigid.add_box(phys.BodyKind.Dynamic, v.vec3(0.0,0.4,1.2), world.quat_identity(), v.vec3(0.4,0.4,0.4),
+        5.0, world.INVALID_ENTITY)
+    var d = ch.Character {}
+    d.spawn(v.vec3(0.0,0.0,0.0), movement.walker())
+    loop t in 0..60 { tick_one(&quiet, &d, intent.Intent { move_z: 1.0 }, dt) }
+    assert(quiet.rigid.bodies.ptr[still as i64].position.z < start.z + 0.01)
+}
+
+test "a world-space wish moves exactly as the bare controller with the same wish" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    course(&sc)
+    var c = ch.Character {}
+    c.spawn(v.vec3(0.0,0.0,-3.0), movement.legacy())
+    c.yaw = 2.0
+    var ctrl = pogo.spawn(v.vec3(0.0,0.0,-3.0), pogo.Tuning {})
+    var bare = scene.Scene.new()
+    defer bare.free()
+    course(&bare)
+    let dt = 1.0/120.0
+    let wish = v.vec3(0.3,0.0,0.9).normalize()
+    loop t in 0..300 {
+        tick_one(&sc, &c, intent.Intent { world: true, wish: wish }, dt)
+        _ = ctrl.tick(bare.bodies.ptr[0..bare.bodies.len], pogo.Input { wish: wish }, dt)
+        w.advance(bare.bodies.ptr[0..bare.bodies.len], dt)
+        assert(same(c.walk.center, ctrl.center))
+    }
+}
+
+// ---- P4: shots, sequences, cinematics -------------------------------------------------------
+
+fn curve(seconds: f64) -> shot.Shot {
+    var c = shot.Shot { seconds: seconds, ease: director.Ease.Linear, at: v.vec3(0.0,1.0,0.0), at_end: v.vec3(0.0,1.0,0.0) }
+    assert(c.add(v.vec3(-8.0,4.0,-8.0)) && c.add(v.vec3(-2.0,6.0,-9.0)) && c.add(v.vec3(5.0,3.0,-4.0)) && c.add(v.vec3(7.0,2.0,4.0)))
+    return c
+}
+
+test "shots: even speed along the path, through its ends, with each aim and the lens keys" {
+    var q = shot.Sequence {}
+    assert(q.add(curve(4.0)))
+    let s = &q.shots[0]
+    assert(near(s.pose(0.0, 0.8).eye, v.vec3(-8.0,4.0,-8.0), 1e-12) && near(s.pose(4.0, 0.8).eye, v.vec3(7.0,2.0,4.0), 1e-12))
+    // Even speed: equal time steps cover equal distances (to the sampling's precision).
+    var slow = 1e9
+    var fast = 0.0
+    var last = s.pose(0.0, 0.8).eye
+    loop i in 1..481 {
+        let here = s.pose(i as f64*4.0/480.0, 0.8).eye
+        let step = here.sub(last).length()
+        slow = math.min_f64(slow, step)
+        fast = math.max_f64(fast, step)
+        last = here
+    }
+    assert(fast/slow < 1.06)
+    // At: looks at the target. Along: looks along the path. Keyed: the end angles exactly.
+    let p = s.pose(1.3, 0.8)
+    assert(near(follow.forward(p.yaw, p.pitch), v.vec3(0.0,1.0,0.0).sub(p.eye).normalize(), 1e-9))
+    var along = curve(4.0)
+    along.aim = shot.Aim.Along
+    var keyed = curve(4.0)
+    keyed.aim = shot.Aim.Keyed
+    keyed.yaw = 0.2
+    keyed.yaw_end = -2.9
+    keyed.pitch = -0.1
+    keyed.pitch_end = 0.3
+    keyed.fov = 50.0
+    keyed.fov_end = 80.0
+    keyed.roll_end = 0.2
+    assert(q.add(along) && q.add(keyed))
+    let a = q.shots[1].pose(2.0, 0.8)
+    let ahead = q.shots[1].at_distance(q.shots[1].length()*0.5 + 3.0).sub(a.eye).normalize()
+    assert(near(follow.forward(a.yaw, a.pitch), ahead, 1e-9))
+    let k = q.shots[2].pose(4.0, 0.8)
+    assert(math.abs_f64(follow.turn(k.yaw, -2.9)) < 1e-12 && math.abs_f64(k.pitch - 0.3) < 1e-12)
+    assert(math.abs_f64(follow.fov_for_focal(k.focal) - 80.0) < 1e-9 && math.abs_f64(k.roll - 0.2) < 1e-12)
+    assert(math.abs_f64(q.seconds() - 12.0) < 1e-12)
+}
+
+test "sequences play in order; a cut shot breaks interpolation, a flowing one does not" {
+    var cam = vcam.VirtualCamera {}
+    var q = shot.Sequence {}
+    var first = curve(1.0)
+    var second = curve(1.0)
+    second.cut = true
+    var third = curve(1.0)
+    assert(q.add(first) && q.add(second) && q.add(third))
+    q.restart()
+    cam.set_body(&q)
+    cam.set_aim(&q)
+    cam.prime()
+    let dt = 1.0/120.0
+    var cuts = 0
+    var ticks = 0
+    loop !q.finished && ticks < 1000 {
+        cam.tick(null, intent.Intent {}, dt)
+        if !cam.continuous { cuts += 1 }
+        ticks += 1
+    }
+    assert(cuts == 1 && ticks >= 359 && ticks <= 361 && q.index == 2)
+    assert(near(cam.pose.eye, v.vec3(7.0,2.0,4.0), 1e-9))
+}
+
+test "a cinematic plays, then lands exactly on the player's view; skipping lands at once" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var f = setup.FirstPerson {}
+    f.setup(v.vec3(0.0,0.0,0.0), 0.4, -0.1, movement.walker())
+    var intro = shot.Cinematic {}
+    assert(intro.seq.add(curve(0.5)))
+    intro.start(&f.director, 0)
+    assert(f.director.live == intro.id && intro.holding())
+    let dt = 1.0/120.0
+    var ticks = 0
+    loop intro.playing && ticks < 600 {
+        intro.tick(&f.director)
+        f.tick(&sc, intent.Intent {}, dt)
+        ticks += 1
+    }
+    // 0.5 s of shot and 0.8 s of landing.
+    assert(!intro.playing && f.director.live == 0 && ticks > 150 && ticks < 160)
+    var frame = ecam.Frame { alpha: 0.5 }
+    assert(same(f.director.pose(&frame).eye, f.camera.view(0.5).eye))
+    // Skipping goes straight to the landing.
+    var again = shot.Cinematic {}
+    assert(again.seq.add(curve(30.0)))
+    again.start(&f.director, 0)
+    again.skip(&f.director)
+    assert(again.landing && !again.holding() && f.director.blending())
+    ticks = 0
+    loop again.playing && ticks < 600 {
+        again.tick(&f.director)
+        f.tick(&sc, intent.Intent {}, dt)
+        ticks += 1
+    }
+    assert(ticks > 90 && ticks < 100 && f.director.live == 0)
+}
+
+test "pace times a flowing move: the asked length, and the same speed at every join" {
+    var q = shot.Sequence {}
+    var a = curve(1.0)
+    var b = shot.Shot { aim: shot.Aim.Along }
+    assert(b.add(v.vec3(7.0,2.0,4.0)) && b.add(v.vec3(10.0,2.0,12.0)) && b.add(v.vec3(18.0,4.0,14.0)))
+    var c = shot.Shot { aim: shot.Aim.Along }
+    assert(c.add(v.vec3(18.0,4.0,14.0)) && c.add(v.vec3(26.0,6.0,10.0)))
+    assert(q.add(a) && q.add(b) && q.add(c))
+    q.pace(9.0)
+    assert(math.abs_f64(q.seconds() - 9.0) < 1e-9)
+    // Speed at the end of each shot equals speed at the start of the next.
+    let h = 1e-4
+    loop i in 0..2 {
+        let s0 = &q.shots[i]
+        let s1 = &q.shots[i+1]
+        let out = s0.pose(s0.seconds, 0.8).eye.sub(s0.pose(s0.seconds - h, 0.8).eye).length()/h
+        let into = s1.pose(h, 0.8).eye.sub(s1.pose(0.0, 0.8).eye).length()/h
+        assert(math.abs_f64(out - into)/into < 0.02)
+    }
+}
+
+test "a character's eye heights are the first-person camera's" {
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var f = setup.FirstPerson {}
+    f.camera = vcam.first_person_raw()
+    f.character.eyes = pa.EyeOffsets { stand_offset: 0.65, crouch_offset: 0.35 }
+    f.setup(v.vec3(0.0,0.0,0.0), 0.0, 0.0, movement.walker())
+    loop t in 0..60 {
+        f.tick(&sc, intent.Intent { move_z: 1.0, crouch: t > 30 }, 1.0/120.0)
+        assert(same(f.camera.pose.eye, f.character.eye()))
+    }
+    assert(f.character.walk.crouching)
+}
+
+// ---- P5: player options and their panel ------------------------------------------------------
+
+test "options apply to cameras and the player, and toggles turn held keys into switches" {
+    var o = options.Options { fov: 85.0, look_speed: 2, invert: true, left_shoulder: true, distance: 2, steady: false,
+        bob: true, shake: 1 }
+    var cam = vcam.shoulder()
+    o.camera(&cam)
+    assert(cam.lens.fov == 85.0 && math.abs_f64(follow.fov_for_focal(cam.lens.length()) - 85.0) < 1e-9)
+    assert(cam.pov.sensitivity == o.sensitivity() && cam.pov.invert && cam.boom.side == -1.0 && cam.boom.distance == 4.8)
+    assert(!cam.attach.stab.config.enabled && cam.effects.bob.enabled && cam.effects.shake.intensity == 0.45)
+    o.fov = 0.0
+    o.camera(&cam)
+    assert(cam.lens.length() == cam.lens.focal)
+    var sc = scene.Scene.new()
+    defer sc.free()
+    flat(&sc)
+    var p = setup.Player {}
+    p.setup(v.vec3(0.0,0.0,0.0), 0.0, 0.0, movement.walker())
+    o.third_person = true
+    o.player(&p)
+    assert(p.outside())
+    o.third_person = false
+    o.player(&p)
+    assert(!p.outside())
+    var t = options.Options { toggle_sprint: true }
+    assert(t.filter(intent.Intent { sprint: true }).sprint)
+    assert(t.filter(intent.Intent {}).sprint)                 // released: still sprinting
+    assert(!t.filter(intent.Intent { sprint: true }).sprint)  // pressed again: off
+    assert(!t.filter(intent.Intent {}).sprint)
+}
+
+fn click_at(m: *opanel.Panel, o: *options.Options, xy: [2]i32) -> bool {
+    let down = m.route(o, run.Event { window: 1, mods: 0, kind: run.EventKind.MouseDown(run.MouseButton.Left, xy[0] as i64, xy[1] as i64) })
+    let up_ = m.route(o, run.Event { window: 1, mods: 0, kind: run.EventKind.MouseUp(run.MouseButton.Left, xy[0] as i64, xy[1] as i64) })
+    return down || up_
+}
+
+test "the options panel cycles values under real clicks and closes on Done or Escape" {
+    var lctx = label.Context.new(&mem.heap)
+    defer lctx.free()
+    assert(lctx.init())
+    var o = options.Options {}
+    var m = opanel.Panel {}
+    defer m.free()
+    m.show()
+    assert(m.arrange(&lctx, &o, 960, 540, 1.0, 0, 0, 960, 540))
+    let fov = m.center("fov")
+    let view = m.center("view")
+    let done = m.center("done")
+    assert(fov[0] > 280 && fov[0] < 680 && done[1] > view[1])
+    assert(click_at(&m, &o, fov) && o.fov == 70.0)
+    assert(click_at(&m, &o, fov) && o.fov == 85.0)
+    assert(click_at(&m, &o, view) && o.third_person)
+    assert(click_at(&m, &o, m.center("shake")) && o.shake == 0)
+    assert(click_at(&m, &o, m.center("sprint")) && o.toggle_sprint)
+    assert(m.arrange(&lctx, &o, 960, 540, 1.0, 0, 0, 960, 540))   // rebinds the new values
+    assert(!click_at(&m, &o, done) && !m.open)
+    m.show()
+    assert(!m.route(&o, run.Event { window: 1, mods: 0, kind: run.EventKind.KeyDown(run.ESCAPE, 0, false) }) && !m.open)
+}

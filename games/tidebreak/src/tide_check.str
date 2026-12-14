@@ -1,6 +1,6 @@
 //! Run the actual controller at 120 Hz. No teleports or stage overrides.
 use tide_world as game
-use kit.physics.pogo as p
+use kit.strata3d.play.intent
 use kit.math.linalg as v
 use std.fmt
 use tide_audio
@@ -8,17 +8,17 @@ use tide_audio
 fn verify_clearance(s: *game.Station) {
     // The carriage and the two gate leaves must clear every static collider,
     // including the landing floor, the side rails and the retaining walls.
-    loop i in (s.lift+1)..s.bodies.len {
-        let b = &s.bodies.ptr[i]
+    loop i in (s.lift+1)..s.sc.bodies.len {
+        let b = &s.sc.bodies.ptr[i]
         loop j in 0..s.lift {
-            let a = &s.bodies.ptr[j]
+            let a = &s.sc.bodies.ptr[j]
             let overlap = b.lo.x < a.hi.x && a.lo.x < b.hi.x &&
                 b.lo.y < a.hi.y && a.lo.y < b.hi.y &&
                 b.lo.z < a.hi.z && a.lo.z < b.hi.z
             assert(!overlap,"moving body {} inside static {} at {}s",i,j,s.time)
         }
     }
-    let span = &s.bodies.ptr[s.lift+1]
+    let span = &s.sc.bodies.ptr[s.lift+1]
     if span.lo.z > 8.50001 { assert(span.hi.y == 4.73 && !s.bridge_ready()) }
     if span.hi.y > 4.73 { assert(span.hi.z < 14.0 && span.velocity.z == 0.0) }
     if span.hi.y < 4.99999 { assert(!s.bridge_ready()) }
@@ -26,7 +26,7 @@ fn verify_clearance(s: *game.Station) {
 
 up fn rest(s: *game.Station,steps: i64,held: bool) {
     loop i in 0..steps {
-        s.tick(p.Input {},held)
+        s.tick(intent.Intent {},held)
         verify_clearance(s)
     }
 }
@@ -34,7 +34,7 @@ up fn rest(s: *game.Station,steps: i64,held: bool) {
 up fn walk(s: *game.Station,x: f64,z: f64,leap: bool) {
     var jumped = false
     loop i in 0..1080 {
-        let pos = s.mover.feet()
+        let pos = s.player.character.walk.feet()
         let dir = v.vec3(x-pos.x,0.0,z-pos.z)
         if dir.length() < 0.36 {
             rest(s,35,false)
@@ -42,9 +42,9 @@ up fn walk(s: *game.Station,x: f64,z: f64,leap: bool) {
         }
         let jump = leap && !jumped && pos.z > 6.36
         if jump { jumped = true }
-        s.tick(p.Input { wish:dir.normalize(),jump:jump },false)
+        s.tick(intent.Intent { world:true,wish:dir.normalize(),jump:jump },false)
     }
-    let pos = s.mover.feet()
+    let pos = s.player.character.walk.feet()
     fmt.println("Blocked at {},{},{} in stage {} walking to {},{}",pos.x,pos.y,pos.z,s.stage,x,z)
     assert(false)
 }
@@ -64,20 +64,20 @@ fn throw_test() {
     walk(&s,-18.24,-5.0,false)
     interact(&s,game.CELL)
     // Drop a cell into the channel. The cradle must supply it again.
-    s.yaw = 0.0
-    s.pitch = 0.1
+    s.player.camera.pov.yaw = 0.0
+    s.player.camera.pov.pitch = 0.1
     rest(&s,80,false)
     s.toss()
     rest(&s,240,false)
     assert(s.stage == game.CELL && !s.loose && s.ready())
     interact(&s,game.CELL)
-    s.yaw = 1.570796
-    s.pitch = 0.0
+    s.player.camera.pov.yaw = 1.570796
+    s.player.camera.pov.pitch = 0.0
     walk(&s,2.5,-6.58,false)
     rest(&s,80,false)
-    assert(s.cargo.grab.is_active())
+    assert(s.sc.rigid.grab.is_active())
     s.toss()
-    assert(!s.cargo.grab.is_active() && s.loose)
+    assert(!s.sc.rigid.grab.is_active() && s.loose)
     rest(&s,120,false)
     assert(s.stage == game.BOARD && !s.loose)
     fmt.println("Caught thrown cell in lift socket")
@@ -91,7 +91,7 @@ up fn main() -> i64 {
     assert(s.stage == game.CELL)
     walk(&s,0.0,-5.0,false)
     walk(&s,-18.24,-5.0,false)
-    assert(s.mover.feet().y > 1.16)
+    assert(s.player.character.walk.feet().y > 1.16)
     interact(&s,game.CELL)
     walk(&s,6.9,-5.0,false)
     walk(&s,7.62,-6.0,false)
@@ -99,32 +99,32 @@ up fn main() -> i64 {
     walk(&s,11.5,-5.0,false)
     interact(&s,game.BOARD)
     rest(&s,320,false)
-    assert(s.upper && s.mover.feet().y > 4.96 && s.mover.grounded)
+    assert(s.upper && s.player.character.walk.feet().y > 4.96 && s.player.character.walk.grounded)
     walk(&s,11.5,4.0,false)
     assert(s.ready())
     rest(&s,80,true)
     assert(s.turn > 0.0 && s.stage == game.VALVE)
     rest(&s,130,true)
     rest(&s,310,false)
-    let span = &s.bodies.ptr[s.lift+1]
+    let span = &s.sc.bodies.ptr[s.lift+1]
     assert(s.stage == game.GATE && s.bridge_ready())
     assert(span.lo.z >= 8.49999 && span.lo.z <= 8.50001 && span.hi.y == 5.0)
     fmt.println("Stage 3 cleared")
     // Fall off the gantry and verify recovery without losing the restored turbine.
     loop i in 0..200 {
-        s.tick(p.Input { wish:v.vec3(0.0,0.0,1.0) },false)
-        if s.mover.center.z < 1.0 { break }
+        s.tick(intent.Intent { world:true,wish:v.vec3(0.0,0.0,1.0) },false)
+        if s.player.character.walk.center.z < 1.0 { break }
     }
-    assert(s.mover.center.z < 1.0 && s.stage == game.GATE)
+    assert(s.player.character.walk.center.z < 1.0 && s.stage == game.GATE)
     rest(&s,45,false)
     walk(&s,11.5,18.7,true)
     assert(s.across)
-    loop i in 0..140 { s.tick(p.Input { wish:v.vec3(0.0,0.0,1.0) },false) }
-    assert(s.mover.center.z > 20.0 && s.mover.center.z < 21.6)
+    loop i in 0..140 { s.tick(intent.Intent { world:true,wish:v.vec3(0.0,0.0,1.0) },false) }
+    assert(s.player.character.walk.center.z > 20.0 && s.player.character.walk.center.z < 21.6)
     walk(&s,12.59,19.35,false)
     interact(&s,game.GATE)
     rest(&s,300,false)
-    assert(s.bodies.ptr[s.lift+2].hi.x < 9.0 && s.bodies.ptr[s.lift+3].lo.x > 14.0)
+    assert(s.sc.bodies.ptr[s.lift+2].hi.x < 9.0 && s.sc.bodies.ptr[s.lift+3].lo.x > 14.0)
     walk(&s,13.32,32.35,false)
     interact(&s,game.SIGNAL)
     assert(s.stage == game.DONE && !s.ready())

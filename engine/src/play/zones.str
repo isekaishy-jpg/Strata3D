@@ -1,0 +1,79 @@
+//! Zones and checkpoints. A zone is a box in the world with an action for a character inside it:
+//! report it, kill (respawn), save a checkpoint, launch, or change gravity. `Zones.tick` reports
+//! what happened this tick; the game decides what a kill or a checkpoint means for it.
+use kit.math.linalg as v
+use kit.strata3d.play.character as ch
+
+/// Where and how to put a character back: its feet, and the look it starts with.
+up type Checkpoint = { feet: v.Vec3 = v.Vec3 {}, yaw: f64 = 0.0, pitch: f64 = 0.0 }
+
+up type Action = | Report | Kill | Save | Launch | Gravity
+
+up type Zone = {
+    lo: v.Vec3 = v.Vec3 {},
+    hi: v.Vec3 = v.Vec3 {},
+    action: Action = Action.Report,
+    enabled: bool = true,
+    checkpoint: Checkpoint = Checkpoint {},   // for Save
+    launch: v.Vec3 = v.Vec3 {},               // velocity added on entry, for Launch
+    gravity_up: v.Vec3 = v.Vec3 { y: 1.0 },   // gravity's up while inside, for Gravity
+    inside: bool = false,
+}
+
+/// Everything below height `y`: falling out of the world.
+up fn below(y: f64) -> Zone {
+    return Zone { lo: v.vec3(-1e9, -1e9, -1e9), hi: v.vec3(1e9, y, 1e9), action: Action.Kill }
+}
+
+up fn area(lo: v.Vec3, hi: v.Vec3, action: Action) -> Zone { return Zone { lo: lo, hi: hi, action: action } }
+
+up fn Zone.contains(z: *Zone, p: v.Vec3) -> bool {
+    return p.x >= z.lo.x && p.x < z.hi.x && p.y >= z.lo.y && p.y < z.hi.y && p.z >= z.lo.z && p.z < z.hi.z
+}
+
+/// What a tick of zones did to a character.
+up type Report = {
+    killed: bool = false,
+    saved: bool = false,         // `Zones.checkpoint` changed
+    entered: u32 = 0,            // bit i: zone i was entered this tick
+    left: u32 = 0,
+}
+
+up type Zones = {
+    zones: [32]Zone = [Zone {}; 32],
+    count: i64 = 0,
+    /// The last checkpoint reached (or set by the game).
+    checkpoint: Checkpoint = Checkpoint {},
+}
+
+up fn Zones.add(zs: *Zones, z: Zone) -> i64 {
+    if zs.count >= 32 { return -1 }
+    zs.zones[zs.count] = z
+    zs.count += 1
+    return zs.count - 1
+}
+
+up fn Zones.zone(zs: *Zones, id: i64) -> *Zone { return &zs.zones[id] }
+
+/// Tests the character's feet against every enabled zone. Call after the scene's tick.
+up fn Zones.tick(zs: *Zones, c: *ch.Character) -> Report {
+    var r = Report {}
+    let feet = c.feet()
+    loop i in 0..zs.count {
+        let z = &zs.zones[i]
+        let was = z.inside
+        z.inside = z.enabled && z.contains(feet)
+        if z.inside && !was {
+            r.entered = r.entered | ((1 as u32) << (i as u32))
+            if z.action == Action.Save { zs.checkpoint = z.checkpoint r.saved = true }
+            if z.action == Action.Launch && c.mode == ch.WALK { c.walk.launch(z.launch) }
+            if z.action == Action.Gravity { c.walk.set_up(z.gravity_up) }
+        }
+        if was && !z.inside {
+            r.left = r.left | ((1 as u32) << (i as u32))
+            if z.action == Action.Gravity { c.walk.set_up(v.vec3(0.0, 1.0, 0.0)) }
+        }
+        if z.inside && z.action == Action.Kill { r.killed = true }
+    }
+    return r
+}

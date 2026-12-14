@@ -1,0 +1,76 @@
+//! What cameras follow, and what they produce. A `Character` makes an `Anchor` each tick; a game's
+//! own controller (a vehicle, a plane, a ladder rig) can make one too and every camera follows it.
+use kit.math.linalg as v
+use kit.camera.stabilize as st
+use std.math
+
+/// A followed thing's state at the end of a fixed tick.
+up type Anchor = {
+    position: v.Vec3 = v.Vec3 {},   // body centre
+    eye: v.Vec3 = v.Vec3 {},        // nominal eye, before any camera smoothing
+    velocity: v.Vec3 = v.Vec3 {},
+    yaw: f64 = 0.0,                 // facing
+    grounded: bool = false,
+    landed: bool = false,           // touched down this tick
+    fall_speed: f64 = 0.0,          // downward speed at that landing, m/s
+    sample: st.Sample = st.Sample {},  // first-person stabilization input for this tick
+    cut: u64 = 0,                   // changes on every spawn, teleport or respawn
+}
+
+/// Anything a camera can follow.
+up type Follow = interface { fn anchor(self) -> Anchor }
+
+/// What a camera shows: where it is, where it looks, and its lens. Yaw turns from +Z toward +X;
+/// pitch is positive upward. `focal` is the focal length in units of image height.
+up type Pose = { eye: v.Vec3 = v.Vec3 {}, yaw: f64 = 0.0, pitch: f64 = 0.0, roll: f64 = 0.0, focal: f64 = 0.79 }
+
+up fn forward(yaw: f64, pitch: f64) -> v.Vec3 {
+    let cp = math.cos(pitch)
+    return v.vec3(math.sin(yaw)*cp, math.sin(pitch), math.cos(yaw)*cp)
+}
+
+up fn Pose.forward(p: *Pose) -> v.Vec3 { return forward(p.yaw, p.pitch) }
+
+// atan for |x| <= 1: two half-angle reductions, then the series (error below 1e-15).
+fn atan_unit(x: f64) -> f64 {
+    var r = x / (1.0 + math.sqrt(1.0 + x*x))
+    r = r / (1.0 + math.sqrt(1.0 + r*r))
+    let r2 = r*r
+    var term = r
+    var sum = 0.0
+    var k: i64 = 0
+    loop k < 14 {
+        sum += term / (2*k + 1) as f64
+        term = -term * r2
+        k += 1
+    }
+    return 4.0 * sum
+}
+
+/// The angle of (x, y) from +X, in (-pi, pi].
+up fn atan2(y: f64, x: f64) -> f64 {
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    let ax = math.abs_f64(x)
+    let ay = math.abs_f64(y)
+    var a = if ay <= ax { atan_unit(ay / ax) } else { math.PI*0.5 - atan_unit(ax / ay) }
+    if x < 0.0 { a = math.PI - a }
+    return if y < 0.0 { -a } else { a }
+}
+
+/// Yaw and pitch that look along `dir` (zero length keeps 0, 0).
+up fn angles(dir: v.Vec3) -> [2]f64 {
+    let flat = math.sqrt(dir.x*dir.x + dir.z*dir.z)
+    return [atan2(dir.x, dir.z), atan2(dir.y, flat)]
+}
+
+/// The shortest signed turn from angle `a` to angle `b`.
+up fn turn(a: f64, b: f64) -> f64 {
+    var d = b - a
+    loop d > math.PI { d -= math.TAU }
+    loop d < -math.PI { d += math.TAU }
+    return d
+}
+
+/// Focal length (in image heights) for a vertical field of view in degrees, and back.
+up fn focal_for_fov(degrees: f64) -> f64 { return 0.5 / math.tan(degrees * math.PI / 360.0) }
+up fn fov_for_focal(focal: f64) -> f64 { return atan2(0.5, focal) * 360.0 / math.PI }

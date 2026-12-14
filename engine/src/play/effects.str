@@ -1,0 +1,180 @@
+//! Camera effects, layered on a camera's pose each fixed tick: shake, head bob, field-of-view kick,
+//! lean and a landing dip. They never move anything; they produce `Offsets` that the camera adds to
+//! its pose when it is shown. Each built-in effect keeps its settings in view and is off until
+//! `enabled` (shake is always ready but silent at zero trauma). A custom effect is any value with an
+//! `apply` method, added with `Effects.add`.
+use kit.math.linalg as v
+use std.math
+use kit.strata3d.play.follow
+
+/// What effects add to a pose: an eye offset in world space, angles in radians, and degrees of
+/// field of view.
+up type Offsets = { eye: v.Vec3 = v.Vec3 {}, yaw: f64 = 0.0, pitch: f64 = 0.0, roll: f64 = 0.0, fov: f64 = 0.0 }
+
+up fn Offsets.mix(a: *Offsets, b: *Offsets, t: f64) -> Offsets {
+    return Offsets { eye: a.eye.lerp(b.eye, t), yaw: a.yaw + (b.yaw - a.yaw)*t, pitch: a.pitch + (b.pitch - a.pitch)*t,
+        roll: a.roll + (b.roll - a.roll)*t, fov: a.fov + (b.fov - a.fov)*t }
+}
+
+/// One tick, as an effect sees it: what the camera follows and where it looks.
+up type Feel = {
+    anchor: follow.Anchor = follow.Anchor {},
+    has_anchor: bool = false,
+    yaw: f64 = 0.0,
+    pitch: f64 = 0.0,
+    dt: f64 = 0.0,
+    cut: bool = false,
+}
+
+up type Effect = interface { fn apply(self, f: *Feel, o: *Offsets) }
+
+// Smooth noise in about -1 .. 1 from incommensurate sines: cheap, deterministic, no allocation.
+fn wobble(x: f64) -> f64 {
+    return (math.sin(x) + math.sin(x*2.17 + 1.3)*0.6 + math.sin(x*3.71 + 0.7)*0.35) / 1.95
+}
+
+/// Trauma-based shake: `add` trauma from impacts; the shake scales with trauma squared and decays.
+up type Shake = {
+    trauma: f64 = 0.0,
+    decay: f64 = 1.2,            // trauma lost per second
+    max_offset: f64 = 0.06,      // metres at full trauma
+    max_angle: f64 = 0.035,      // radians of yaw and pitch at full trauma
+    max_roll: f64 = 0.03,
+    frequency: f64 = 18.0,
+    landing: f64 = 0.0,          // trauma per m/s of fall above `landing_from`; 0 turns it off
+    landing_from: f64 = 6.0,
+    intensity: f64 = 1.0,        // scales the whole shake: a player setting
+    time: f64 = 0.0,
+}
+
+up fn Shake.add(s: *Shake, amount: f64) { s.trauma = math.clamp_f64(s.trauma + amount, 0.0, 1.0) }
+
+/// Head bob while walking: a vertical bounce twice per stride and a sideways sway once.
+up type Bob = {
+    enabled: bool = false,
+    amplitude: f64 = 0.03,
+    sway: f64 = 0.015,
+    stride: f64 = 1.9,           // metres per full cycle
+    phase: f64 = 0.0,
+    weight: f64 = 0.0,           // fades in and out with walking
+}
+
+/// Widens the view with speed, for sprinting and launches.
+up type FovKick = {
+    enabled: bool = false,
+    degrees: f64 = 8.0,
+    from_speed: f64 = 5.5,       // m/s where it starts
+    to_speed: f64 = 8.5,         // m/s where it is full
+    response: f64 = 0.15,        // seconds to settle
+    current: f64 = 0.0,
+}
+
+/// Rolls slightly into sideways motion.
+up type Lean = {
+    enabled: bool = false,
+    per_speed: f64 = 0.006,      // radians per m/s of sideways speed
+    max_roll: f64 = 0.035,
+    response: f64 = 0.12,
+    current: f64 = 0.0,
+}
+
+/// Dips the eye on a hard landing and springs back.
+up type Dip = {
+    enabled: bool = false,
+    from_speed: f64 = 3.0,       // m/s of fall before it dips at all
+    per_speed: f64 = 0.012,      // metres of dip per m/s above that
+    max: f64 = 0.12,
+    stiffness: f64 = 90.0,       // spring rate; critically damped
+    offset: f64 = 0.0,
+    velocity: f64 = 0.0,
+}
+
+up type Effects = {
+    shake: Shake = Shake {},
+    bob: Bob = Bob {},
+    fov_kick: FovKick = FovKick {},
+    lean: Lean = Lean {},
+    dip: Dip = Dip {},
+    custom: [4]?Effect = [null; 4],
+    count: i64 = 0,
+}
+
+/// Adds a custom effect after the built-in ones. Returns false when four are already added.
+up fn Effects.add(e: *Effects, fx: Effect) -> bool {
+    if e.count >= 4 { return false }
+    e.custom[e.count] = fx
+    e.count += 1
+    return true
+}
+
+fn settle(current: f64, target: f64, seconds: f64, dt: f64) -> f64 {
+    if seconds <= 0.0 { return target }
+    return current + (target - current)*(1.0 - math.exp(-dt/seconds))
+}
+
+/// Runs every effect for one tick and returns what they add.
+up fn Effects.step(e: *Effects, f: *Feel) -> Offsets {
+    var o = Offsets {}
+    let a = f.anchor
+    let flat = math.sqrt(a.velocity.x*a.velocity.x + a.velocity.z*a.velocity.z)
+    let right = v.vec3(math.cos(f.yaw), 0.0, -math.sin(f.yaw))
+    if f.cut {
+        e.bob.weight = 0.0
+        e.dip.offset = 0.0
+        e.dip.velocity = 0.0
+    }
+    // Shake
+    let s = &e.shake
+    if s.landing > 0.0 && a.landed && a.fall_speed > s.landing_from { s.add((a.fall_speed - s.landing_from)*s.landing) }
+    if s.trauma > 0.0 {
+        s.time += f.dt*s.frequency
+        let k = s.trauma*s.trauma*s.intensity
+        let t = s.time
+        o.eye = v.vec3(wobble(t)*s.max_offset*k, wobble(t + 11.0)*s.max_offset*k, wobble(t + 23.0)*s.max_offset*k)
+        o.yaw = wobble(t + 37.0)*s.max_angle*k
+        o.pitch = wobble(t + 51.0)*s.max_angle*k
+        o.roll = wobble(t + 67.0)*s.max_roll*k
+        s.trauma = math.max_f64(0.0, s.trauma - s.decay*f.dt)
+    }
+    // Bob
+    let b = &e.bob
+    if b.enabled {
+        let walking = a.grounded && flat > 0.3
+        b.weight = settle(b.weight, if walking { 1.0 } else { 0.0 }, 0.12, f.dt)
+        if walking { b.phase += flat*f.dt/b.stride*math.TAU }
+        o.eye = o.eye.add(v.vec3(0.0, math.sin(b.phase*2.0)*b.amplitude*b.weight, 0.0))
+        o.eye = o.eye.add(right.scale(math.sin(b.phase)*b.sway*b.weight))
+    }
+    // Field of view
+    let k = &e.fov_kick
+    if k.enabled {
+        let span = math.max_f64(1e-6, k.to_speed - k.from_speed)
+        let x = math.clamp_f64((flat - k.from_speed)/span, 0.0, 1.0)
+        k.current = settle(k.current, x*x*(3.0 - 2.0*x)*k.degrees, k.response, f.dt)
+        o.fov += k.current
+    }
+    // Lean
+    let l = &e.lean
+    if l.enabled {
+        let side = a.velocity.dot(right)
+        l.current = settle(l.current, math.clamp_f64(-side*l.per_speed, -l.max_roll, l.max_roll), l.response, f.dt)
+        o.roll += l.current
+    }
+    // Landing dip: a critically damped spring kicked downward on landing.
+    let d = &e.dip
+    if d.enabled {
+        let w = math.sqrt(d.stiffness)
+        if a.landed && a.fall_speed > d.from_speed {
+            let depth = math.min_f64(d.max, (a.fall_speed - d.from_speed)*d.per_speed)
+            d.velocity -= depth*w*math.E
+        }
+        d.velocity += (-d.stiffness*d.offset - 2.0*w*d.velocity)*f.dt
+        d.offset += d.velocity*f.dt
+        o.eye = o.eye.add(v.vec3(0.0, d.offset, 0.0))
+    }
+    loop i in 0..e.count {
+        let fx = e.custom[i]
+        if fx != null { fx.apply(f, &o) }
+    }
+    return o
+}

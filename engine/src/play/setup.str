@@ -1,0 +1,239 @@
+//! Ready-made setups: a character, its cameras and a director, wired together. Each is a plain value
+//! the game owns and can change, and it may be moved freely: every method relinks its parts first.
+//!
+//!     FirstPerson   a walker seen through its eyes
+//!     ThirdPerson   a walker seen from a spring arm, turning to face where it goes
+//!     Player        both, with `toggle` blending between them
+use kit.math.linalg as v
+use kit.physics.pogo
+use kit.strata3d.core.camera
+use kit.strata3d.play.intent
+use kit.strata3d.play.scene
+use kit.strata3d.play.character as ch
+use kit.strata3d.play.camera as vcam
+use kit.strata3d.play.director
+use kit.strata3d.play.zones
+
+// ---- first person ---------------------------------------------------------------------------
+
+/// A walking first-person player.
+up type FirstPerson = {
+    character: ch.Character = ch.Character {},
+    camera: vcam.VirtualCamera = vcam.first_person(),
+    director: director.Director = director.Director {},
+    spawn_yaw: f64 = 0.0,
+    spawn_pitch: f64 = 0.0,
+}
+
+// The camera follows the character and the director shows the camera, wherever this value now is.
+fn FirstPerson.link(f: *FirstPerson) {
+    f.camera.set_target(&f.character)
+    if f.director.count == 0 { _ = f.director.add(&f.camera, 0) } else { f.director.cameras[0] = &f.camera }
+}
+
+/// Spawns the character at `feet` facing `yaw` and `pitch`, and points the camera through its eyes.
+up fn FirstPerson.setup(f: *FirstPerson, feet: v.Vec3, yaw: f64, pitch: f64, tuning: pogo.Tuning) {
+    f.spawn_yaw = yaw
+    f.spawn_pitch = pitch
+    f.camera.pov.set(yaw, pitch)
+    f.character.yaw = yaw
+    f.character.spawn(feet, tuning)
+    f.link()
+    f.camera.prime()
+}
+
+/// Back to the spawn point, facing as at spawn.
+up fn FirstPerson.respawn(f: *FirstPerson) {
+    f.link()
+    f.character.respawn()
+    f.camera.pov.set(f.spawn_yaw, f.spawn_pitch)
+}
+
+/// Mouse look.
+/// Puts the character at a checkpoint, facing its way. Cameras cut.
+up fn FirstPerson.respawn_at(f: *FirstPerson, cp: zones.Checkpoint) {
+    f.link()
+    f.character.yaw = cp.yaw
+    f.character.facing = cp.yaw
+    f.character.teleport(cp.feet)
+    f.camera.pov.set(cp.yaw, cp.pitch)
+}
+
+up fn FirstPerson.mouse(f: *FirstPerson, dx: f64, dy: f64) {
+    f.link()
+    f.director.mouse(dx, dy)
+}
+
+/// One fixed tick for a scene with this one player: keyboard look, movement, the scene, the camera.
+up fn FirstPerson.tick(f: *FirstPerson, sc: *scene.Scene, i: intent.Intent, dt: f64) {
+    f.link()
+    f.director.keys(i, dt)
+    f.character.drive(i, f.camera.pov.yaw, f.camera.pov.pitch)
+    sc.begin(dt)
+    f.character.tick(sc, dt)
+    sc.end(dt)
+    f.director.tick(sc, i, dt)
+}
+
+/// This frame's engine camera.
+up fn FirstPerson.view(f: *FirstPerson, frame: *camera.Frame) -> camera.Camera {
+    f.link()
+    return f.director.view(frame)
+}
+
+// ---- third person ---------------------------------------------------------------------------
+
+/// A walking third-person player: movement is relative to the camera, and the body turns to face
+/// where it goes. The game draws the character at `character.position`, facing `character.facing`.
+up type ThirdPerson = {
+    character: ch.Character = ch.Character { face_motion: true },
+    camera: vcam.VirtualCamera = vcam.shoulder(),
+    director: director.Director = director.Director {},
+    spawn_yaw: f64 = 0.0,
+    spawn_pitch: f64 = 0.0,
+}
+
+fn ThirdPerson.link(f: *ThirdPerson) {
+    f.camera.set_target(&f.character)
+    if f.director.count == 0 { _ = f.director.add(&f.camera, 0) } else { f.director.cameras[0] = &f.camera }
+}
+
+/// Spawns the character at `feet`, with the camera behind it looking along `yaw` and `pitch`.
+up fn ThirdPerson.setup(f: *ThirdPerson, feet: v.Vec3, yaw: f64, pitch: f64, tuning: pogo.Tuning) {
+    f.spawn_yaw = yaw
+    f.spawn_pitch = pitch
+    f.camera.pov.set(yaw, pitch)
+    f.character.yaw = yaw
+    f.character.spawn(feet, tuning)
+    f.link()
+    f.camera.prime()
+}
+
+up fn ThirdPerson.respawn(f: *ThirdPerson) {
+    f.link()
+    f.character.respawn()
+    f.camera.pov.set(f.spawn_yaw, f.spawn_pitch)
+}
+
+/// Puts the character at a checkpoint, facing its way. Cameras cut.
+up fn ThirdPerson.respawn_at(f: *ThirdPerson, cp: zones.Checkpoint) {
+    f.link()
+    f.character.yaw = cp.yaw
+    f.character.facing = cp.yaw
+    f.character.teleport(cp.feet)
+    f.camera.pov.set(cp.yaw, cp.pitch)
+}
+
+up fn ThirdPerson.mouse(f: *ThirdPerson, dx: f64, dy: f64) {
+    f.link()
+    f.director.mouse(dx, dy)
+}
+
+up fn ThirdPerson.tick(f: *ThirdPerson, sc: *scene.Scene, i: intent.Intent, dt: f64) {
+    f.link()
+    f.director.keys(i, dt)
+    f.character.drive(i, f.camera.pov.yaw, f.camera.pov.pitch)
+    sc.begin(dt)
+    f.character.tick(sc, dt)
+    sc.end(dt)
+    f.director.tick(sc, i, dt)
+}
+
+up fn ThirdPerson.view(f: *ThirdPerson, frame: *camera.Frame) -> camera.Camera {
+    f.link()
+    return f.director.view(frame)
+}
+
+// ---- both -----------------------------------------------------------------------------------
+
+/// A walking player with a first-person and a third-person camera. `toggle` blends between them and
+/// carries the look direction across; `blend` sets how.
+up type Player = {
+    character: ch.Character = ch.Character {},
+    first: vcam.VirtualCamera = vcam.first_person(),
+    third: vcam.VirtualCamera = vcam.shoulder(),
+    director: director.Director = director.Director {},
+    blend: director.Blend = director.Blend { seconds: 0.45 },
+    spawn_yaw: f64 = 0.0,
+    spawn_pitch: f64 = 0.0,
+}
+
+fn Player.link(f: *Player) {
+    f.first.set_target(&f.character)
+    f.third.set_target(&f.character)
+    if f.director.count == 0 {
+        _ = f.director.add(&f.first, 0)
+        _ = f.director.add(&f.third, 0)
+    } else {
+        f.director.cameras[0] = &f.first
+        f.director.cameras[1] = &f.third
+    }
+}
+
+/// True while the third-person camera is shown (or being blended to).
+up fn Player.outside(f: *Player) -> bool { return f.director.live == 1 }
+
+// The camera being shown, whose look the character follows.
+fn Player.active(f: *Player) -> *vcam.VirtualCamera { return if f.outside() { &f.third } else { &f.first } }
+
+up fn Player.setup(f: *Player, feet: v.Vec3, yaw: f64, pitch: f64, tuning: pogo.Tuning) {
+    f.spawn_yaw = yaw
+    f.spawn_pitch = pitch
+    f.first.pov.set(yaw, pitch)
+    f.third.pov.set(yaw, pitch)
+    f.character.yaw = yaw
+    f.character.spawn(feet, tuning)
+    f.link()
+    f.first.prime()
+}
+
+/// Switches between first and third person, blending over `blend` and keeping the look direction.
+up fn Player.toggle(f: *Player) {
+    f.link()
+    let from = f.active()
+    let yaw = from.pov.yaw
+    let pitch = from.pov.pitch
+    let next: i64 = if f.outside() { 0 } else { 1 }
+    let to = if next == 1 { &f.third } else { &f.first }
+    to.pov.set(yaw, pitch)
+    f.character.face_motion = next == 1
+    f.director.blend_to(next, f.blend)
+}
+
+up fn Player.respawn(f: *Player) {
+    f.link()
+    f.character.respawn()
+    f.first.pov.set(f.spawn_yaw, f.spawn_pitch)
+    f.third.pov.set(f.spawn_yaw, f.spawn_pitch)
+}
+
+/// Puts the character at a checkpoint, facing its way. Cameras cut.
+up fn Player.respawn_at(f: *Player, cp: zones.Checkpoint) {
+    f.link()
+    f.character.yaw = cp.yaw
+    f.character.facing = cp.yaw
+    f.character.teleport(cp.feet)
+    f.first.pov.set(cp.yaw, cp.pitch)
+    f.third.pov.set(cp.yaw, cp.pitch)
+}
+
+up fn Player.mouse(f: *Player, dx: f64, dy: f64) {
+    f.link()
+    f.director.mouse(dx, dy)
+}
+
+up fn Player.tick(f: *Player, sc: *scene.Scene, i: intent.Intent, dt: f64) {
+    f.link()
+    f.director.keys(i, dt)
+    let c = f.active()
+    f.character.drive(i, c.pov.yaw, c.pov.pitch)
+    sc.begin(dt)
+    f.character.tick(sc, dt)
+    sc.end(dt)
+    f.director.tick(sc, i, dt)
+}
+
+up fn Player.view(f: *Player, frame: *camera.Frame) -> camera.Camera {
+    f.link()
+    return f.director.view(frame)
+}

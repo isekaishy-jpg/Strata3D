@@ -1,0 +1,144 @@
+//! Moving scenery: doors, lifts, bridges, turntables and platforms on a path. A mover drives one of
+//! the scene's colliders by setting its velocity before the tick, so riders are carried exactly by
+//! the physics kit and nothing is teleported. Each mover's settings are plain fields; set `active`
+//! to run it.
+use kit.math.linalg as v
+use kit.physics.world as w
+use std.math
+use kit.strata3d.play.scene
+
+up type Axis = | X | Y | Z
+/// Which face of the collider is driven to the target: its low side, middle or high side.
+up type Edge = | Low | Middle | High
+
+fn get(p: v.Vec3, a: Axis) -> f64 { return if a == Axis.X { p.x } else if a == Axis.Y { p.y } else { p.z } }
+
+fn set_axis(b: *w.Body, a: Axis, value: f64) {
+    if a == Axis.X { b.velocity.x = value } else if a == Axis.Y { b.velocity.y = value } else { b.velocity.z = value }
+}
+
+/// Slides a collider along one axis until the chosen edge reaches `target`: lifts, doors, bridges.
+up type Slide = {
+    body: i64 = -1,
+    axis: Axis = Axis.Y,
+    edge: Edge = Edge.Low,
+    target: f64 = 0.0,
+    max_speed: f64 = 1.0,        // m/s
+    acceleration: f64 = 0.0,     // m/s²; 0 moves at full speed at once and stops exactly on target
+    partner: i64 = -1,           // a second collider moved the opposite way (paired doors)
+    tolerance: f64 = 1e-5,
+    active: bool = false,
+    speed: f64 = 0.0,
+}
+
+/// Where the driven edge is now.
+up fn Slide.position(m: *Slide, sc: *scene.Scene) -> f64 {
+    let b = sc.body(m.body)
+    let lo = get(b.lo, m.axis)
+    let hi = get(b.hi, m.axis)
+    return if m.edge == Edge.Low { lo } else if m.edge == Edge.High { hi } else { (lo + hi)*0.5 }
+}
+
+up fn Slide.arrived(m: *Slide, sc: *scene.Scene) -> bool {
+    return math.abs_f64(m.target - m.position(sc)) <= m.tolerance
+}
+
+/// Sets this tick's velocity. Call before the scene's tick.
+up fn Slide.tick(m: *Slide, sc: *scene.Scene, dt: f64) {
+    if !m.active || m.body < 0 || dt <= 0.0 { return }
+    let gap = m.target - m.position(sc)
+    var vel = math.clamp_f64(gap/dt, -m.max_speed, m.max_speed)
+    if m.acceleration > 0.0 {
+        // Speed up no faster than `acceleration`, and slow down in time to stop on the target.
+        let limit = math.min_f64(m.speed + m.acceleration*dt, math.sqrt(2.0*m.acceleration*math.abs_f64(gap)))
+        if math.abs_f64(vel) > limit { vel = if vel < 0.0 { -limit } else { limit } }
+        if math.abs_f64(gap) <= m.tolerance { vel = gap/dt }
+    }
+    m.speed = math.abs_f64(vel)
+    set_axis(sc.body(m.body), m.axis, vel)
+    if m.partner >= 0 { set_axis(sc.body(m.partner), m.axis, -vel) }
+}
+
+/// Turns a collider about the vertical axis until its yaw reaches `target`: hatches, turntables.
+up type Turn = {
+    body: i64 = -1,
+    target: f64 = 0.0,           // radians
+    max_rate: f64 = 1.0,         // radians per second
+    tolerance: f64 = 1e-6,
+    active: bool = false,
+}
+
+up fn Turn.arrived(m: *Turn, sc: *scene.Scene) -> bool { return math.abs_f64(m.target - sc.body(m.body).yaw) <= m.tolerance }
+
+up fn Turn.tick(m: *Turn, sc: *scene.Scene, dt: f64) {
+    if !m.active || m.body < 0 || dt <= 0.0 { return }
+    let b = sc.body(m.body)
+    b.angular_velocity = math.clamp_f64((m.target - b.yaw)/dt, -m.max_rate, m.max_rate)
+}
+
+up type Repeat = | Once | Loop | Bounce
+
+/// Carries a collider's centre along up to 16 points at a steady speed: platforms and conveyors.
+up type Path = {
+    body: i64 = -1,
+    points: [16]v.Vec3 = [v.Vec3 {}; 16],
+    count: i64 = 0,
+    speed: f64 = 1.0,
+    repeat: Repeat = Repeat.Bounce,
+    active: bool = false,
+    travelled: f64 = 0.0,        // distance along the path
+    backward: bool = false,
+}
+
+up fn Path.add(m: *Path, p: v.Vec3) -> bool {
+    if m.count >= 16 { return false }
+    m.points[m.count] = p
+    m.count += 1
+    return true
+}
+
+fn Path.length(m: *Path) -> f64 {
+    var total = 0.0
+    loop i in 1..m.count { total += m.points[i].sub(m.points[i-1]).length() }
+    if m.repeat == Repeat.Loop && m.count > 1 { total += m.points[0].sub(m.points[m.count-1]).length() }
+    return total
+}
+
+/// The point `d` metres along the path.
+up fn Path.at(m: *Path, d: f64) -> v.Vec3 {
+    if m.count == 0 { return v.Vec3 {} }
+    var left = d
+    let n = if m.repeat == Repeat.Loop { m.count } else { m.count - 1 }
+    loop i in 0..n {
+        let a = m.points[i]
+        let b = m.points[(i + 1) % m.count]
+        let seg = b.sub(a).length()
+        if left <= seg || i == n - 1 {
+            if seg < 1e-12 { return b }
+            return a.lerp(b, math.clamp_f64(left/seg, 0.0, 1.0))
+        }
+        left -= seg
+    }
+    return m.points[m.count - 1]
+}
+
+/// Sets this tick's velocity so the collider's centre is at the next point along the path by the
+/// end of the tick. Call before the scene's tick.
+up fn Path.tick(m: *Path, sc: *scene.Scene, dt: f64) {
+    if !m.active || m.body < 0 || m.count < 2 || dt <= 0.0 { return }
+    let total = m.length()
+    var d = m.travelled + (if m.backward { -m.speed } else { m.speed })*dt
+    if m.repeat == Repeat.Loop {
+        loop d >= total { d -= total }
+        loop d < 0.0 { d += total }
+    } else if m.repeat == Repeat.Bounce {
+        if d >= total { d = total - (d - total) m.backward = true }
+        if d <= 0.0 { d = -d m.backward = false }
+    } else {
+        d = math.clamp_f64(d, 0.0, total)
+    }
+    m.travelled = d
+    let b = sc.body(m.body)
+    let centre = b.lo.add(b.hi).scale(0.5)
+    b.velocity = m.at(d).sub(centre).scale(1.0/dt)
+}

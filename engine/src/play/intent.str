@@ -1,0 +1,41 @@
+//! What the player asks for this tick, independent of devices. `from_keys` gives the usual keyboard
+//! mapping; a game (or `kit.input`, with rebinding and gamepads) can fill the same value itself.
+use kit.window.run
+use kit.math.linalg as v
+
+up type Intent = {
+    move_x: f64 = 0.0,     // strafe, -1 left .. 1 right
+    move_z: f64 = 0.0,     // -1 back .. 1 forward
+    rise: f64 = 0.0,       // flying: -1 down .. 1 up
+    turn_x: f64 = 0.0,     // keyboard look, -1 .. 1
+    turn_y: f64 = 0.0,
+    zoom: f64 = 0.0,       // camera distance change, + out .. - in (mouse wheel)
+    /// A move direction in world space, used instead of the axes when `world` is set: for AI,
+    /// scripted movement and replays. Magnitude 0 to 1.
+    world: bool = false,
+    wish: v.Vec3 = v.Vec3 {},
+    jump: bool = false,
+    sprint: bool = false,
+    crouch: bool = false,
+    interact: bool = false,
+}
+
+fn axis(app: *run.App, minus: run.Key, plus: run.Key) -> f64 {
+    var a = 0.0
+    if app.key_down(minus) { a -= 1.0 }
+    if app.key_down(plus) { a += 1.0 }
+    return a
+}
+
+/// WASD to move, arrows to look, Space to jump (and rise), Shift to sprint, C to crouch (and sink),
+/// E to interact.
+up fn from_keys(app: *run.App) -> Intent {
+    var i = Intent {
+        move_x: axis(app, run.A, run.D), move_z: axis(app, run.S, run.W),
+        turn_x: axis(app, run.ARROW_LEFT, run.ARROW_RIGHT), turn_y: axis(app, run.ARROW_DOWN, run.ARROW_UP),
+        jump: app.key_down(run.SPACE), sprint: app.key_down(run.LSHIFT), crouch: app.key_down(run.C),
+        interact: app.key_down(run.E),
+    }
+    i.rise = (if i.jump { 1.0 } else { 0.0 }) - (if i.crouch { 1.0 } else { 0.0 })
+    return i
+}

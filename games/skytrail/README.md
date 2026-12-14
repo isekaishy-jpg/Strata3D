@@ -33,6 +33,8 @@ Fly the center of the plane through the gold ring. The square shows where level,
 ## Settings and renderers
 
 
+The plane is a controller of its own on the engine's `play` layer: it publishes where it is, and a chase camera (a spring arm with a little lag) follows it, drawn between ticks for smooth motion. Finishing the course circles the plane once in a short flyover before settling back behind it.
+
 Settings pauses flight. The panel is a `kit.ui` screen written in XML and CSS ([settings.str](src/settings.str)), and the HUD ([course_hud.str](src/course_hud.str)) is drawn as `kit.ui` commands. Both use real type through the engine's `ui` layer and look the same on either renderer. Choose Software or Vulkan, pick a mouse sensitivity, invert vertical mouse movement or hide the flight marker. Changes take effect immediately and last for this session. Closing the panel resumes a running flight unless the window lost focus.
 
 

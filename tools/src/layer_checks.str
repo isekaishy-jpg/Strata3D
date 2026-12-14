@@ -9,6 +9,7 @@
 //!   ui        core, gpu                  (kit.ui and kit.text rendering: draw lists, labels, Slug)
 //!   render    core, mesh, assets, gpu
 //!   physics   core, mesh, assets        (never gpu or render: physics stays headless)
+//!   play      core, mesh, assets, physics  (characters, cameras and the scene they move through)
 //!   terrain   any layer
 //!
 //! Every engine module lives in a layer folder and imports engine modules by their full path
@@ -23,7 +24,8 @@ fn in_list(name: str, a: str, b: str, c: str, d: str) -> bool {
 }
 
 fn is_layer(name: str) -> bool {
-    return in_list(name, "core", "mesh", "assets", "gpu") || in_list(name, "ui", "render", "physics", "terrain")
+    return in_list(name, "core", "mesh", "assets", "gpu") || in_list(name, "ui", "render", "physics", "terrain") ||
+        sutil.eq(name, "play")
 }
 
 /// May a module in layer `from` import from layer `to`?
@@ -35,6 +37,7 @@ fn allowed(from: str, to: str) -> bool {
     if sutil.eq(from, "ui") { return in_list(to, "core", "gpu", "core", "core") }
     if sutil.eq(from, "render") { return in_list(to, "core", "mesh", "assets", "gpu") }
     if sutil.eq(from, "physics") { return in_list(to, "core", "mesh", "assets", "core") }
+    if sutil.eq(from, "play") { return in_list(to, "core", "mesh", "assets", "physics") }
     return false // core imports no other layer
 }
 
@@ -83,6 +86,13 @@ test "the layer rules accept downward imports and reject upward, unknown and bar
     assert(violation("ui", "use kit.strata3d.gpu.vulkan").len == 0)
     assert(violation("gpu", "use kit.strata3d.ui.outlines").len > 0)
     assert(violation("render", "use kit.strata3d.ui.layer").len > 0)
+    assert(violation("play", "use kit.strata3d.physics.physics as phys").len == 0)
+    assert(violation("play", "use kit.strata3d.render.render").len > 0)
+    assert(violation("play", "use kit.strata3d.assets.world as entities").len == 0)
+    assert(violation("play", "use kit.strata3d.gpu.vulkan").len > 0)
+    assert(violation("render", "use kit.strata3d.play.director").len > 0)
+    assert(violation("physics", "use kit.strata3d.play.scene").len > 0)
+    assert(violation("terrain", "use kit.strata3d.play.character").len == 0)
     assert(violation("core", "use kit.strata3d.mesh.sdf").len > 0)
     assert(violation("mesh", "use kit.strata3d.widgets.button").len > 0)
     assert(violation("mesh", "use geometry").len > 0)

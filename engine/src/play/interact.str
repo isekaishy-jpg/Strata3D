@@ -1,0 +1,126 @@
+//! Interaction: what is in front of the player, carrying and throwing loose objects, and use
+//! buttons (press once, or hold to turn a valve). Carrying uses the scene's rigid world and its
+//! grab spring; every setting is a field, with presets for a light object and a crate.
+use kit.math.linalg as v
+use std.math
+use kit.strata3d.physics.physics as phys
+use kit.strata3d.physics.spatial
+use kit.strata3d.play.follow
+use kit.strata3d.play.scene
+
+/// The nearest thing along a ray from the eye: a loose rigid body or a scene collider.
+up type Focus = {
+    reach: f64 = 5.5,
+    mask: u32 = 0xffffffff,
+    body: i32 = -1,              // rigid body hit, or -1
+    collider: i64 = -1,          // scene collider hit, or -1
+    distance: f64 = 0.0,
+    point: v.Vec3 = v.Vec3 {},
+}
+
+/// Looks from `eye` along `dir`. True when something is within reach.
+up fn Focus.find(f: *Focus, sc: *scene.Scene, eye: v.Vec3, dir: v.Vec3) -> bool {
+    f.body = -1
+    f.collider = -1
+    var best = f.reach
+    let hit = sc.rigid.raycast(spatial.Ray.new(eye, dir), f.reach, f.mask)
+    if hit.body_index >= 0 && hit.distance <= best {
+        best = hit.distance
+        f.body = hit.body_index
+    }
+    let k = sc.raycast(eye, dir, f.reach)
+    if k != null && k.fraction*f.reach < best {
+        best = k.fraction*f.reach
+        f.body = -1
+        f.collider = k.index
+    }
+    f.distance = best
+    f.point = eye.add(dir.normalize().scale(best))
+    return f.body >= 0 || f.collider >= 0
+}
+
+/// Where a carried object sits relative to the view.
+up type Hold = { ahead: f64 = 1.55, side: f64 = 0.67, down: f64 = 0.39 }
+
+/// Carrying one loose rigid body on the rigid world's grab spring.
+up type Carry = {
+    stiffness: f64 = 185.0,
+    damping: f64 = 23.0,
+    max_force: f64 = 390.0,
+    hold: Hold = Hold {},
+    throw_speed: f64 = 11.0,     // impulse along the view, N·s
+    throw_lift: f64 = 2.25,      // and upward
+    spin: v.Vec3 = v.vec3(1.0, 2.0, 0.0),
+    inherit: bool = true,        // a thrown object starts with the thrower's velocity
+    body: i32 = -1,
+}
+
+/// Something light, held to the right and below the view: Tidebreak's power cell.
+up fn light() -> Carry { return Carry {} }
+
+/// A crate held straight ahead, thrown hard.
+up fn crate() -> Carry {
+    return Carry { stiffness: 95.0, damping: 16.0, max_force: 240.0, hold: Hold { ahead: 2.2, side: 0.0, down: 0.0 },
+        throw_speed: 190.0, throw_lift: 35.0, spin: v.Vec3 {}, inherit: false }
+}
+
+/// The hold point for a view at `eye` looking along `yaw` and `pitch`.
+up fn Carry.point(c: *Carry, eye: v.Vec3, yaw: f64, pitch: f64) -> v.Vec3 {
+    let f = follow.forward(yaw, pitch)
+    let side = v.vec3(math.cos(yaw), 0.0, -math.sin(yaw))
+    return eye.add(f.scale(c.hold.ahead)).add(side.scale(c.hold.side)).add(side.cross(f).scale(c.hold.down))
+}
+
+up fn Carry.holding(c: *Carry, sc: *scene.Scene) -> bool {
+    return c.body >= 0 && sc.rigid.grab.is_held(c.body)
+}
+
+/// Picks up rigid body `body`. False if it is not a loose (dynamic) body.
+up fn Carry.pick(c: *Carry, sc: *scene.Scene, body: i32, eye: v.Vec3, yaw: f64, pitch: f64) -> bool {
+    let g = &sc.rigid.grab
+    g.stiffness = c.stiffness
+    g.damping = c.damping
+    g.max_force = c.max_force
+    if !sc.rigid.grab_body(body, c.point(eye, yaw, pitch)) { return false }
+    c.body = body
+    return true
+}
+
+/// Keeps the held object at the hold point. Call each tick before the rigid world steps.
+up fn Carry.tick(c: *Carry, sc: *scene.Scene, eye: v.Vec3, yaw: f64, pitch: f64) {
+    if c.holding(sc) { sc.rigid.grab.target = c.point(eye, yaw, pitch) } else { c.body = -1 }
+}
+
+up fn Carry.drop(c: *Carry, sc: *scene.Scene) {
+    if c.holding(sc) { sc.rigid.release_grab() }
+    c.body = -1
+}
+
+/// Throws the held object along `yaw` and `pitch`; `from` is the thrower's velocity.
+up fn Carry.throw(c: *Carry, sc: *scene.Scene, yaw: f64, pitch: f64, from: v.Vec3) -> bool {
+    if !c.holding(sc) { return false }
+    let id = c.body
+    sc.rigid.release_grab()
+    c.body = -1
+    let b = &sc.rigid.bodies.ptr[id as i64]
+    if c.inherit { b.linear_vel = from }
+    if c.spin.length() > 0.0 { b.angular_vel = c.spin }
+    sc.rigid.apply_impulse(id, follow.forward(yaw, pitch).scale(c.throw_speed).add(v.vec3(0.0, c.throw_lift, 0.0)))
+    return true
+}
+
+/// A use button: one action per press, or progress while held.
+up type Use = { down: bool = false, held_for: f64 = 0.0 }
+
+/// Feed the button's state each tick. True on the tick it goes down.
+up fn Use.pressed(u: *Use, held: bool) -> bool {
+    let edge = held && !u.down
+    u.down = held
+    return edge
+}
+
+/// Feed the button's state each tick; returns how long it has been held (0 once released).
+up fn Use.hold(u: *Use, held: bool, dt: f64) -> f64 {
+    u.held_for = if held { u.held_for + dt } else { 0.0 }
+    return u.held_for
+}

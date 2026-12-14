@@ -1,0 +1,75 @@
+//! Player options: the settings players expect in any first- or third-person game, applied to the
+//! cameras and input. A game keeps one `Options`, shows `options_panel` to edit it, and calls
+//! `camera` (or `player`) after a change and `filter` on each tick's intent.
+use kit.strata3d.play.intent
+use kit.strata3d.play.camera as vcam
+use kit.strata3d.play.setup
+
+up type Options = {
+    fov: f64 = 0.0,              // vertical degrees; 0 keeps each camera's own lens
+    look_speed: i32 = 1,         // 0 slow, 1 medium, 2 fast
+    invert: bool = false,
+    third_person: bool = false,
+    left_shoulder: bool = false,
+    distance: i32 = 1,           // third-person arm: 0 near, 1 middle, 2 far
+    steady: bool = true,         // first-person stabilization on stairs
+    bob: bool = false,
+    shake: i32 = 2,              // 0 off, 1 low, 2 full
+    toggle_sprint: bool = false, // press to start and stop instead of holding
+    toggle_crouch: bool = false,
+    skip_cinematics: bool = false,
+    // Toggle state.
+    sprinting: bool = false,
+    crouched: bool = false,
+    last_sprint: bool = false,
+    last_crouch: bool = false,
+}
+
+up fn Options.sensitivity(o: *Options) -> f64 {
+    return if o.look_speed == 0 { 0.0016 } else if o.look_speed == 2 { 0.0038 } else { 0.0025 }
+}
+
+up fn Options.arm(o: *Options) -> f64 {
+    return if o.distance == 0 { 2.2 } else if o.distance == 2 { 4.8 } else { 3.2 }
+}
+
+up fn Options.shake_intensity(o: *Options) -> f64 {
+    return if o.shake == 0 { 0.0 } else if o.shake == 1 { 0.45 } else { 1.0 }
+}
+
+/// Applies the options to one camera's lens, look, stabilization, effects and arm.
+up fn Options.camera(o: *Options, c: *vcam.VirtualCamera) {
+    c.lens.fov = o.fov
+    c.pov.sensitivity = o.sensitivity()
+    c.pov.invert = o.invert
+    c.attach.stab.config.enabled = o.steady
+    c.effects.bob.enabled = o.bob
+    c.effects.shake.intensity = o.shake_intensity()
+    c.boom.side = if o.left_shoulder { -1.0 } else { 1.0 }
+    let b = &c.boom
+    b.distance = if o.arm() < b.min_distance { b.min_distance } else if o.arm() > b.max_distance { b.max_distance } else { o.arm() }
+}
+
+/// Applies the options to both of a player's cameras, and switches view to match.
+up fn Options.player(o: *Options, p: *setup.Player) {
+    o.camera(&p.first)
+    o.camera(&p.third)
+    if p.outside() != o.third_person { p.toggle() }
+}
+
+/// Turns held sprint and crouch into toggles when the player prefers them. Call on each tick's
+/// intent before driving the character.
+up fn Options.filter(o: *Options, i: intent.Intent) -> intent.Intent {
+    var out = i
+    if o.toggle_sprint {
+        if i.sprint && !o.last_sprint { o.sprinting = !o.sprinting }
+        out.sprint = o.sprinting
+    }
+    if o.toggle_crouch {
+        if i.crouch && !o.last_crouch { o.crouched = !o.crouched }
+        out.crouch = o.crouched
+    }
+    o.last_sprint = i.sprint
+    o.last_crouch = i.crouch
+    return out
+}

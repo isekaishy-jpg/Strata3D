@@ -1,0 +1,212 @@
+//! Chooses which virtual camera is shown, moves between them, and turns the result into the engine's
+//! `Camera` once per frame with the clock's remainder.
+//!
+//! Switch explicitly (`cut`, `blend`, `go`), or set `auto` and the highest-priority enabled camera
+//! is shown, like Cinemachine's brain. A switch by `go` or `auto` uses the blend set for that pair
+//! (`override_blend`) or `default_blend`. A blend moves eye, orientation (the shorter way round) and
+//! field of view from the outgoing camera to the incoming camera's live pose, so it lands exactly
+//! even when the incoming camera moves meanwhile; both keep ticking until it ends.
+//!
+//! Cameras are registered by pointer and must stay where they are (fields of the game's state).
+use kit.math.linalg as v
+use std.math
+use kit.strata3d.core.camera
+use kit.strata3d.play.follow
+use kit.strata3d.play.intent
+use kit.strata3d.play.scene
+use kit.strata3d.play.camera as vcam
+
+up type Ease = | Cut | Linear | Smooth | In | Out
+
+up type Blend = { seconds: f64 = 0.6, ease: Ease = Ease.Smooth }
+
+/// A blend for switches from camera `from` to camera `to` (-1 matches any).
+up type Override = { from: i64 = -1, to: i64 = -1, blend: Blend = Blend {} }
+
+up type Director = {
+    cameras: [8]?*vcam.VirtualCamera = [null; 8],
+    priority: [8]i32 = [0; 8],
+    enabled: [8]bool = [true; 8],
+    count: i64 = 0,
+    live: i64 = -1,
+    auto: bool = false,
+    default_blend: Blend = Blend {},
+    overrides: [8]Override = [Override {}; 8],
+    override_count: i64 = 0,
+    // The blend under way: the outgoing camera, and how far along it is.
+    from: i64 = -1,
+    blend: Blend = Blend {},
+    elapsed: f64 = 0.0,
+    last_dt: f64 = 0.0,
+}
+
+up fn ease(e: Ease, t: f64) -> f64 {
+    let x = math.clamp_f64(t, 0.0, 1.0)
+    if e == Ease.Cut { return 1.0 }
+    if e == Ease.Linear { return x }
+    if e == Ease.In { return x*x }
+    if e == Ease.Out { return 1.0 - (1.0 - x)*(1.0 - x) }
+    return x*x*(3.0 - 2.0*x)
+}
+
+/// `t` of the way from pose `a` to pose `b`.
+up fn mix(a: follow.Pose, b: follow.Pose, t: f64) -> follow.Pose {
+    let fov = follow.fov_for_focal(a.focal) + (follow.fov_for_focal(b.focal) - follow.fov_for_focal(a.focal))*t
+    return follow.Pose { eye: a.eye.lerp(b.eye, t), yaw: a.yaw + follow.turn(a.yaw, b.yaw)*t,
+        pitch: a.pitch + (b.pitch - a.pitch)*t, roll: a.roll + (b.roll - a.roll)*t,
+        focal: if t >= 1.0 { b.focal } else { follow.focal_for_fov(fov) } }
+}
+
+/// Registers a camera with a priority and returns its id. The first one registered goes live.
+up fn Director.add(d: *Director, c: *vcam.VirtualCamera, priority: i32) -> i64 {
+    if d.count >= 8 { return -1 }
+    d.cameras[d.count] = c
+    d.priority[d.count] = priority
+    d.enabled[d.count] = true
+    d.count += 1
+    if d.live < 0 { d.live = d.count - 1 }
+    return d.count - 1
+}
+
+up fn Director.camera(d: *Director, id: i64) -> ?*vcam.VirtualCamera {
+    if id < 0 || id >= d.count { return null }
+    return d.cameras[id]
+}
+
+/// The camera being shown (the incoming one, during a blend).
+up fn Director.current(d: *Director) -> ?*vcam.VirtualCamera { return d.camera(d.live) }
+
+up fn Director.blending(d: *Director) -> bool { return d.from >= 0 }
+
+/// Sets the blend for switches from `from` to `to` (-1 for any).
+up fn Director.override_blend(d: *Director, from: i64, to: i64, b: Blend) {
+    loop i in 0..d.override_count {
+        if d.overrides[i].from == from && d.overrides[i].to == to { d.overrides[i].blend = b return }
+    }
+    if d.override_count >= 8 { return }
+    d.overrides[d.override_count] = Override { from: from, to: to, blend: b }
+    d.override_count += 1
+}
+
+/// The blend a switch from `from` to `to` uses: the most specific override, else the default.
+up fn Director.blend_for(d: *Director, from: i64, to: i64) -> Blend {
+    var best = d.default_blend
+    var score = -1
+    loop i in 0..d.override_count {
+        let o = d.overrides[i]
+        if (o.from == from || o.from < 0) && (o.to == to || o.to < 0) {
+            let s = (if o.from >= 0 { 2 } else { 0 }) + (if o.to >= 0 { 1 } else { 0 })
+            if s > score { score = s best = o.blend }
+        }
+    }
+    return best
+}
+
+/// Shows camera `id` from the next tick, with no interpolation across the switch.
+up fn Director.cut(d: *Director, id: i64) {
+    let c = d.camera(id)
+    if c == null { return }
+    c.cut()
+    d.live = id
+    d.from = -1
+}
+
+/// Moves to camera `id` over `b`. A zero-length or `Cut` blend is a cut.
+up fn Director.blend_to(d: *Director, id: i64, b: Blend) {
+    let c = d.camera(id)
+    if c == null || id == d.live { return }
+    if b.seconds <= 0.0 || b.ease == Ease.Cut || d.current() == null { d.cut(id) return }
+    c.prime()
+    d.from = d.live
+    d.live = id
+    d.blend = b
+    d.elapsed = 0.0
+    d.last_dt = 0.0
+}
+
+/// Moves to camera `id` with the blend set for this pair.
+up fn Director.go(d: *Director, id: i64) { d.blend_to(id, d.blend_for(d.live, id)) }
+
+// The enabled camera with the highest priority; the live one wins ties.
+fn Director.best(d: *Director) -> i64 {
+    var best = d.live
+    var top: i32 = -2147483647
+    if best >= 0 && d.enabled[best] { top = d.priority[best] } else { best = -1 }
+    loop i in 0..d.count {
+        if d.enabled[i] && d.priority[i] > top { top = d.priority[i] best = i }
+    }
+    return best
+}
+
+/// Advances the shown camera (and the outgoing one, during a blend) one fixed tick. Call after the
+/// scene's tick.
+up fn Director.tick(d: *Director, sc: ?*scene.Scene, i: intent.Intent, dt: f64) {
+    if d.auto {
+        let b = d.best()
+        if b >= 0 && b != d.live { d.go(b) }
+    }
+    let c = d.current()
+    if c != null { c.tick(sc, i, dt) }
+    if d.from >= 0 {
+        let f = d.camera(d.from)
+        if f != null { f.tick(sc, intent.Intent {}, dt) }
+        d.elapsed += dt
+        d.last_dt = dt
+        if d.elapsed >= d.blend.seconds { d.from = -1 }
+    }
+}
+
+/// Mouse look for the shown camera.
+up fn Director.mouse(d: *Director, dx: f64, dy: f64) {
+    let c = d.current()
+    if c != null { c.mouse(dx, dy) }
+}
+
+/// Keyboard look for the shown camera, for one tick.
+up fn Director.keys(d: *Director, i: intent.Intent, dt: f64) {
+    let c = d.current()
+    if c != null { c.keys(i.turn_x, i.turn_y, dt) }
+}
+
+/// The pose shown this frame. `frame` is the renderer's `view_frame`: its `alpha` is the clock's
+/// remainder, and `moving` is set while there is motion left to show, so the host redraws.
+up fn Director.pose(d: *Director, frame: *camera.Frame) -> follow.Pose {
+    let c = d.current()
+    if c == null { return follow.Pose {} }
+    var p = c.view(frame.alpha)
+    if c.continuous {
+        let step = c.pose.eye.sub(c.previous.eye)
+        if step.dot(step) > 1e-16 { frame.moving = true }
+    }
+    let f = d.camera(d.from)
+    if f != null {
+        let back = d.last_dt * (1.0 - math.clamp_f64(frame.alpha, 0.0, 1.0))
+        let t = (d.elapsed - back) / d.blend.seconds
+        p = mix(f.view(frame.alpha), p, ease(d.blend.ease, t))
+        frame.moving = true
+    }
+    return p
+}
+
+/// The engine camera for a pose.
+up fn view(p: follow.Pose, near: f64) -> camera.Camera {
+    var c = camera.look_at(p.eye, p.eye.add(follow.forward(p.yaw, p.pitch)), p.focal)
+    c.near = near
+    if p.roll != 0.0 {
+        // Roll the view about its forward axis.
+        let cr = math.cos(p.roll)
+        let sr = math.sin(p.roll)
+        let r = c.right.scale(cr).add(c.vertical.scale(sr))
+        let u = c.vertical.scale(cr).sub(c.right.scale(sr))
+        c.right = r
+        c.vertical = u
+    }
+    return c
+}
+
+/// This frame's engine camera, ready for `Renderer.begin`.
+up fn Director.view(d: *Director, frame: *camera.Frame) -> camera.Camera {
+    let p = d.pose(frame)
+    let c = d.current()
+    return view(p, if c != null { c.lens.near } else { 0.2 })
+}

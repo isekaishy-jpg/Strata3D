@@ -4,6 +4,12 @@
 //! `--route` / `--route-blocked`. Uses 120 Hz fixed-step `kit.physics.pogo.Controller.tick_scene`
 //! against decoupled LOD0 `CollisionNeighborhood`, bounded 512m `ChunkStreamer`, real
 //! `TriMesh` view-raycast editing, non-repeating edge toggles, and focus-loss input clearing.
+use kit.strata3d.play.scene as play_scene
+use kit.strata3d.play.setup
+use kit.strata3d.play.intent
+use kit.strata3d.play.movement
+use kit.strata3d.play.camera as vcam
+use kit.camera.pogo_adapter as pa
 use kit.strata3d.terrain.terrain_gen as tg
 use kit.strata3d.terrain.terrain_world as tw
 use kit.strata3d.terrain.terrain_sim as ts
@@ -42,16 +48,30 @@ up let KEY_W: i64 = 87
 up let KEY_Y: i64 = 89
 up let KEY_Z: i64 = 90
 
+// The Terrain Lab walker's view: the raw eye at 0.65 m (0.35 m crouched) above the body's centre,
+// 0.0028 radians per mouse count, pitch within ±1.42.
+fn terrain_player() -> setup.FirstPerson {
+    var f = setup.FirstPerson { camera: vcam.first_person_raw() }
+    f.character.eyes = pa.EyeOffsets { stand_offset: 0.65, crouch_offset: 0.35 }
+    f.camera.pov.sensitivity = 0.0028
+    f.camera.pov.min_pitch = -1.42
+    f.camera.pov.max_pitch = 1.42
+    f.camera.pov.set(0.72, -0.10)
+    return f
+}
+
 up type TerrainSession = {
     alloc: mem.Allocator,
     world: ts.TerrainWorld,
     collision: ts.CollisionNeighborhood,
     streamer: ts.ChunkStreamer,
-    ctrl: pogo.Controller,
     scatter: vec.Vec[tw.ScatterItem],
+    // The walker and its view: a play character in a scene whose mesh is the collision
+    // neighbourhood, a raw first-person camera, and the director that interpolates it.
+    player: setup.FirstPerson = terrain_player(),
+    sc: play_scene.Scene = play_scene.Scene.new(),
     spawn_xz: v.Vec3 = v.Vec3 { x: -34.0, y: 4.5, z: -20.0 },
-    yaw: f64 = 0.72,
-    pitch: f64 = -0.10,
+    // Editor flight: a detached view moved at render frequency, not a camera on the tick.
     fly_pos: v.Vec3 = v.Vec3 { x: -34.0, y: 7.2, z: -20.0 },
     // Held movement state
     held_w: bool = false,
@@ -74,7 +94,6 @@ up type TerrainSession = {
     viewport_h: i32 = 720,
     // Fixed-step accumulator & telemetry
     timer: clock.Clock = clock.Clock {},
-    view_motion: camera.Motion = camera.Motion {},
     sim_ticks: i64 = 0,
     jump_count: i64 = 0,
     land_count: i64 = 0,
@@ -98,6 +117,7 @@ up fn TerrainSession.destroy(s: *TerrainSession) {
     s.exec_step = null
     s.exec_teardown = null
     s.exec_ctx = null
+    s.sc.free()
     s.collision.destroy()
     let pool = s.world.pool
     s.world.pool = null
@@ -116,30 +136,23 @@ up fn TerrainSession.clear_inputs(s: *TerrainSession) {
     s.held_crouch = false
 }
 
-up fn TerrainSession.forward_vec(s: *TerrainSession) -> v.Vec3 {
-    let cp = math.cos(s.pitch)
-    return v.vec3(math.sin(s.yaw) * cp, math.sin(s.pitch), math.cos(s.yaw) * cp).normalize()
-}
+up fn TerrainSession.forward_vec(s: *TerrainSession) -> v.Vec3 { return s.player.camera.pov.forward().normalize() }
 
-up fn TerrainSession.flat_forward(s: *TerrainSession) -> v.Vec3 {
-    return v.vec3(math.sin(s.yaw), 0.0, math.cos(s.yaw))
-}
+up fn TerrainSession.flat_forward(s: *TerrainSession) -> v.Vec3 { return s.player.camera.pov.flat_forward() }
 
-up fn TerrainSession.flat_right(s: *TerrainSession) -> v.Vec3 {
-    return v.vec3(math.cos(s.yaw), 0.0, -math.sin(s.yaw))
-}
+up fn TerrainSession.flat_right(s: *TerrainSession) -> v.Vec3 { return s.player.camera.pov.right() }
 
 fn TerrainSession.tick_eye(s: *TerrainSession) -> v.Vec3 {
     if s.free_flight { return s.fly_pos }
-    let eye_h = if s.ctrl.crouching { 0.35 } else { 0.65 }
-    return s.ctrl.center.add(v.vec3(0.0, eye_h, 0.0))
+    return s.player.character.eye()
 }
 
 // Interpolate only the view and its picking ray. The controller and streaming
 // use the latest fixed tick, and mouse rotation stays at render frequency.
 up fn TerrainSession.cam_eye(s: *TerrainSession) -> v.Vec3 {
     if s.free_flight { return s.fly_pos }
-    return s.view_motion.sample(s.tick_eye(), s.timer.fraction())
+    var frame = camera.Frame { alpha: s.timer.fraction() }
+    return s.player.view(&frame).eye
 }
 
 up fn TerrainSession.cam_target(s: *TerrainSession) -> v.Vec3 {
@@ -147,7 +160,7 @@ up fn TerrainSession.cam_target(s: *TerrainSession) -> v.Vec3 {
 }
 
 up fn TerrainSession.feet_pos(s: *TerrainSession) -> v.Vec3 {
-    return v.vec3(s.ctrl.center.x, s.ctrl.center.y - 0.90, s.ctrl.center.z)
+    return v.vec3(s.player.character.walk.center.x, s.player.character.walk.center.y - 0.90, s.player.character.walk.center.z)
 }
 
 /// Spawns the player from a validated grounded surface with overhead clearance!
@@ -155,17 +168,18 @@ up fn TerrainSession.respawn_validated(s: *TerrainSession) {
     _ = s.collision.sync(&s.world, s.spawn_xz)
     let hit = s.collision.trimesh.down(v.vec3(s.spawn_xz.x, s.spawn_xz.y + 20.0, s.spawn_xz.z), 45.0, 1)
     let floor_y = if hit != null { (s.spawn_xz.y + 20.0) - hit.fraction * 45.0 } else { s.spawn_xz.y }
-    s.ctrl = pogo.Controller {
+    let walk = &s.player.character.walk
+    walk.* = pogo.Controller {
         tuning: pogo.Tuning {},
         center: v.vec3(s.spawn_xz.x, floor_y + 1.05, s.spawn_xz.z),
     }
     var empty_b = [pw.box(v.vec3(1000.0, 1000.0, 1000.0), v.vec3(1001.0, 1001.0, 1001.0))]
     loop _ in 0..45 {
-        s.ctrl.tick_scene(empty_b[0..0], null, &s.collision.trimesh, pogo.Input {}, 1.0 / 120.0)
+        walk.tick_scene(empty_b[0..0], null, &s.collision.trimesh, pogo.Input {}, 1.0 / 120.0)
     }
-    s.was_grounded = s.ctrl.grounded
-    s.fly_pos = s.ctrl.center.add(v.vec3(0.0, 0.65, 0.0))
-    s.view_motion.cut()
+    s.was_grounded = walk.grounded
+    s.fly_pos = walk.center.add(v.vec3(0.0, 0.65, 0.0))
+    s.player.character.cut()
     s.timer = clock.Clock {}
     s.clear_inputs()
 }
@@ -193,7 +207,6 @@ up fn TerrainSession.init_with(alloc: mem.Allocator, inland: bool, mode: js.Exec
             max_builds_per_frame: 121, // preload entire horizon on startup before switching to 4ms budget
             max_frame_build_us: 0,
         },
-        ctrl: pogo.Controller { tuning: pogo.Tuning {}, center: sp_xz.add(v.vec3(0.0, 3.0, 0.0)) },
         scatter: sc,
         spawn_xz: sp_xz,
         inland_mode: inland,
@@ -209,6 +222,7 @@ up fn TerrainSession.init_with(alloc: mem.Allocator, inland: bool, mode: js.Exec
     // Switch to smooth 4ms/frame runtime budget
     sess.streamer.max_builds_per_frame = 4
     sess.streamer.max_frame_build_us = 4000
+    sess.player.setup(sp_xz.add(v.vec3(0.0, 3.0, 0.0)), 0.72, -0.10, movement.legacy())
     sess.respawn_validated()
     return sess
 }
@@ -234,11 +248,12 @@ up fn TerrainSession.try_raycast_edit(s: *TerrainSession, kind: ts.EditKind, rad
     s.last_edit = res
     if res.applied {
         s.edit_count += 1
-        _ = s.collision.sync(&s.world, s.ctrl.center)
+        _ = s.collision.sync(&s.world, s.player.character.walk.center)
         if kind == ts.EditKind.AddSphere {
-            let before = s.ctrl.center
-            s.ctrl.center = s.world.unembed_player(s.ctrl.center)
-            if s.ctrl.center.sub(before).length() > 0.0 { s.view_motion.cut() }
+            let walk = &s.player.character.walk
+            let before = walk.center
+            walk.center = s.world.unembed_player(walk.center)
+            if walk.center.sub(before).length() > 0.0 { s.player.character.cut() }
         }
     }
     return res
@@ -246,9 +261,7 @@ up fn TerrainSession.try_raycast_edit(s: *TerrainSession, kind: ts.EditKind, rad
 
 up fn TerrainSession.on_mouse_delta(s: *TerrainSession, dx: f64, dy: f64) {
     if !s.focused || !s.mouse_captured { return }
-    let sens = 0.0028
-    s.yaw += dx * sens
-    s.pitch = math.clamp_f64(s.pitch - dy * sens, -1.42, 1.42)
+    s.player.mouse(dx, dy)
 }
 
 up fn TerrainSession.on_mouse_click(s: *TerrainSession) {
@@ -294,7 +307,7 @@ up fn TerrainSession.on_key(s: *TerrainSession, key: i64, down: bool, repeat: bo
     if key == KEY_F {
         if !s.free_flight { s.fly_pos = s.cam_eye() }
         s.free_flight = !s.free_flight
-        s.view_motion.cut()
+        s.player.camera.cut()
         return
     }
     if key == KEY_R { s.respawn_validated(); return }
@@ -303,11 +316,11 @@ up fn TerrainSession.on_key(s: *TerrainSession, key: i64, down: bool, repeat: bo
     if key == KEY_B { _ = s.try_raycast_edit(ts.EditKind.Flatten, 3.5, tg.MAT_PATH, gpu); return }
     if key == KEY_P { _ = s.try_raycast_edit(ts.EditKind.PaintMaterial, 3.0, tg.MAT_RUST_STEEL, gpu); return }
     if key == KEY_Z {
-        if s.world.undo(gpu) { _ = s.collision.sync(&s.world, s.ctrl.center) }
+        if s.world.undo(gpu) { _ = s.collision.sync(&s.world, s.player.character.walk.center) }
         return
     }
     if key == KEY_Y {
-        if s.world.redo(gpu) { _ = s.collision.sync(&s.world, s.ctrl.center) }
+        if s.world.redo(gpu) { _ = s.collision.sync(&s.world, s.player.character.walk.center) }
         return
     }
 }
@@ -338,24 +351,19 @@ up fn TerrainSession.step(s: *TerrainSession, dt_in: f64, gpu: ?*vulkan.Gpu) -> 
         s.fly_pos = s.fly_pos.add(wish.scale(spd * dt))
     }
 
-    var empty_b = [pw.box(v.vec3(1000.0, 1000.0, 1000.0), v.vec3(1001.0, 1001.0, 1001.0))]
     loop _ in 0..steps {
         s.sim_ticks += 1
 
         if !s.free_flight {
-            s.view_motion.capture(s.tick_eye())
-            _ = s.collision.sync(&s.world, s.ctrl.center)
-            let inp = pogo.Input {
-                wish: wish,
-                jump: s.held_jump,
-                sprint: s.held_sprint,
-                crouch: s.held_crouch,
-            }
-            let prev_g = s.ctrl.grounded
-            s.ctrl.tick_scene(empty_b[0..0], null, &s.collision.trimesh, inp, fixed)
-            if prev_g && !s.ctrl.grounded && s.held_jump { s.jump_count += 1 }
-            if !prev_g && s.ctrl.grounded { s.land_count += 1 }
-            s.was_grounded = s.ctrl.grounded
+            let walk = &s.player.character.walk
+            _ = s.collision.sync(&s.world, walk.center)
+            s.sc.mesh = &s.collision.trimesh
+            let inp = intent.Intent { world: true, wish: wish, jump: s.held_jump, sprint: s.held_sprint, crouch: s.held_crouch }
+            let prev_g = walk.grounded
+            s.player.tick(&s.sc, inp, fixed)
+            if prev_g && !walk.grounded && s.held_jump { s.jump_count += 1 }
+            if !prev_g && walk.grounded { s.land_count += 1 }
+            s.was_grounded = walk.grounded
         }
     }
 
@@ -449,7 +457,7 @@ up fn run_strict_route(
     }
     // 1. Explicit spawn validation at waypoint 0
     let sp0 = checkpoints[0]
-    if !checkpoint_satisfied(s.feet_pos(), s.ctrl.grounded, sp0) {
+    if !checkpoint_satisfied(s.feet_pos(), s.player.character.walk.grounded, sp0) {
         rep.reason = RouteFailReason.BadSpawn
         return rep
     }
@@ -461,18 +469,18 @@ up fn run_strict_route(
     var wp: i64 = 1
     var stall_ticks: i64 = 0
     var best_d_to_wp = 1e9
-    var prev = s.ctrl.center
+    var prev = s.player.character.walk.center
     var empty_b = [pw.box(v.vec3(1000.0, 1000.0, 1000.0), v.vec3(1001.0, 1001.0, 1001.0))]
     let dt = 1.0 / 120.0
 
     loop tick in 1..(max_ticks + 1) {
         rep.total_ticks = tick
-        _ = s.collision.sync(&s.world, s.ctrl.center)
+        _ = s.collision.sync(&s.world, s.player.character.walk.center)
 
         var inp = pogo.Input {}
         if wp < checkpoints.len {
             let tgt = checkpoints[wp].target
-            let d = v.vec3(tgt.x - s.ctrl.center.x, 0.0, tgt.z - s.ctrl.center.z)
+            let d = v.vec3(tgt.x - s.player.character.walk.center.x, 0.0, tgt.z - s.player.character.walk.center.z)
             let dl = d.length()
             if dl > 0.15 {
                 inp.wish = d.scale(1.0 / dl)
@@ -486,18 +494,18 @@ up fn run_strict_route(
             }
         }
 
-        s.ctrl.tick_scene(empty_b[0..0], null, &s.collision.trimesh, inp, dt)
-        if s.ctrl.grounded { rep.grounded_ticks += 1 }
-        rep.travel_m += s.ctrl.center.sub(prev).length()
-        prev = s.ctrl.center
+        s.player.character.walk.tick_scene(empty_b[0..0], null, &s.collision.trimesh, inp, dt)
+        if s.player.character.walk.grounded { rep.grounded_ticks += 1 }
+        rep.travel_m += s.player.character.walk.center.sub(prev).length()
+        prev = s.player.character.walk.center
         let feet = s.feet_pos()
         rep.final_feet = feet
 
         // Measure grounded distance error against actual triangles
-        if s.ctrl.grounded {
-            let h = s.collision.trimesh.down(s.ctrl.center, 2.5, 1)
+        if s.player.character.walk.grounded {
+            let h = s.collision.trimesh.down(s.player.character.walk.center, 2.5, 1)
             if h != null {
-                let tri_y = s.ctrl.center.y - h.fraction * 2.5
+                let tri_y = s.player.character.walk.center.y - h.fraction * 2.5
                 let err_y = math.abs_f64(feet.y - tri_y)
                 if err_y > rep.max_tri_error_m { rep.max_tri_error_m = err_y }
             }
@@ -512,7 +520,7 @@ up fn run_strict_route(
             let cp = checkpoints[wp]
             let dx = feet.x - cp.target.x; let dz = feet.z - cp.target.z
             let d_xz = math.sqrt(dx * dx + dz * dz)
-            if checkpoint_satisfied(feet, s.ctrl.grounded, cp) {
+            if checkpoint_satisfied(feet, s.player.character.walk.grounded, cp) {
                 if out_visits != null {
                     out_visits.push(RouteVisit { wp_id: cp.id, feet: feet, tick: tick, layer: cp.layer, world_rev: s.world.world_rev })
                 }
@@ -522,7 +530,7 @@ up fn run_strict_route(
                 wp += 1
                 stall_ticks = 0
                 best_d_to_wp = 1e9
-            } else if d_xz <= cp.tol_xz && s.ctrl.grounded && math.abs_f64(feet.y - cp.target.y) > cp.tol_y && stall_ticks > 240 {
+            } else if d_xz <= cp.tol_xz && s.player.character.walk.grounded && math.abs_f64(feet.y - cp.target.y) > cp.tol_y && stall_ticks > 240 {
                 // Reached right XZ but on the WRONG vertical layer!
                 rep.reason = RouteFailReason.WrongLayer
                 return rep
@@ -532,7 +540,7 @@ up fn run_strict_route(
             }
         } else {
             // Reached final checkpoint: require grounded dwell!
-            if s.ctrl.grounded {
+            if s.player.character.walk.grounded {
                 rep.dwell_ticks += 1
                 if rep.dwell_ticks >= dwell_required {
                     rep.passed = true

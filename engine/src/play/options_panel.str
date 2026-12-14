@@ -1,0 +1,170 @@
+//! A ready-made `kit.ui` panel for `Options`: one row per option, a button that cycles its value,
+//! and Done. It lays itself out on input (so it works before the first frame), owns its hover and
+//! focus, and paints into the game's label context, atlas and draw list on either renderer.
+use kit.ui.runtime
+use kit.ui.input
+use kit.ui.layout
+use kit.ui.template
+use kit.ui.window_adapter
+use kit.ui.draw as ui
+use kit.ui.controls as ctl
+use kit.text.label
+use kit.text.atlas
+use kit.window.run
+use std.mem
+use std.str as strings
+use kit.strata3d.play.options
+
+up let WIDTH: i32 = 400
+up let HEIGHT: i32 = 440
+
+let XML = r#"<Column class="panel">
+    <Panel class="accent"/>
+    <Column class="body">
+        <Label class="title" text="Player options"/>
+        <Row class="row"><Label class="name" text="Field of view"/><Button id="fov" class="value" action="fov"><Label class="cap" text="{fov}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Look speed"/><Button id="look" class="value" action="look"><Label class="cap" text="{look}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Invert look"/><Button id="invert" class="value" action="invert"><Label class="cap" text="{invert}"/></Button></Row>
+        <Row class="row"><Label class="name" text="View"/><Button id="view" class="value" action="view"><Label class="cap" text="{view}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Shoulder"/><Button id="shoulder" class="value" action="shoulder"><Label class="cap" text="{shoulder}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Camera distance"/><Button id="distance" class="value" action="distance"><Label class="cap" text="{distance}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Steady on stairs"/><Button id="steady" class="value" action="steady"><Label class="cap" text="{steady}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Head bob"/><Button id="bob" class="value" action="bob"><Label class="cap" text="{bob}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Camera shake"/><Button id="shake" class="value" action="shake"><Label class="cap" text="{shake}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Sprint"/><Button id="sprint" class="value" action="sprint"><Label class="cap" text="{sprint}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Crouch"/><Button id="crouch" class="value" action="crouch"><Label class="cap" text="{crouch}"/></Button></Row>
+        <Row class="row"><Label class="name" text="Cinematics"/><Button id="cine" class="value" action="cine"><Label class="cap" text="{cine}"/></Button></Row>
+        <Row class="foot"><Button id="done" class="done" action="done"><Label class="cap" text="Done"/></Button></Row>
+    </Column>
+</Column>"#
+
+let CSS = r#"
+.panel { display: flex; flex-direction: column; width: 400px; height: 440px; background: #16222e; }
+.accent { width: 400px; height: 4px; flex-shrink: 0; background: #6de4c7; }
+.body { display: flex; flex-direction: column; padding: 14px; gap: 2px; }
+.title { height: 32px; color: #f4f7ef; font-size: 20px; font-weight: 700; }
+.row { display: flex; flex-direction: row; align-items: center; gap: 8px; height: 26px; }
+.name { width: 200px; color: #c9d8de; font-size: 14px; }
+Button { display: flex; flex-direction: row; align-items: center; justify-content: center; height: 24px;
+         background: #233646; color: #e9f2f1; font-size: 14px; font-weight: 600; }
+.value { width: 164px; }
+.foot { display: flex; flex-direction: row; justify-content: end; height: 36px; align-items: end; }
+.done { width: 110px; height: 28px; background: #6de4c7; color: #0c202c; font-weight: 700; }
+Button:focus { background: #2e4659; }
+Button:hover { background: #38566c; }
+.done:focus { background: #6de4c7; }
+.done:hover { background: #9af0dc; }
+"#
+
+up type Panel = {
+    open: bool = false,
+    session: runtime.Session = runtime.Session.new(&mem.heap, 9),
+    data: template.DataStore = template.DataStore.new(&mem.heap),
+    // How the last layout maps the game's input coordinates to the session's pixels.
+    scale: f64 = 1.0,
+    x0: i32 = 0,
+    y0: i32 = 0,
+    ready: bool = false,
+}
+
+up fn Panel.free(p: *Panel) { p.session.free() p.data.free() }
+
+fn Panel.sync(p: *Panel, o: *options.Options) -> bool {
+    let d = &p.data
+    d.set_str("fov", if o.fov == 0.0 { "Game default" } else if o.fov == 70.0 { "70°" } else if o.fov == 85.0 { "85°" } else { "100°" })
+    d.set_str("look", if o.look_speed == 0 { "Slow" } else if o.look_speed == 2 { "Fast" } else { "Medium" })
+    d.set_str("invert", if o.invert { "On" } else { "Off" })
+    d.set_str("view", if o.third_person { "Third person" } else { "First person" })
+    d.set_str("shoulder", if o.left_shoulder { "Left" } else { "Right" })
+    d.set_str("distance", if o.distance == 0 { "Near" } else if o.distance == 2 { "Far" } else { "Middle" })
+    d.set_str("steady", if o.steady { "On" } else { "Off" })
+    d.set_str("bob", if o.bob { "On" } else { "Off" })
+    d.set_str("shake", if o.shake == 0 { "Off" } else if o.shake == 1 { "Low" } else { "Full" })
+    d.set_str("sprint", if o.toggle_sprint { "Toggle" } else { "Hold" })
+    d.set_str("crouch", if o.toggle_crouch { "Toggle" } else { "Hold" })
+    d.set_str("cine", if o.skip_cinematics { "Skip" } else { "Play" })
+    if !p.session.loaded {
+        p.session.load(XML, CSS, template.HostResolver {}, d) catch { return false }
+    }
+    p.session.sync_data(d)
+    return true
+}
+
+/// Lays the panel out centred in the area `left`, `top`, `width`, `height` (layer units) of a
+/// `w_px` by `h_px` target at `scale` pixels per unit. Input then uses the same mapping.
+up fn Panel.arrange(p: *Panel, lctx: *label.Context, o: *options.Options, w_px: i32, h_px: i32, scale: f64,
+        left: i32, top: i32, width: i32, height: i32) -> bool {
+    if !p.sync(o) { return false }
+    p.scale = scale
+    p.x0 = left
+    p.y0 = top
+    let x = (left + (width - WIDTH)/2) as f64
+    let y = (top + (height - HEIGHT)/2) as f64
+    let right = w_px as f64/scale - x - WIDTH as f64
+    let bottom = h_px as f64/scale - y - HEIGHT as f64
+    p.session.set_viewport(w_px, h_px, scale, layout.Edges { left: if x > 0.0 { x } else { 0.0 }, top: if y > 0.0 { y } else { 0.0 },
+        right: if right > 0.0 { right } else { 0.0 }, bottom: if bottom > 0.0 { bottom } else { 0.0 } })
+    p.ready = p.session.prepare_layout(lctx)
+    return p.ready
+}
+
+up fn Panel.show(p: *Panel) {
+    p.open = true
+    p.session.dispatch(input.InputEvent { kind: input.InputKind.FocusLost })
+}
+
+fn Panel.pixel(p: *Panel, v: i64, origin: i32) -> i64 { return ((v + origin as i64) as f64 * p.scale) as i64 }
+
+/// Routes a window event (in the coordinates the panel was arranged against, relative to `left`
+/// and `top`) and applies what it activates to `o`. True when an option changed; `open` turns false
+/// on Done or Escape.
+up fn Panel.route(p: *Panel, o: *options.Options, ev: run.Event) -> bool {
+    if !p.open || !p.ready { return false }
+    var mapped = ev
+    match ev.kind {
+        run.EventKind.MouseMoved(x, y) => { mapped.kind = run.EventKind.MouseMoved(p.pixel(x, p.x0), p.pixel(y, p.y0)) }
+        run.EventKind.MouseDown(b, x, y) => { mapped.kind = run.EventKind.MouseDown(b, p.pixel(x, p.x0), p.pixel(y, p.y0)) }
+        run.EventKind.MouseUp(b, x, y) => { mapped.kind = run.EventKind.MouseUp(b, p.pixel(x, p.x0), p.pixel(y, p.y0)) }
+        _ => {}
+    }
+    let e = window_adapter.from_window_event(mapped, 0, 0)
+    if e == null || e.button != 0 { return false }
+    if e.kind == input.InputKind.Cancel { p.open = false return false }
+    p.session.dispatch(e)
+    let events = p.session.actions()
+    if events.len == 0 { return false }
+    let name = events[0].action
+    p.session.clear_actions()
+    if strings.eq(name, "done") { p.open = false return false }
+    if strings.eq(name, "fov") { o.fov = if o.fov == 0.0 { 70.0 } else if o.fov == 70.0 { 85.0 } else if o.fov == 85.0 { 100.0 } else { 0.0 } }
+    if strings.eq(name, "look") { o.look_speed = (o.look_speed + 1) % 3 }
+    if strings.eq(name, "invert") { o.invert = !o.invert }
+    if strings.eq(name, "view") { o.third_person = !o.third_person }
+    if strings.eq(name, "shoulder") { o.left_shoulder = !o.left_shoulder }
+    if strings.eq(name, "distance") { o.distance = (o.distance + 1) % 3 }
+    if strings.eq(name, "steady") { o.steady = !o.steady }
+    if strings.eq(name, "bob") { o.bob = !o.bob }
+    if strings.eq(name, "shake") { o.shake = (o.shake + 1) % 3 }
+    if strings.eq(name, "sprint") { o.toggle_sprint = !o.toggle_sprint o.sprinting = false }
+    if strings.eq(name, "crouch") { o.toggle_crouch = !o.toggle_crouch o.crouched = false }
+    if strings.eq(name, "cine") { o.skip_cinematics = !o.skip_cinematics }
+    return true
+}
+
+/// The centre of a control in the coordinates the panel was arranged against.
+up fn Panel.center(p: *Panel, id: str) -> [2]i32 {
+    let want = runtime.hash_widget_id(id, 0)
+    let items = &p.session.router.items
+    loop i in 0..items.len {
+        let item = &items.ptr[i]
+        if item.id != want { continue }
+        let b = item.bounds_px
+        return [((b.left + b.right) as f64 / 2.0 / p.scale) as i32 - p.x0, ((b.top + b.bottom) as f64 / 2.0 / p.scale) as i32 - p.y0]
+    }
+    return [-1, -1]
+}
+
+/// Paints the panel into the game's draw list. Call after `arrange`.
+up fn Panel.paint(p: *Panel, lctx: *label.Context, pages: *atlas.Atlas, list: *ui.DrawList) {
+    p.session.paint(lctx, pages, list)
+}

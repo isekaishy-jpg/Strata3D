@@ -140,12 +140,12 @@ fn ring(r: *render.Renderer, center: v.Vec3, current: bool) {
     }
 }
 
-fn plane(r: *render.Renderer, g: *flight.Flight) {
+fn plane(r: *render.Renderer, g: *flight.Flight, at: v.Vec3) {
     let bank = -g.vx * 0.055
     let pitch = g.vy * 0.028
     let right = v.vec3(math.cos(bank), math.sin(bank), 0.0)
     let forward = v.vec3(0.0, math.sin(pitch), math.cos(pitch))
-    var t = render.Transform { position: g.pos, right: right, forward: forward, vertical: forward.cross(right) }
+    var t = render.Transform { position: at, right: right, forward: forward, vertical: forward.cross(right) }
     // Nose, shoulders, tail, wingtips, spine, fin and horizontal stabilizers.
     let points: [12]v.Vec3 = [
         v.vec3(0.0,0.0,2.5), v.vec3(-0.44,0.0,0.1), v.vec3(0.44,0.0,0.1),
@@ -170,11 +170,11 @@ fn plane(r: *render.Renderer, g: *flight.Flight) {
     }
 }
 
-up fn draw(r: *render.Renderer, g: *flight.Flight, marker: bool) {
-    let eye = g.pos.add(v.vec3(0.0, 2.45, -8.5))
-    let target = eye.add(v.vec3(0.0, -0.14, 1.0))
-    r.begin(render.look_at(eye, target, 0.86), 0)
-    sky(&r.canvas, g.pos.z)
+/// The scene from `view`, with the plane drawn at `at`.
+up fn draw_from(r: *render.Renderer, g: *flight.Flight, marker: bool, view: render.Camera, at: v.Vec3) {
+    let eye = view.eye
+    r.begin(view, 0)
+    sky(&r.canvas, at.z)
     valley(r)
     loop i in 0..flight.TOTAL {
         let center = flight.gate(i)
@@ -182,7 +182,7 @@ up fn draw(r: *render.Renderer, g: *flight.Flight, marker: bool) {
             ring(r, center, i == g.passed)
         }
     }
-    plane(r, g)
+    plane(r, g, at)
     r.finish()
     if marker && g.active && !g.finished() {
         // Show where a straight flight would cross the next ring's plane.
@@ -200,4 +200,11 @@ up fn draw(r: *render.Renderer, g: *flight.Flight, marker: bool) {
             r.canvas.fill_rect(x - 2, y - 2, x + 3, y + 3, color)
         }
     }
+}
+
+/// The classic fixed chase view, at the plane's tick position.
+up fn draw(r: *render.Renderer, g: *flight.Flight, marker: bool) {
+    let eye = g.pos.add(v.vec3(0.0, 2.45, -8.5))
+    let target = eye.add(v.vec3(0.0, -0.14, 1.0))
+    draw_from(r, g, marker, render.look_at(eye, target, 0.86), g.pos)
 }

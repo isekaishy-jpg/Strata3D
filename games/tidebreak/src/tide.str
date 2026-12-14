@@ -32,6 +32,7 @@ up fn open(a: *tide_audio.Sound,ctx: *dev.Context) -> ?*dev.Device {
 
 up fn main() -> i64 {
     var g = tide_game.Game { s:level.start(),assets:art.create() }
+    g.s.play_intro()
     defer g.s.destroy()
     defer g.assets.destroy()
     defer g.overlay.free()

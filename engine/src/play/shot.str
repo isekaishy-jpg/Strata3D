@@ -1,0 +1,277 @@
+//! Cinematics. A `Shot` is one timed camera move: a smooth path through up to 12 points (Catmull-Rom,
+//! travelled at even speed), an aim, lens and roll keys, and an ease. A `Sequence` plays shots in
+//! order, flowing from one to the next or cutting. A `Cinematic` is a camera that plays a sequence
+//! and then lands in another camera (the player's, say) with a blend that finishes exactly on it.
+//!
+//! A sequence is a camera body and aim (`place` and `aim`), so it runs inside an ordinary virtual
+//! camera: everything else (interpolation, effects, the director) works with it unchanged.
+use kit.math.linalg as v
+use std.math
+use kit.strata3d.mesh.spline
+use kit.strata3d.play.follow
+use kit.strata3d.play.camera as vcam
+use kit.strata3d.play.director
+
+let SAMPLES: i64 = 96
+
+up type Aim = | Along | At | Keyed
+
+up type Shot = {
+    points: [12]v.Vec3 = [v.Vec3 {}; 12],
+    count: i64 = 0,
+    seconds: f64 = 3.0,
+    ease: director.Ease = director.Ease.Smooth,
+    cut: bool = false,           // cut into this shot instead of flowing from the last
+    aim: Aim = Aim.At,
+    at: v.Vec3 = v.Vec3 {},      // At: looks at `at`, moving to `at_end` over the shot
+    at_end: v.Vec3 = v.Vec3 {},
+    ahead: f64 = 3.0,            // Along: metres ahead on the path to look at
+    yaw: f64 = 0.0,              // Keyed: from these angles ...
+    pitch: f64 = 0.0,
+    yaw_end: f64 = 0.0,          // ... to these
+    pitch_end: f64 = 0.0,
+    fov: f64 = 0.0,              // degrees of field of view, from `fov` to `fov_end`; 0 keeps the lens
+    fov_end: f64 = 0.0,
+    roll: f64 = 0.0,             // radians of bank, from `roll` to `roll_end`
+    roll_end: f64 = 0.0,
+    // The path sampled at even parameter steps, and the distance to each sample.
+    samples: [96]v.Vec3 = [v.Vec3 {}; 96],
+    lengths: [96]f64 = [0.0; 96],
+}
+
+// Catmull-Rom through the points with the ends repeated, sampled once when the shot is added.
+fn Shot.build(s: *Shot) {
+    let segs = s.count - 1
+    loop i in 0..SAMPLES {
+        let u = i as f64 / (SAMPLES - 1) as f64 * segs as f64
+        var k = u as i64
+        if k >= segs { k = segs - 1 }
+        let t = u - k as f64
+        let p0 = s.points[if k > 0 { k - 1 } else { 0 }]
+        let p1 = s.points[k]
+        let p2 = s.points[k + 1]
+        let p3 = s.points[if k + 2 < s.count { k + 2 } else { s.count - 1 }]
+        s.samples[i] = spline.catmull_rom_point(p0, p1, p2, p3, t)
+        s.lengths[i] = if i == 0 { 0.0 } else { s.lengths[i-1] + s.samples[i].sub(s.samples[i-1]).length() }
+    }
+}
+
+up fn Shot.length(s: *Shot) -> f64 { return s.lengths[SAMPLES - 1] }
+
+/// The point `d` metres along the path.
+up fn Shot.at_distance(s: *Shot, d: f64) -> v.Vec3 {
+    if d <= 0.0 { return s.samples[0] }
+    var i: i64 = 1
+    loop i < SAMPLES - 1 && s.lengths[i] < d { i += 1 }
+    let a = s.lengths[i-1]
+    let b = s.lengths[i]
+    let t = if b > a { math.clamp_f64((d - a)/(b - a), 0.0, 1.0) } else { 1.0 }
+    return s.samples[i-1].lerp(s.samples[i], t)
+}
+
+/// The pose `time` seconds into the shot.
+up fn Shot.pose(s: *Shot, time: f64, lens: f64) -> follow.Pose {
+    let x = director.ease(s.ease, if s.seconds > 0.0 { time/s.seconds } else { 1.0 })
+    let total = s.length()
+    let d = x*total
+    var p = follow.Pose { eye: s.at_distance(d), focal: lens }
+    if s.aim == Aim.At {
+        let ang = follow.angles(s.at.lerp(s.at_end, x).sub(p.eye))
+        p.yaw = ang[0]
+        p.pitch = ang[1]
+    } else if s.aim == Aim.Along {
+        var ahead = s.at_distance(d + s.ahead).sub(p.eye)
+        if ahead.length() < 1e-6 { ahead = p.eye.sub(s.at_distance(d - 0.05)) }
+        let ang = follow.angles(ahead)
+        p.yaw = ang[0]
+        p.pitch = ang[1]
+    } else {
+        p.yaw = s.yaw + follow.turn(s.yaw, s.yaw_end)*x
+        p.pitch = s.pitch + (s.pitch_end - s.pitch)*x
+    }
+    if s.fov > 0.0 {
+        let end = if s.fov_end > 0.0 { s.fov_end } else { s.fov }
+        p.focal = follow.focal_for_fov(s.fov + (end - s.fov)*x)
+    }
+    p.roll = s.roll + (s.roll_end - s.roll)*x
+    return p
+}
+
+/// A pause that holds the view: one point, keyed angles.
+up fn hold(at: v.Vec3, yaw: f64, pitch: f64, seconds: f64) -> Shot {
+    var s = Shot { seconds: seconds, aim: Aim.Keyed, yaw: yaw, pitch: pitch, yaw_end: yaw, pitch_end: pitch }
+    s.points[0] = at
+    s.points[1] = at
+    s.count = 2
+    return s
+}
+
+up type Sequence = {
+    shots: [8]Shot = [Shot {}; 8],
+    count: i64 = 0,
+    index: i64 = 0,
+    time: f64 = 0.0,             // seconds into the current shot
+    elapsed: f64 = 0.0,          // seconds into the sequence
+    finished: bool = false,
+}
+
+/// Adds `s` with the points given so far; false when it has fewer than two or eight are added.
+up fn Sequence.add(q: *Sequence, s: Shot) -> bool {
+    if q.count >= 8 || s.count < 2 { return false }
+    q.shots[q.count] = s
+    q.shots[q.count].build()
+    q.count += 1
+    return true
+}
+
+/// Adds a point to a shot's path; false when it has twelve.
+up fn Shot.add(s: *Shot, p: v.Vec3) -> bool {
+    if s.count >= 12 { return false }
+    s.points[s.count] = p
+    s.count += 1
+    return true
+}
+
+up fn Sequence.seconds(q: *Sequence) -> f64 {
+    var t = 0.0
+    loop i in 0..q.count { t += q.shots[i].seconds }
+    return t
+}
+
+/// Times flowing shots for one continuous move lasting `seconds`: the first eases in, the last
+/// eases out, the ones between run at constant speed, and the speed matches at every join.
+up fn Sequence.pace(q: *Sequence, seconds: f64) {
+    if q.count == 0 || seconds <= 0.0 { return }
+    if q.count == 1 {
+        q.shots[0].ease = director.Ease.Smooth
+        q.shots[0].seconds = seconds
+        return
+    }
+    // Ease-in and ease-out shots average half the cruising speed, so they count double.
+    var weighted = 0.0
+    loop i in 0..q.count { weighted += q.shots[i].length() * (if i == 0 || i == q.count - 1 { 2.0 } else { 1.0 }) }
+    let speed = weighted / seconds
+    loop i in 0..q.count {
+        let edge = i == 0 || i == q.count - 1
+        q.shots[i].ease = if i == 0 { director.Ease.In } else if i == q.count - 1 { director.Ease.Out } else { director.Ease.Linear }
+        q.shots[i].seconds = q.shots[i].length() * (if edge { 2.0 } else { 1.0 }) / speed
+    }
+}
+
+up fn Sequence.restart(q: *Sequence) {
+    q.index = 0
+    q.time = 0.0
+    q.elapsed = 0.0
+    q.finished = q.count == 0
+}
+
+/// Jumps to the end of the last shot.
+up fn Sequence.skip(q: *Sequence) {
+    if q.count == 0 { q.finished = true return }
+    q.index = q.count - 1
+    q.time = q.shots[q.index].seconds
+    q.elapsed = q.seconds()
+    q.finished = true
+}
+
+/// The pose at the sequence's current time.
+up fn Sequence.pose(q: *Sequence, lens: f64) -> follow.Pose {
+    if q.count == 0 { return follow.Pose { focal: lens } }
+    return q.shots[q.index].pose(q.time, lens)
+}
+
+// Advances the clock by `dt`; true if a shot that cuts in started.
+fn Sequence.advance(q: *Sequence, dt: f64) -> bool {
+    if q.finished || q.count == 0 { return false }
+    var cut = false
+    q.time += dt
+    q.elapsed += dt
+    loop q.time >= q.shots[q.index].seconds {
+        if q.index + 1 >= q.count {
+            q.time = q.shots[q.index].seconds
+            q.finished = true
+            break
+        }
+        q.time -= q.shots[q.index].seconds
+        q.index += 1
+        if q.shots[q.index].cut { cut = true }
+    }
+    return cut
+}
+
+/// Camera body: advances the sequence one tick and places the eye. A cut shot starts a fresh view.
+up fn Sequence.place(q: *Sequence, t: *vcam.CameraStep, pose: *follow.Pose) {
+    if t.dt > 0.0 && q.advance(t.dt) { t.cut = true }
+    pose.eye = q.pose(pose.focal).eye
+}
+
+/// Camera aim: the shot's angles, roll and lens.
+up fn Sequence.aim(q: *Sequence, t: *vcam.CameraStep, pose: *follow.Pose) {
+    let p = q.pose(pose.focal)
+    pose.yaw = p.yaw
+    pose.pitch = p.pitch
+    pose.roll = p.roll
+    pose.focal = p.focal
+}
+
+/// A sequence on its own camera, played on a director and landed in another camera.
+up type Cinematic = {
+    seq: Sequence = Sequence {},
+    camera: vcam.VirtualCamera = vcam.VirtualCamera {},
+    enter: director.Blend = director.Blend { seconds: 0.0 },   // 0 cuts in; above 0 blends in
+    land: director.Blend = director.Blend { seconds: 0.8 },
+    id: i64 = -1,                // its id on the director
+    to: i64 = 0,                 // the camera it lands in
+    playing: bool = false,
+    landing: bool = false,
+}
+
+// The camera runs the sequence and the director shows the camera, wherever this value now is.
+fn Cinematic.link(c: *Cinematic, d: *director.Director) {
+    c.camera.set_body(&c.seq)
+    c.camera.set_aim(&c.seq)
+    if c.id < 0 { c.id = d.add(&c.camera, 100) } else { d.cameras[c.id] = &c.camera }
+}
+
+/// Starts the sequence on `d` (cutting or blending in, by `enter`), to land in camera `to` when it
+/// ends.
+up fn Cinematic.start(c: *Cinematic, d: *director.Director, to: i64) {
+    c.link(d)
+    c.to = to
+    c.seq.restart()
+    c.camera.prime()
+    if c.enter.seconds > 0.0 { d.blend_to(c.id, c.enter) } else { d.cut(c.id) }
+    c.playing = true
+    c.landing = false
+}
+
+/// Call each tick before the director's tick. Lands when the sequence ends; stops playing once
+/// the landing blend is done.
+up fn Cinematic.tick(c: *Cinematic, d: *director.Director) {
+    if !c.playing { return }
+    c.link(d)
+    if !c.landing && c.seq.finished {
+        d.blend_to(c.to, c.land)
+        c.landing = true
+    }
+    if c.landing && !d.blending() { c.playing = false }
+}
+
+/// Stops at once and cuts to the camera it would land in.
+up fn Cinematic.stop(c: *Cinematic, d: *director.Director) {
+    if !c.playing { return }
+    c.playing = false
+    c.landing = false
+    d.cut(c.to)
+}
+
+/// Skips to the landing.
+up fn Cinematic.skip(c: *Cinematic, d: *director.Director) {
+    if !c.playing { return }
+    c.seq.skip()
+    c.tick(d)
+}
+
+/// True while the cinematic is shown and the player should not have control yet (until the
+/// landing blend begins).
+up fn Cinematic.holding(c: *Cinematic) -> bool { return c.playing && !c.landing }

@@ -15,6 +15,7 @@ The kit is organized by layer. A module imports only from its own layer or the l
 | [`ui`](src/ui) | `gpu` (kit.ui draw lists onto the Vulkan overlay), `layer`, `outlines`, `pixels` | core, gpu |
 | [`render`](src/render) | `render`, `canvas`, `host`, `texture_upload` | core, mesh, assets, gpu |
 | [`physics`](src/physics) | `physics`, `spatial` | core, mesh, assets |
+| [`play`](src/play) | `scene`, `character`, `movement`, `look`, `intent`, `camera`, `effects`, `director`, `setup`, `follow`, `movers`, `zones`, `interact`, `shot`, `options`, `options_panel` | core, mesh, assets, physics |
 | [`terrain`](src/terrain) | `terrain_gen`, `sdf_field`, `sdf_extract`, `terrain_world`, `terrain_sim`, `terrain_async`, `terrain_exec`, `terrain_session` | any |
 
 Rules worth knowing:
@@ -35,6 +36,46 @@ The reusable code is in [engine/src](src), the `strata3d` kit. The game supplies
 - [flight.str](../games/skytrail/src/flight.str) implements the course and scoring independently of the window. [scene.str](../games/skytrail/src/scene.str) and [course_hud.str](../games/skytrail/src/course_hud.str) build the scene and overlay.
 
 For offscreen rendering, create a `render.Renderer`, call `resize`, then optionally call `select(render.Backend.Vulkan)`. For each frame call `begin`, submit geometry, call `finish` once and draw any HUD into `color.pixels`. Switch backends between frames. Pass an initialized renderer by pointer. Mesh indices must be valid, the camera target must differ from the eye, and near distance and focal length must be positive. The host uses a 450-unit-high canvas and adjusts its logical width between 480 and 1280. Windowed apps use `renderer.canvas` for rectangles before and after geometry. The host flushes the canvas and presents the frame. The game exposes its window state to the host with `window()`. See [controls.str](src/core/controls.str).
+
+## Building a player
+
+The [`play`](src/play) layer is a toolkit for controllers and cameras. Use a ready-made setup, tune any of its fields, or write your own part. [Pogo Lab](../games/pogo/src/pogo_lab.str) is the smallest example.
+
+```strata
+use kit.strata3d.play.scene
+use kit.strata3d.play.setup
+use kit.strata3d.play.movement
+use kit.strata3d.play.intent
+
+var sc = scene.Scene.new()               // the world a character moves through
+_ = sc.solid(v.vec3(-5.0,-0.5,-5.0), v.vec3(5.0,0.0,5.0))
+var player = setup.FirstPerson {}
+player.setup(v.vec3(0.0,0.0,0.0), 0.0, 0.0, movement.walker())
+
+// each fixed tick, and each frame:
+player.tick(&sc, intent.from_keys(app), clock.STEP)
+r.begin(player.view(&r.view_frame), sky)
+```
+
+- **The scene** holds the physics kit's bodies (`sc.bodies`), an optional broadphase and triangle mesh, and the engine's rigid world (`sc.rigid`), and advances them in one order: `begin`, every character's `tick`, `end`. `rigid_mode` says how the rigid world takes part: `Off` (the game steps it), `Stepped`, or `Shared` (characters meet its bodies, and walking into a loose one shoves it by `push_impulse`). `share` copies scene colliders into it as static boxes. `Scene.move`, `raycast` and `ground` are the building blocks for custom movement. Surface presets (`ice`, `grip`, `soft`, `pushable`) set a body's friction and push behaviour.
+- **A character** has movement modes. `walk` is the physics kit's whole `pogo.Controller`, so `character.walk.tuning` is a `pogo.Tuning`. `fly` is free flight, with or without collision. A custom mode is any value with `fn tick(self, c: *Character, t: *Step) -> i32`, registered with `add_mode`; it returns `STAY` or the next mode. `spawn`, `teleport` and `respawn` are camera cuts. `events` reports jumps, landings, walls and mode changes each tick.
+- **Movement presets** return a `pogo.Tuning`: `legacy` (the kit's defaults), `walker` (stairs and seams stay grounded), `explorer`, `heavy`, `platformer`, `arena`, `rugged`.
+- **A virtual camera** runs body, then aim, then effects, then lens each tick. Bodies: `attach` (first person, with `kit.camera`'s stabilizer in `attach.stab` and ceiling clearance), `boom` (third person: a spring arm swept against the scene, with shoulder side, zoom range, follow lag, pull-in and recovery, and optional swing behind the motion), `orbit`, `free`, `fixed`, or your own with `set_body`. Aims: `pov` (the `Look`), `look_at`, or your own with `set_aim`. It follows anything with an `anchor` method (`set_target`).
+- **Effects** add to the shown pose without moving anything: trauma `shake` (also from hard landings), head `bob`, a field-of-view kick with speed, `lean` into strafes, a landing `dip`, and up to four of your own (`effects.add`).
+- **Camera presets:** `first_person`, `first_person_raw`, `first_person_lively` (bob, kick, lean, dip), `shoulder`, `chase`, `wide`, `top_down`, `inspect`, `spectator`, `watcher`, `shot`.
+- **The director** shows one camera and interpolates once per frame with the clock's remainder. It cuts, or blends (eye, orientation the shorter way, field of view) to the incoming camera's live pose with an ease. With `auto` it shows the highest-priority enabled camera, using the blend set for each pair or the default. A teleport between a tick and a frame shows at once.
+- **Setups:** `FirstPerson`, `ThirdPerson` (the body turns toward where it goes), and `Player` with both views and `toggle`, as in Pogo Lab (`V`).
+
+- **Movers** set a collider's velocity before the tick, so riders are carried exactly: `Slide` (lifts, doors, bridges; an edge driven to a target at a top speed, with optional easing and a mirrored partner), `Turn` and `Path` (up to 16 points, once, looping or back and forth).
+- **Zones** report what a character's feet are in: `below(y)` and `area(lo, hi, action)` with `Kill`, `Save` (a `Checkpoint`: feet and facing), `Launch` and `Gravity`. Setups have `respawn_at(checkpoint)`.
+- **Interaction:** `Focus` finds the loose body or collider in front of the eye; `Carry` holds one on the rigid world's grab spring at a hold point and throws it (`light()` and `crate()` presets); `Use` turns a button into presses or hold time.
+- **Intent** can carry a world-space wish (`world`, `wish`) instead of axes, for AI, scripted movement and replays.
+
+- **Cinematics:** a `Shot` is a timed move along a smooth path through up to 12 points, travelled at even speed, with an aim (`At` a target moving between two points, `Along` the path, or `Keyed` angles), field-of-view and roll keys, and an ease. A `Sequence` plays shots in order, flowing on or cutting; `pace(seconds)` times a flowing move so it lasts that long with matched speed at every join. A sequence is a camera body and aim, so it runs inside an ordinary camera. `Cinematic` plays one on a director and lands in another camera (the player's) with a blend that ends exactly on it; `skip` goes straight to the landing.
+
+- **Player options:** `Options` holds what players expect to set (field of view, look speed, invert, first or third person, shoulder, distance, stabilization, head bob, shake, toggle or hold for sprint and crouch, skipping cinematics). `camera` and `player` apply them to the kits' own settings, and `filter` turns held sprint and crouch into toggles. `options_panel` is a ready-made `kit.ui` panel that edits them; it lays itself out on input and paints into the game's label layer on either renderer (Pogo Lab, `O`).
+
+Every game and tool with a player is built on these parts: Pogo Lab (first and third person, options), Tidebreak (lift, bridge, gates, the cell, falls, checkpoints and its opening fly-through), Maintenance Bay (shared rigid world, pushing, crates, flight), Terrain Lab (a walker on the streamed terrain's collision mesh) and Skytrail, whose plane is a controller of its own that a chase camera follows, with a flyover at the finish. The design is in `docs/play/DESIGN.md`.
 
 ## Drawing a UI overlay
 

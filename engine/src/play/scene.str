@@ -1,0 +1,194 @@
+//! The world a controller moves through: the physics kit's bodies, an optional broadphase and
+//! triangle mesh, and the engine's rigid-body world, advanced in one order each tick:
+//!
+//!     scene.begin(dt)            the colliders for this tick (with rigid-body proxies when shared)
+//!     character.tick(&scene, dt) every controller against them
+//!     scene.end(dt)              moving bodies advance, then the rigid world steps
+//!
+//! The kits' types are reachable as they are: `bodies` is the `kit.physics` slice, `rigid` the
+//! engine's `PhysicsWorld`, `space` the broadphase and `mesh` the triangle mesh.
+//!
+//! `rigid_mode` says how the rigid world takes part: `Off` (the game steps it itself, if at all),
+//! `Stepped` (stepped in `end`; characters pass through it) or `Shared` (stepped, and characters
+//! meet its bodies and push loose ones). `share` copies scene colliders into it as static boxes, for
+//! loose bodies to land on.
+use kit.math.linalg as v
+use kit.physics.world as w
+use kit.physics.broadphase as bp
+use kit.physics.mesh as tm
+use kit.strata3d.physics.physics as phys
+use kit.strata3d.assets.world as entities
+use std.math
+use std.mem
+use std.vec
+
+// The scene's own colliders carry these stable IDs, apart from the rigid world's.
+let OWN_ID: i64 = 1 << 40
+
+/// Surface behaviour for a collider: the physics kit's body fields, with presets.
+up type Surface = {
+    friction: f64 = 1.0,
+    push_limit: f64 = 1e30,
+    clip_velocity: bool = true,
+    can_push: bool = true,
+    inv_mass: f64 = 0.0,
+}
+
+up fn normal() -> Surface { return Surface {} }
+/// Slippery: little traction.
+up fn ice() -> Surface { return Surface { friction: 0.15 } }
+/// Extra traction.
+up fn grip() -> Surface { return Surface { friction: 1.5 } }
+/// Gives way and does not stop momentum: crowds, foliage, curtains.
+up fn soft() -> Surface { return Surface { push_limit: 0.25, clip_velocity: false } }
+/// A loose object a character can shove, of the given mass in kg.
+up fn pushable(mass: f64) -> Surface { return Surface { inv_mass: 1.0 / mass } }
+
+up fn Surface.on(s: *Surface, b: w.Body) -> w.Body {
+    var out = b
+    out.friction = s.friction
+    out.push_limit = s.push_limit
+    out.clip_velocity = s.clip_velocity
+    out.can_push = s.can_push
+    out.inv_mass = s.inv_mass
+    return out
+}
+
+up type Rigid = | Off | Stepped | Shared
+
+up type Scene = {
+    bodies: vec.Vec[w.Body],
+    space: ?*bp.Space = null,
+    mesh: ?*tm.TriMesh = null,
+    rigid: phys.PhysicsWorld = phys.PhysicsWorld.new(),
+    rigid_mode: Rigid = Rigid.Off,
+    /// Characters walking into a loose rigid body shove it (shared rigid world only).
+    push: bool = true,
+    push_impulse: f64 = 2.4,       // N·s per push, along the contact
+    mask: u32 = 0xffffffff,
+    // This tick's colliders when a rigid world adds proxies; otherwise `bodies` is used directly.
+    frame: vec.Vec[w.Body],
+    frame_ids: vec.Vec[i64],
+    time: f64 = 0.0,
+}
+
+up fn Scene.new() -> Scene {
+    return Scene { bodies: vec.Vec.new[w.Body](&mem.heap), frame: vec.Vec.new[w.Body](&mem.heap),
+        frame_ids: vec.Vec.new[i64](&mem.heap) }
+}
+
+up fn Scene.free(s: *Scene) {
+    s.rigid.destroy()
+    s.bodies.free()
+    s.frame.free()
+    s.frame_ids.free()
+}
+
+/// Adds a collider and returns its index in `bodies`, which stays its index for the scene's life.
+up fn Scene.add(s: *Scene, b: w.Body) -> i64 {
+    s.bodies.push(b)
+    return s.bodies.len - 1
+}
+
+/// A static box from its two corners.
+up fn Scene.solid(s: *Scene, lo: v.Vec3, hi: v.Vec3) -> i64 { return s.add(w.box(lo, hi)) }
+
+up fn Scene.body(s: *Scene, index: i64) -> *w.Body { return &s.bodies.ptr[index] }
+
+/// Copies colliders `first` .. `first + count` into the rigid world as static boxes, so loose
+/// bodies land on them. Moving colliders are better left out.
+up fn Scene.share(s: *Scene, first: i64, count: i64) {
+    loop i in first..(first + count) {
+        let b = s.bodies.ptr[i]
+        _ = s.rigid.add_box(phys.BodyKind.Static, b.lo.add(b.hi).scale(0.5), entities.quat_identity(),
+            b.hi.sub(b.lo).scale(0.5), 0.0, entities.INVALID_ENTITY)
+    }
+}
+
+fn Scene.shared(s: *Scene) -> bool { return s.rigid_mode == Rigid.Shared }
+
+/// The colliders controllers meet this tick.
+up fn Scene.colliders(s: *Scene) -> []w.Body {
+    if s.shared() { return s.frame.ptr[0..s.frame.len] }
+    return s.bodies.ptr[0..s.bodies.len]
+}
+
+/// Stable IDs parallel to `colliders()`, or an empty slice when the rigid world is not shared.
+up fn Scene.collider_ids(s: *Scene) -> []i64 {
+    if s.shared() { return s.frame_ids.ptr[0..s.frame_ids.len] }
+    return s.frame_ids.ptr[0..0]
+}
+
+/// Starts a tick: gathers this tick's colliders.
+up fn Scene.begin(s: *Scene, dt: f64) {
+    if !s.shared() { return }
+    s.frame.clear()
+    s.frame_ids.clear()
+    loop i in 0..s.bodies.len {
+        s.frame.push(s.bodies.ptr[i])
+        s.frame_ids.push(OWN_ID + i)
+    }
+    var proxies = vec.Vec.new[w.Body](&mem.heap)
+    defer proxies.free()
+    var ids = vec.Vec.new[i64](&mem.heap)
+    defer ids.free()
+    s.rigid.export_pogo_scene(&proxies, &ids)
+    loop i in 0..proxies.len {
+        s.frame.push(proxies.ptr[i])
+        s.frame_ids.push(ids.ptr[i])
+    }
+}
+
+/// Ends a tick: moving colliders advance by their velocities, then the rigid world steps.
+up fn Scene.end(s: *Scene, dt: f64) {
+    w.advance(s.bodies.ptr[0..s.bodies.len], dt)
+    if s.rigid_mode != Rigid.Off { s.rigid.step(dt) }
+    s.time += dt
+}
+
+/// The rigid body behind collider `index` of this tick's `colliders()`, if it is one.
+up fn Scene.rigid_index(s: *Scene, index: i64) -> ?i32 {
+    if !s.shared() || index < 0 || index >= s.frame_ids.len { return null }
+    return s.rigid.pogo_body_index(s.frame_ids.ptr[index])
+}
+
+/// Shoves the loose rigid body a character met (`hit`, from its last tick) when it was heading
+/// into it: `push_impulse` along the contact, flattened, unless the body is held or a trigger.
+up fn Scene.push_contact(s: *Scene, hit: w.ContactInfo, wish: v.Vec3) {
+    if !s.push || hit.kind != w.ContactKind.Body { return }
+    let idx = s.rigid_index(hit.index)
+    if idx == null || s.rigid.grab.is_held(idx) { return }
+    let b = &s.rigid.bodies.ptr[idx as i64]
+    if b.is_trigger || b.kind != phys.BodyKind.Dynamic { return }
+    let dir = v.vec3(-hit.normal.x, 0.0, -hit.normal.z)
+    let len = dir.length()
+    if len > 1e-4 && wish.dot(dir) > 1e-4 { s.rigid.apply_impulse(idx, dir.scale(s.push_impulse / len)) }
+}
+
+/// Sweeps `shape` from `from` with `velocity` for `dt`, sliding along what it meets: the building
+/// block for custom movement (ladders, swimming, vehicles). Meets the colliders, not the mesh.
+up fn Scene.move(s: *Scene, shape: w.Capsule, from: v.Vec3, velocity: v.Vec3, dt: f64) -> w.Motion {
+    return w.slide(s.colliders(), shape, from, velocity, 0.0, dt, s.mask)
+}
+
+/// The first collider or mesh surface along a ray.
+up fn Scene.raycast(s: *Scene, origin: v.Vec3, dir: v.Vec3, max_dist: f64) -> ?w.Hit {
+    var best = w.raycast(s.colliders(), origin, dir, max_dist, 0.0, s.mask)
+    let m = s.mesh
+    if m != null {
+        let h = m.raycast(origin, dir, max_dist, s.mask)
+        if h != null && (best == null || h.fraction < best.fraction) { best = h }
+    }
+    return best
+}
+
+/// The ground below `origin` within `reach`, on colliders or the mesh.
+up fn Scene.ground(s: *Scene, origin: v.Vec3, reach: f64) -> ?w.Hit {
+    var best = w.down(s.colliders(), origin, reach, 0.0, s.mask)
+    let m = s.mesh
+    if m != null {
+        let h = m.down(origin, reach, s.mask)
+        if h != null && (best == null || h.fraction < best.fraction) { best = h }
+    }
+    return best
+}

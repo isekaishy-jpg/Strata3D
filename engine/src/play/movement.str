@@ -1,0 +1,66 @@
+//! Ready-made movement tunings for a walking character. Each returns the physics kit's own
+//! `pogo.Tuning`, so any field can still be changed afterwards.
+use kit.physics.pogo
+use std.math
+
+/// Exactly `pogo.Tuning {}`: the behaviour every game had before presets.
+up fn legacy() -> pogo.Tuning { return pogo.Tuning {} }
+
+/// Everyday first person: a footprint keeps seams and stair edges grounded, steps up to 25 cm and
+/// follows stairs down instead of hopping.
+up fn walker() -> pogo.Tuning { return pogo.Tuning.grounded_profile() }
+
+/// Light and responsive: quicker jump arcs of the same height, and much more air control.
+up fn explorer() -> pogo.Tuning {
+    var t = walker()
+    t.gravity_scale = 1.4
+    t.jump_speed = 7.6 * math.sqrt(1.4)
+    t.air_acceleration = 14.0
+    t.acceleration = 46.0
+    return t
+}
+
+/// Weighty: slow to start and stop, short jumps, and strong pushes on loose objects.
+up fn heavy() -> pogo.Tuning {
+    var t = walker()
+    t.speed = 4.2
+    t.acceleration = 18.0
+    t.braking = 22.0
+    t.air_acceleration = 4.0
+    t.jump_speed = 6.2
+    t.mass = 110.0
+    t.max_push_force = 900.0
+    return t
+}
+
+/// Precise jumping: release early for a shorter jump, generous coyote time and jump buffering.
+up fn platformer() -> pogo.Tuning {
+    var t = walker()
+    t.gravity_scale = 1.25
+    t.jump_speed = 7.6 * math.sqrt(1.25)
+    t.jump_cut = 0.45
+    t.coyote = 0.14
+    t.buffer = 0.16
+    t.air_acceleration = 16.0
+    return t
+}
+
+/// Arena shooter: Quake-style ground friction below the stop speed, fast and air-strafable.
+up fn arena() -> pogo.Tuning {
+    var t = walker()
+    t.speed = 6.4
+    t.acceleration = 50.0
+    t.stop_speed = 2.5
+    t.air_acceleration = 30.0
+    return t
+}
+
+/// Rough ground: a wider footprint, the eight-ray skirt probe when the centre misses, and
+/// predictive contacts for fast movement over broken terrain.
+up fn rugged() -> pogo.Tuning {
+    var t = walker()
+    t.support_radius = 0.18
+    t.enable_skirt_pogo = true
+    t.predictive_margin = 0.04
+    return t
+}

@@ -3,7 +3,7 @@ use tide_world as level
 use tide_art as art
 use tide_scene
 use tide_audio
-use kit.physics.pogo as p
+use kit.strata3d.play.intent
 use kit.math.linalg as v
 use kit.window.run
 use kit.strata3d.core.controls
@@ -88,6 +88,16 @@ up fn Game.event(g: *Game,ev: run.Event,r: *render.Renderer) -> bool {
         g.pause_event(ev,r)
         return true
     }
+    // Any key or click skips the opening to its landing.
+    if g.s.intro.holding() {
+        match ev.kind {
+            run.EventKind.KeyDown(key,scan,repeat) => {
+                if !repeat && key != run.F11 && key != run.LALT { g.s.skip_intro() return true }
+            }
+            run.EventKind.MouseDown(button,x,y) => { g.s.skip_intro() g.win.want_grab = true return true }
+            _ => {}
+        }
+    }
     match ev.kind {
         run.EventKind.KeyDown(key,scan,repeat) => {
             if repeat { return false }
@@ -112,8 +122,8 @@ up fn Game.event(g: *Game,ev: run.Event,r: *render.Renderer) -> bool {
         run.EventKind.MouseDown(button,x,y) => { g.win.want_grab = true return true }
         run.EventKind.RawMouseMotion(dx,dy) => {
             if g.win.grabbed && g.win.want_grab {
-                g.s.yaw += dx as f64*g.overlay.menu.sensitivity()
-                g.s.pitch = math.clamp_f64(g.s.pitch-dy as f64*g.overlay.menu.sensitivity(),-1.48,1.48)
+                g.s.player.camera.pov.sensitivity = g.overlay.menu.sensitivity()
+                g.s.player.mouse(dx as f64,dy as f64)
                 return true
             }
         }
@@ -129,20 +139,9 @@ up fn Game.event(g: *Game,ev: run.Event,r: *render.Renderer) -> bool {
 
 up fn Game.update(g: *Game,app: *run.App) {
     let s = &g.s
-    if app.key_down(run.ARROW_LEFT) { s.yaw -= clock.STEP*2.0 }
-    if app.key_down(run.ARROW_RIGHT) { s.yaw += clock.STEP*2.0 }
-    if app.key_down(run.ARROW_UP) { s.pitch = math.min_f64(1.48,s.pitch+clock.STEP*1.6) }
-    if app.key_down(run.ARROW_DOWN) { s.pitch = math.max_f64(-1.48,s.pitch-clock.STEP*1.6) }
-    var x = 0.0
-    var z = 0.0
-    if app.key_down(run.W) { z += 1.0 }
-    if app.key_down(run.S) { z -= 1.0 }
-    if app.key_down(run.A) { x -= 1.0 }
-    if app.key_down(run.D) { x += 1.0 }
-    let a = math.cos(s.yaw)
-    let b = math.sin(s.yaw)
-    s.tick(p.Input { wish:v.vec3(a*x+b*z,0.0,a*z-b*x),jump:g.jump || (!g.block_jump && app.key_down(run.SPACE)),
-        sprint:app.key_down(run.LSHIFT),crouch:app.key_down(run.C) },g.interact || (!g.block_use && app.key_down(if g.overlay.menu.alt_key { run.F } else { run.E })))
+    var i = intent.from_keys(app)
+    i.jump = g.jump || (!g.block_jump && i.jump)
+    s.tick(i,g.interact || (!g.block_use && app.key_down(if g.overlay.menu.alt_key { run.F } else { run.E })))
     if g.muted { g.sound.silence() } else { g.sound.update(s) }
     g.jump = false
     g.interact = false
@@ -153,7 +152,7 @@ up fn Game.draw(g: *Game,r: *render.Renderer) {
         hud.text(&r.canvas,24,24,2,"TIDEBREAK REQUIRES VULKAN",0xffc34b)
         return
     }
-    let shown = (g.clean && !g.overlay.menu.open) || tide_hud.draw(&g.overlay,&g.assets.book,r,&g.s,g.win.grabbed)
+    let shown = ((g.clean || g.s.cinematic()) && !g.overlay.menu.open) || tide_hud.draw(&g.overlay,&g.assets.book,r,&g.s,g.win.grabbed)
     r.finish()
     if !shown { hud.text(&r.canvas,24,24,2,"HUD UNAVAILABLE",0xffc34b) }
 }

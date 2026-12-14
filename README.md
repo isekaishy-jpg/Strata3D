@@ -40,6 +40,14 @@ Two example games show the engine at work: **[Skytrail](games/skytrail)**, a sun
 - A first-person character controller (Pogo) bridged to the rigid-body world
 - Level geometry carved once, so rendering and collision share the same pockets
 
+**Characters and cameras** (the `play` layer)
+- Build a controller or camera from parts, like Unity's character controller and Cinemachine or Unreal's movement modes and spring arm: use a ready-made setup, tune any field (the physics and camera kits' own settings, never copies), or plug in your own movement mode, camera body, aim or effect
+- Characters with walking (`kit.physics` Pogo), flight and custom modes; movement presets from everyday walking to platformer, arena and heavy
+- First-person cameras stabilized on stairs (`kit.camera`), third-person spring arms swept against the scene, orbit, free and placed cameras, with shake, head bob, field-of-view kick, lean and landing dip
+- A director with priorities, eased blends that land exactly, and cinematic shots along smooth paths
+- One scene for the movement and rigid-body worlds, with moving platforms, zones and checkpoints, carrying and throwing, and pushing loose objects
+- A ready-made player options panel (field of view, look, view mode, stabilization, bob, shake, toggles)
+
 **Terrain**
 - Procedural heightfield recipes, with volumetric features (arches, tunnels, caves) carved from signed distance fields
 - Crack-free stitching between levels of detail, transactional edits with undo and redo, and collision and navigation meshes

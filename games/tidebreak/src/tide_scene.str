@@ -21,7 +21,7 @@ fn cable(a: *art.Art,p: v.Vec3,q: v.Vec3,drop: f64,d: f64) {
 
 fn structure(a: *art.Art,s: *game.Station) {
     loop i in 0..s.decks {
-        let b = s.bodies.ptr[i]
+        let b = s.sc.bodies.ptr[i]
         let p = b.lo.add(b.hi).scale(0.5)
         let d = b.hi.sub(b.lo)
         let y = b.hi.y
@@ -57,7 +57,7 @@ fn structure(a: *art.Art,s: *game.Station) {
         }
     }
     loop i in s.decks..s.rails {
-        let b = s.bodies.ptr[i]
+        let b = s.sc.bodies.ptr[i]
         let p = b.lo.add(b.hi).scale(0.5)
         let d = b.hi.sub(b.lo)
         let y = b.lo.y
@@ -76,7 +76,7 @@ fn structure(a: *art.Art,s: *game.Station) {
     }
     // The exact pieces left after cutting the carriage and door pockets.
     loop i in s.bay..s.lift {
-        let b = &s.bodies.ptr[i]
+        let b = &s.sc.bodies.ptr[i]
         let p = b.lo.add(b.hi).scale(0.5)
         let d = b.hi.sub(b.lo)
         let c = if i < s.piers { art.INK } else { art.MILK }
@@ -170,7 +170,7 @@ fn spin(a: *art.Art,s: *game.Station) {
 
 fn workshop(a: *art.Art,s: *game.Station) {
     loop i in s.workshop..(s.workshop+5) {
-        let b = s.bodies.ptr[i]
+        let b = s.sc.bodies.ptr[i]
         let p = b.lo.add(b.hi).scale(0.5)
         let d = b.hi.sub(b.lo)
         a.box(art.MILK,p.x,p.y+0.5,p.z,d.x,d.y-1.0,d.z)
@@ -370,7 +370,7 @@ fn rotate(q: [4]f64,p: v.Vec3) -> v.Vec3 {
 }
 
 fn draw_bridge(a: *art.Art,s: *game.Station) {
-    let b = &s.bodies.ptr[s.lift+1]
+    let b = &s.sc.bodies.ptr[s.lift+1]
     let p = b.lo.add(b.hi).scale(0.5)
     let d = b.hi.sub(b.lo)
     let front = b.lo.z
@@ -415,7 +415,7 @@ fn machinery(a: *art.Art,s: *game.Station,l: *lighting.Scene,alpha: f64) {
     let running = if s.stage >= game.GATE { art.MINT } else { art.AMBER }
     loop i in 0..5 {
         if i == 2 { continue }
-        let b = s.bodies.ptr[s.rails+i]
+        let b = s.sc.bodies.ptr[s.rails+i]
         let p = b.lo.add(b.hi).scale(0.5)
         let d = b.hi.sub(b.lo)
         let task = if i >= 3 { i+1 } else { i }
@@ -442,7 +442,7 @@ fn machinery(a: *art.Art,s: *game.Station,l: *lighting.Scene,alpha: f64) {
         a.rod(art.STEEL,p.sub(axis.scale(0.41)),p.add(axis.scale(0.41)),0.065)
     }
     if s.stage < game.BOARD { l.point(center,3.5,v.vec3(2.8,0.97,0.16)) }
-    let lift = &s.bodies.ptr[s.lift]
+    let lift = &s.sc.bodies.ptr[s.lift]
     let y = lift.hi.y-lift.velocity.y*clock.STEP*(1.0-alpha)
     a.box(art.STEEL,11.5,y-0.25,-5.0,5.0,0.5,4.0)
     a.box(art.GOLD,11.5,y-0.044,-5.0,4.98,0.1,3.96)
@@ -474,7 +474,7 @@ fn machinery(a: *art.Art,s: *game.Station,l: *lighting.Scene,alpha: f64) {
     }
     draw_bridge(a,s)
     loop i in 0..2 {
-        let b = s.bodies.ptr[s.lift+2+i]
+        let b = s.sc.bodies.ptr[s.lift+2+i]
         let x = (b.lo.x+b.hi.x)*0.5
         let y_mid = (b.lo.y+b.hi.y)*0.5
         a.box(art.RUST,x,y_mid,22.0,b.hi.x-b.lo.x-0.01,b.hi.y-b.lo.y,0.8)
@@ -499,9 +499,7 @@ fn machinery(a: *art.Art,s: *game.Station,l: *lighting.Scene,alpha: f64) {
 }
 
 up fn stage(a: *art.Art,s: *game.Station,r: *render.Renderer) -> bool {
-    let eye = r.view_frame.eye(&s.view_motion,s.mover.center).add(v.vec3(0.0,0.58,0.0))
-    let dir = s.forward()
-    r.begin(render.look_at(eye,eye.add(dir),0.78),0x132637)
+    r.begin(s.view(&r.view_frame),0x132637)
     let g = r.gpu
     if g == null { r.finish() return false }
     if a.cube < 0 {

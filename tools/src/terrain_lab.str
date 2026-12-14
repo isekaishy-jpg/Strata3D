@@ -280,7 +280,7 @@ fn run_route_cmd(alloc: mem.Allocator, block_final: bool) -> i64 {
         _ = s.world.apply_edit_tx(ts.TerrainEdit {
             kind: ts.EditKind.AddSphere, p0: v.vec3(7.0, 4.5, -5.0), radius: 5.5, mat: tg.MAT_CLIFF,
         }, null, 0, -1)
-        _ = s.collision.sync(&s.world, s.ctrl.center)
+        _ = s.collision.sync(&s.world, s.player.character.walk.center)
     }
 
     var visits = vec.Vec.new[sess.RouteVisit](alloc); defer visits.free()
@@ -377,7 +377,7 @@ fn WinLab.ready(self: *WinLab, cx: *run.Context) {
         cx.quit()
         return
     }
-    self.smoke_start_pos = self.sess.ctrl.center
+    self.smoke_start_pos = self.sess.player.character.walk.center
     if self.perf {
         self.renderer.vsync = false
         let g = self.renderer.gpu
@@ -469,7 +469,7 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
             self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyUp(sess.KEY_SPACE as run.Key, 0) })
         } else if f == 24 {
             self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyUp(sess.KEY_W as run.Key, 0) })
-            if self.sess.ctrl.center.sub(self.smoke_start_pos).length() > 0.8 { self.smoke_moved = true }
+            if self.sess.player.character.walk.center.sub(self.smoke_start_pos).length() > 0.8 { self.smoke_moved = true }
             if self.sess.jump_count >= 1 { self.smoke_jumped = true }
             // Look down at terrain via real RawMouseMotion & raycast carve!
             self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.RawMouseMotion(40, 220) })
@@ -504,8 +504,8 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
         if pf == 220 {
             self.sess.free_flight = true
             self.sess.fly_pos = v.vec3(-34.0, 24.0, -20.0)
-            self.sess.yaw = 1.5707963
-            self.sess.pitch = -0.15
+            self.sess.player.camera.pov.yaw = 1.5707963
+            self.sess.player.camera.pov.pitch = -0.15
             self.sess.held_w = true
             self.sess.held_sprint = true
             self.perf_builds0 = self.sess.streamer.total_builds
@@ -680,8 +680,8 @@ fn run_perf(alloc: mem.Allocator) -> i64 {
     // 3. Streaming flight: free-flight sprint (28 m/s) east for 10 s at 60 Hz through new chunks
     s.free_flight = true
     s.fly_pos = v.vec3(-34.0, 24.0, -20.0)
-    s.yaw = 1.5707963
-    s.pitch = -0.15
+    s.player.camera.pov.yaw = 1.5707963
+    s.player.camera.pov.pitch = -0.15
     s.held_w = true
     s.held_sprint = true
     var step_us = vec.Vec.new[i64](alloc); defer step_us.free()
@@ -717,7 +717,7 @@ fn run_perf(alloc: mem.Allocator) -> i64 {
     let builds_gpu_path = s.streamer.total_builds - builds0
 
     // 4. Same streaming with uploads disabled (fly back west): isolates CPU build cost per chunk
-    s.yaw = -1.5707963
+    s.player.camera.pov.yaw = -1.5707963
     let builds1 = s.streamer.total_builds
     var sum_cpu_only: i64 = 0
     loop _ in 0..600 {

@@ -40,7 +40,7 @@ test "T2-S1: RouteChecker rejects incomplete route, wrong floor at overlapping X
     _ = s.world.apply_edit_tx(ts.TerrainEdit {
         kind: ts.EditKind.AddSphere, p0: v.vec3(-27.0, 6.0, -17.0), radius: 5.5, mat: tg.MAT_CLIFF,
     }, null, 0, -1)
-    _ = s.collision.sync(&s.world, s.ctrl.center)
+    _ = s.collision.sync(&s.world, s.player.character.walk.center)
     let short_cps = [
         cps.ptr[0],
         cps.ptr[1],
@@ -72,13 +72,13 @@ test "T2-S1: Breakwater Reach full route visits BOTH upper arch AND lower underp
 test "T2-S2: TerrainSession real input path (WASD, look, pitch clamp, jump/land, raycast edit/undo, focus loss, non-repeat toggles)" {
     let alloc = &mem.heap
     var s = sess.TerrainSession.init(alloc, false); defer s.destroy()
-    let start_pos = s.ctrl.center
+    let start_pos = s.player.character.walk.center
 
     // 1. Mouse look + pitch clamp
-    let yaw0 = s.yaw
+    let yaw0 = s.player.camera.pov.yaw
     s.on_mouse_delta(100.0, -2000.0)
-    assert(s.yaw > yaw0 + 0.1)
-    assert(s.pitch <= 1.421 && s.pitch >= 1.41)
+    assert(s.player.camera.pov.yaw > yaw0 + 0.1)
+    assert(s.player.camera.pov.pitch <= 1.421 && s.player.camera.pov.pitch >= 1.41)
 
     // 2. Aim at empty sky -> E edit MUST miss and leave world_rev unchanged!
     let rev0 = s.world.world_rev
@@ -88,7 +88,7 @@ test "T2-S2: TerrainSession real input path (WASD, look, pitch clamp, jump/land,
     assert(s.world.world_rev == rev0)
 
     // 3. Look down at terrain -> E edit MUST hit and bump world_rev; Z undo restores!
-    s.pitch = -0.55
+    s.player.camera.pov.pitch = -0.55
     s.on_key(sess.KEY_E, true, false, null)
     assert(s.last_ray_hit)
     assert(s.last_edit.applied)
@@ -105,10 +105,10 @@ test "T2-S2: TerrainSession real input path (WASD, look, pitch clamp, jump/land,
     assert(s.lod_overlay)
 
     // 5. Real WASD walking + Space jump & land through pogo.Controller
-    s.pitch = -0.1
+    s.player.camera.pov.pitch = -0.1
     s.on_key(sess.KEY_W, true, false, null)
     loop _ in 0..45 { assert(s.step(1.0 / 60.0, null)) }
-    let moved = s.ctrl.center.sub(start_pos).length()
+    let moved = s.player.character.walk.center.sub(start_pos).length()
     assert(moved > 1.5)
 
     // Jump & land
@@ -133,7 +133,7 @@ test "camera advances between 120 Hz ticks across the first tile seam and in fre
     var s = sess.TerrainSession.init(&mem.heap, false)
     defer s.destroy()
     // Head up the first switchback. The path crosses x = -32 at walking speed.
-    s.yaw = 1.16590454
+    s.player.camera.pov.yaw = 1.16590454
     s.on_key(sess.KEY_W, true, false, null)
     loop _ in 0..30 { assert(s.step(1.0 / 120.0, null)) }
     let dir = s.flat_forward()
@@ -144,8 +144,8 @@ test "camera advances between 120 Hz ticks across the first tile seam and in fre
     loop _ in 0..144 {
         assert(s.step(dt, null))
         let eye = s.cam_eye()
-        assert(math.abs_f64(eye.sub(prev).dot(dir) - s.ctrl.tuning.speed * dt) < 0.000001)
-        assert(s.ctrl.grounded)
+        assert(math.abs_f64(eye.sub(prev).dot(dir) - s.player.character.walk.tuning.speed * dt) < 0.000001)
+        assert(s.player.character.walk.grounded)
         prev = eye
     }
     assert(start.x < -32.0 && prev.x > -32.0 && prev.y > start.y)
@@ -160,12 +160,12 @@ test "camera advances between 120 Hz ticks across the first tile seam and in fre
         prev = eye
     }
     s.on_key(sess.KEY_F, true, false, null)
-    assert(s.cam_eye().sub(s.ctrl.center.add(v.vec3(0.0, 0.65, 0.0))).length() < 0.000001)
+    assert(s.cam_eye().sub(s.player.character.walk.center.add(v.vec3(0.0, 0.65, 0.0))).length() < 0.000001)
     // A stall must not feed old movement into future zero-time frames.
     let before = s.sim_ticks
     assert(s.step(0.25, null))
     assert(s.step(0.0, null))
     assert(s.sim_ticks == before + 4 && s.timer.fraction() < 1.0)
     s.respawn_validated()
-    assert(s.cam_eye().sub(s.ctrl.center.add(v.vec3(0.0, 0.65, 0.0))).length() < 0.000001)
+    assert(s.cam_eye().sub(s.player.character.walk.center.add(v.vec3(0.0, 0.65, 0.0))).length() < 0.000001)
 }

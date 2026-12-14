@@ -19,6 +19,7 @@ use std.fs
 use std.mem
 use std.math
 use kit.strata3d.core.material
+use kit.strata3d.play.follow
 fn aligned(b: *material.Instance) -> bool {
     return b.x[1] == 0.0 && b.x[2] == 0.0 && b.y[0] == 0.0 &&
         b.y[2] == 0.0 && b.z[0] == 0.0 && b.z[1] == 0.0
@@ -84,16 +85,9 @@ fn shot(r: *render.Renderer,a: *tide_art.Art,s: *tide_world.Station,path: str) -
 
 // Compose a close-up without changing the route's controller or view.
 fn detail(r: *render.Renderer,a: *tide_art.Art,s: *tide_world.Station,eye: v.Vec3,yaw: f64,pitch: f64,path: str) {
-    let center = s.mover.center
-    let heading = s.yaw
-    let angle = s.pitch
-    s.mover.center = eye.sub(v.vec3(0.0,0.58,0.0))
-    s.yaw = yaw
-    s.pitch = pitch
+    s.still = follow.Pose { eye:eye,yaw:yaw,pitch:pitch,focal:0.78 }
     assert(shot(r,a,s,path))
-    s.mover.center = center
-    s.yaw = heading
-    s.pitch = angle
+    s.still = null
 }
 
 fn click(h: *host.Host,cx: *run.Context,g: *tide.Game,index: i64) {
@@ -220,6 +214,24 @@ fn present() {
     fmt.println("Tidebreak Win32 presentation passed")
 }
 
+// Four frames of the opening fly-through, on a station of their own.
+fn intro_frames(r: *render.Renderer,a: *tide_art.Art) {
+    var s = tide_world.start()
+    defer s.destroy()
+    s.play_intro()
+    let marks = [2.0,5.5,8.5,12.5]
+    let names = ["docs/tide-intro-1.png","docs/tide-intro-2.png","docs/tide-intro-3.png","docs/tide-intro-4.png"]
+    var at = 0.0
+    loop i in 0..4 {
+        route.rest(&s,((marks[i]-at)*120.0+0.5) as i64,false)
+        at = marks[i]
+        assert(s.cinematic())
+        assert(shot(r,a,&s,names[i]))
+    }
+    route.rest(&s,360,false)
+    assert(!s.cinematic())
+}
+
 up fn main() -> i64 {
     present()
     var r = render.Renderer { samples:4 }
@@ -232,12 +244,13 @@ up fn main() -> i64 {
     assert(shot(&r,&a,&s,"docs/tidebreak.png"))
     assert(shot(&r,&a,&s,"docs/tide-hud.png"))
     assert(shot(&r,&a,&s,"docs/tide-pause.png"))
+    intro_frames(&r,&a)
     fmt.println("{} boxes, {} tubes",a.nb,a.nt)
     route.walk(&s,0.0,-5.0,false)
     route.walk(&s,-18.24,-5.0,false)
     route.interact(&s,tide_world.CELL)
-    s.yaw = 1.57
-    s.pitch = -0.04
+    s.player.camera.pov.yaw = 1.57
+    s.player.camera.pov.pitch = -0.04
     route.walk(&s,-14.9,-5.0,false)
     assert(shot(&r,&a,&s,"docs/tide-cell.png"))
     route.walk(&s,6.9,-5.0,false)
@@ -247,16 +260,16 @@ up fn main() -> i64 {
     route.interact(&s,tide_world.BOARD)
     route.rest(&s,320,false)
     route.walk(&s,12.5,0.4,false)
-    s.pitch = -0.05
-    s.yaw = -0.92
+    s.player.camera.pov.pitch = -0.05
+    s.player.camera.pov.yaw = -0.92
     assert(shot(&r,&a,&s,"docs/tide-runner.png"))
     route.walk(&s,11.5,4.0,false)
     route.rest(&s,210,true)
     route.rest(&s,85,false)
     detail(&r,&a,&s,v.vec3(8.67,5.56,9.26),0.59,-0.18,"docs/tide-bridge.png")
     route.rest(&s,225,false)
-    s.pitch = -0.105
-    s.yaw = 0.0
+    s.player.camera.pov.pitch = -0.105
+    s.player.camera.pov.yaw = 0.0
     assert(shot(&r,&a,&s,"docs/tide-gate.png"))
     route.walk(&s,11.5,18.7,true)
     route.walk(&s,12.59,19.35,false)
@@ -268,8 +281,8 @@ up fn main() -> i64 {
     route.interact(&s,tide_world.SIGNAL)
     route.walk(&s,9.6,36.65,false)
     route.rest(&s,230,false)
-    s.yaw = -0.47
-    s.pitch = -0.312
+    s.player.camera.pov.yaw = -0.47
+    s.player.camera.pov.pitch = -0.312
     assert(shot(&r,&a,&s,"docs/tide-channel.png"))
     return 0
 }
