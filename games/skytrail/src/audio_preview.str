@@ -1,0 +1,33 @@
+//! Offline menu, flyby, hangar and first race bars. No endpoint required.
+use sky_sound
+use soundscape
+use flight
+use kit.strata3d.audio.system
+use kit.strata3d.core.clock
+use std.fs
+up fn main() -> i64 {
+    var o = sky_sound.SkySound {}
+    defer o.free()
+    if !o.start(system.offline(48000)) || !o.shore.valid() || !o.audio.record(24.0) { return 1 }
+    var buf = [0.0 as f32;800]
+    var g = flight.Flight {}
+    loop k in 0..2880 {
+        let t = k as f64/120.0
+        if k==1080 || k==1500 { o.cue(soundscape.SELECT) }
+        if k==1200 || k==1680 { o.cue(soundscape.ACCEPT) }
+        if k<1920 {
+            if k%6==0 {
+                if k>=1200 && k<1680 { o.place(0.0,1.0,t) } else { o.place(1.0,0.0,t) }
+            }
+            o.audio.tick(clock.STEP)
+        } else {
+            if k==1920 { g.toggle() }
+            g.tick(0.0,0.0)
+            o.tick(&g,false,clock.STEP)
+        }
+        _ = o.audio.render(&buf[0],400)
+    }
+    fs.mkdir_all("docs") catch {}
+    if !o.audio.save_recording("docs/soundscape.wav") { return 3 }
+    return 0
+}

@@ -1,0 +1,571 @@
+//! DEAD CURRENT — 144 BPM, 80 bars. Run from games/skytrail.
+//! All voices synthesized at 48 kHz. One sixteenth = 5000 frames.
+use kit.synth.club as c
+use kit.synth.core as dsp
+use kit.music.production as prod
+use kit.music.score
+use kit.music.midi
+use kit.music.mix
+use std.mem
+use std.fs
+use std.fmt
+
+let STEP: i64 = 5000
+up let N: i64 = 6400000
+
+fn unit(x: f64) -> f64 { return dsp.clamp(x,0.0,1.0) }
+fn noise(r: *dsp.NoiseGen) -> f64 { return r.unit()*2.0-1.0 }
+
+// Short beater, swept shell and a longer driven tail tuned to G1.
+up fn kick(b: c.Bus, t: i64, v: f64) {
+    var p = 0.0
+    var snap = 1.0
+    var body = 1.0
+    var a = 1.0
+    var r = dsp.NoiseGen.init(411)
+    loop i in 0..12600 {
+        p += (49.0+36.0*body+215.0*snap)/48000.0
+        let x = c.s(p+0.028*c.s(p*3.0))*1.75+snap*(noise(&r)*0.36+0.72*c.s(3.0*p))
+        let y = v*unit(i as f64/17.0)*unit((12600-i) as f64/4200.0)*a*c.sat(x)
+        c.put(b,t+i,y,y)
+        snap *= 0.995
+        body *= 0.99928
+        a *= 0.99984
+    }
+}
+
+// Three offset bursts through a bandpass plus a falling drum head.
+fn crack(b: c.Bus, t: i64, v: f64) {
+    var r = dsp.NoiseGen.init((t+372) as u64)
+    var low = 0.0
+    var high = 0.0
+    var a = 1.0
+    var hit = 1.0
+    var p = 0.0
+    loop i in 0..10500 {
+        if i==466 || i==913 { hit = 1.0 }
+        low += 0.57*(noise(&r)-low)
+        high += 0.19*(low-high)
+        p += (182.0+99.0*a*a*a)/48000.0
+        let x = v*unit(i as f64/28.0)*(c.sat((low-high)*3.88)*(hit*0.68+a*0.6)+0.83*c.s(p)*a*a)
+        c.put(b,t+i,x,x*0.82)
+        c.put(b,t+i+305,0.0,x*0.33)
+        c.put(b,t+i+1531,x*0.14,0.0)
+        a *= 0.99941
+        hit *= 0.994
+    }
+}
+
+// Air only. Two high-pass stages, with a softer attack on open hats.
+up fn hat(b: c.Bus, t: i64, v: f64, pan: f64, open: bool) {
+    var r = dsp.NoiseGen.init((t+32) as u64)
+    var low = 0.0
+    var mid = 0.0
+    var top = 0.0
+    var a = v
+    let decay = if open { 0.99942 } else { 0.99731 }
+    let n: i64 = if open { 9200 } else { 1950 }
+    loop i in 0..n {
+        top += 0.81*(noise(&r)-top)
+        low += 0.53*(top-low)
+        mid += 0.32*(top-low-mid)
+        let attack = if open { 106.0 } else { 31.0 }
+        let x = (top-low-mid)*a*unit(i as f64/attack)
+        c.put(b,t+i,x*(1.0-pan),x*(1.0+pan))
+        a *= decay
+    }
+}
+
+fn saw(p: f64, d: f64) -> f64 {
+    let x = p-(p as i64) as f64
+    return 2.0*x-1.0-dsp.poly_blep(x,d)
+}
+
+// Keep the sub phase locked. A pair of octave saws beats against the
+// centre pulse. Only their upper harmonics go through the overdrive.
+fn reese(b: c.Bus, growl: c.Bus, t: i64, note: i64, n: i64, v: f64, edge: f64, bend: f64) {
+    let hz = dsp.pitch_to_hz(note as f64)/48000.0
+    var p = 0.0
+    var env = 1.0
+    var body = dsp.Svf {}
+    var throat = dsp.Svf {}
+    var high = dsp.Svf {}
+    let offset = 0.19*c.s(t as f64/320000.0)
+    loop i in 0..n {
+        let u = i as f64/n as f64
+        let d = hz*(1.0+0.042*env*env*env+bend*unit(4.0*u-3.0))
+        p += d
+        let a = saw(1.983*p+0.27+offset,d*1.983)
+        let z = saw(2.021*p+0.67-offset,d*2.021)
+        let pulse = saw(2.0*p,2.0*d)-saw(2.0*p+0.39+0.11*env,2.0*d)
+        let tone = high.process(0.72*(a+z)+pulse,138.0,0.68,48000.0,dsp.FilterMode.Highpass)
+        let motion = 0.5-0.5*c.s(u-0.25)
+        let vowel = throat.process(tone,325.0+edge*(410.0*motion+550.0*env),1.65,48000.0,dsp.FilterMode.Bandpass)
+        let grit = c.sat(1.62*tone+1.15*vowel)
+        let rasp = body.process(grit,265.0+edge*(470.0+1950.0*env+540.0*motion),0.82,48000.0,dsp.FilterMode.Lowpass)
+        let amp = v*unit(i as f64/230.0)*unit((n-i) as f64/710.0)
+        let mono = amp*(0.8*c.s(p)+0.26*c.s(2.0*p+0.07))
+        let grit_level = amp*(0.2+0.24*edge)*rasp
+        let side = amp*0.065*edge*(a-z)
+        c.put(b,t+i,mono,mono)
+        c.put(growl,t+i,grit_level+side,grit_level-side)
+        env *= 0.99952
+    }
+}
+
+// Smooth the ends of glides and releases, with zero slope at each end.
+fn ease(u: f64) -> f64 {
+    let x = unit(u)
+    return x*x*(3.0-2.0*x)
+}
+
+// The oscillator phases, filters and vibrato continue through a slur.
+up type Reed = {
+    age: i64 = 0,
+    p: f64 = 0.0, l: f64 = 0.31, r: f64 = 0.72,
+    d: f64 = 0.0, amp: f64 = 0.0, breath: f64 = 0.0,
+    low: dsp.Svf = dsp.Svf {}, form: dsp.Svf = dsp.Svf {},
+    spread: dsp.Svf = dsp.Svf {}
+}
+
+up fn Reed.play(self: *Reed, b: c.Bus, t: i64, note: i64, gate: i64, n: i64, v: f64, air: f64, tie: bool) {
+    let target = dsp.pitch_to_hz(note as f64)/48000.0
+    let linked = self.age>0
+    let start = if linked { self.d } else { target*0.976 }
+    let distance = unit((start/target+target/start-2.0)*6.0)
+    let glide = if linked { 1050.0+1180.0*distance } else { 760.0 }
+    let dip = 0.13*(n-gate) as f64/STEP as f64
+    if !linked { self.breath = 1.0 }
+    loop i in 0..n {
+        let clock = (i+t) as f64/48000.0
+        let vibrato = 0.0048*unit((self.age+i-5100) as f64/8000.0)*c.s(5.32*clock)
+        self.d = start+(target-start)*ease(i as f64/glide)
+        let d = self.d*(1.0+vibrato)
+        // A gentle swell into the next vowel, without a new attack.
+        if linked && i<680 { self.breath += 0.002*(0.49-self.breath) }
+        self.p += d
+        self.l += d*(0.993+0.0012*c.s(0.39*clock))
+        self.r += d*(1.006+0.0016*c.s(0.53*clock))
+        let a = saw(self.l,d)
+        let z = saw(self.r,d)
+        let width = 0.36+0.094*c.s(0.83*clock)+0.085*self.breath
+        let core = saw(self.p,d)-0.62*saw(self.p+width,d)
+        let source = core+0.48*(a+z)+0.27*saw(2.0*self.p,2.0*d)
+        let bloom = 0.5+0.5*c.s(2.4*clock-0.25)
+        let cutoff = 430.0+self.d*41000.0+air*(510.0+4100.0*self.breath+540.0*bloom)
+        let dry = self.low.process(source,cutoff,0.88,48000.0,dsp.FilterMode.Lowpass)
+        let sing = self.form.process(dry,710.0+460.0*bloom+630.0*self.breath,1.66,48000.0,dsp.FilterMode.Bandpass)
+        let side = self.spread.process(a-z,cutoff*0.79,0.66,48000.0,dsp.FilterMode.Lowpass)
+        let mid = c.sat(1.13*dry+0.34*air*sing)
+        let speed = if linked { 0.0016 } else { 0.005 }
+        let sustain = if tie { 1.0-dip*ease((i-gate) as f64/(n-gate+1) as f64) } else { 1.0 }
+        self.amp += speed*(v*sustain*(0.77+0.23*self.breath)-self.amp)
+        let gain = self.amp*if tie { 1.0 } else { ease((n-i) as f64/(n-gate) as f64) }
+        c.put(b,t+i,gain*(mid+0.31*side),gain*(mid-0.31*side))
+        self.breath *= 0.99973
+    }
+    if tie { self.age += n } else { self.age = 0 self.amp = 0.0 }
+}
+
+// Soft, bowed fifths and thirds with slow drift, no transient layer.
+up fn veil(b: c.Bus, t: i64, note: i64, n: i64, level: f64, pan: f64) {
+    let d = dsp.pitch_to_hz(note as f64)/48000.0
+    var l = 0.0
+    var r = 0.0
+    var p = 0.0
+    loop i in 0..n {
+        let u = i as f64/n as f64
+        p += d*(1.0+0.0024*c.s(1.83*u+pan))
+        let air = 0.061+0.044*c.s(u-0.25)
+        l += air*(saw(p*0.995,d)+0.43*c.s(p*2.0)-l)
+        r += air*(saw(p*1.004,d)+0.43*c.s(p*2.0)-r)
+        let a = level*unit(i as f64/13500.0)*unit((n-i) as f64/19700.0)
+        let core = 0.47*c.s(p)
+        c.put(b,t+i,a*(l+core)*(1.0-pan),a*(r+core)*(1.0+pan))
+    }
+}
+
+// Rounded, harmonically tuned response with a short filter-like decay.
+up fn pluck(b: c.Bus, t: i64, note: i64, v: f64, pan: f64) {
+    let d = dsp.pitch_to_hz(note as f64)/48000.0
+    var a = 1.0
+    loop i in 0..22100 {
+        let p = d*i as f64
+        let x = c.s(p)+a*(0.52*c.s(2.0*p)+0.36*c.s(3.0*p)+a*0.22*c.s(4.0*p))
+        let y = x*v*a*unit(i as f64/310.0)*unit((22100-i) as f64/2350.0)
+        c.put(b,t+i,y*(1.0-pan),y*(1.0+pan))
+        a *= 0.99981
+    }
+}
+
+fn sweep(b: c.Bus, t: i64, n: i64, upwind: bool) {
+    var r = dsp.NoiseGen.init((t+911) as u64)
+    var l = 0.0
+    var h = 0.0
+    loop i in 0..n {
+        let u = i as f64/n as f64
+        let a = if upwind { u } else { 1.0-u }
+        l += (0.04+0.49*a*a)*(noise(&r)-l)
+        h += 0.042*(l-h)
+        let x = a*a*unit((n-i) as f64/740.0)*unit(i as f64/95.0)
+        c.put(b,t+i,x*(0.26*(l-h)),x*(0.22*(l-h)))
+        c.put(b,t+i+571,0.0,x*(l-h)*0.14)
+    }
+}
+
+// Gm9 | Gm9 | Ebmaj7 | Ebmaj7 | Cm9 | Cm9 | Dsus4 | D7(b9).
+// The second drop moves through Bb and F before returning to the dominant.
+up fn harmony(bar: i64) -> i64 {
+    let first = [0,0,1,1,2,2,3,4]
+    let second = [0,1,5,6,2,1,3,4]
+    if bar>=48 && bar<72 { return second[bar%8] }
+    return first[bar%8]
+}
+
+up fn chord(id: i64) -> [4]i64 {
+    if id==1 { return [51,58,62,67] }
+    if id==2 { return [48,55,62,63] }
+    if id==3 { return [50,57,60,67] }
+    if id==4 { return [50,54,60,63] }
+    if id==5 { return [50,53,58,65] }
+    if id==6 { return [53,57,60,65] }
+    return [50,58,65,69]
+}
+
+// One row per note: sixteenth offset, MIDI key, gate, velocity (1..127).
+// Phrasing is written into the score. A short pickup can land on a
+// strong accent and a long note can recede behind the pluck.
+let TICK: i64 = 240
+fn groove(step: i64) -> i64 { return step*TICK+(step%2)*6 }
+
+fn line(sc: *score.Score, bar: i64, notes: [][4]i64, strength: f64) {
+    loop i in 0..notes.len {
+        let n = notes[i]
+        let start = bar*16+n[0]
+        sc.add_note(score.NoteEvent { track:0, start_tick:groove(start),
+            pitch:n[1], dur_tick:groove(start+n[2])-groove(start), velocity:strength*n[3] as f64/127.0 })
+    }
+}
+
+// One four-bar phrase. Bb–G–D falls across the beat. A quiet G joins
+// the two halves, then the same rhythm lands on Eb with the chord change.
+// The second drop raises the top of the figure to D5 over Gm and Bb.
+fn theme(sc: *score.Score, bar: i64, high: bool, strength: f64) {
+    let main = [[2,70,4,108],[7,67,3,85],[10,62,11,97],[23,67,7,65],
+                [33,70,5,99],[39,67,3,81],[42,63,12,91]]
+    let lift = [[2,74,4,106],[7,70,3,88],[10,67,11,99],[23,70,7,68],
+                [33,74,5,96],[39,70,3,83],[42,65,12,94]]
+    if high { line(sc,bar,lift[0..lift.len],strength) } else { line(sc,bar,main[0..main.len],strength) }
+}
+
+fn compose(sc: *score.Score) {
+    _ = sc.add_track("Reed",81,0,1.0,0.0)
+    let turn = [[2,69,5,88],[8,67,6,72],[16,62,9,79]]
+    let low = [[2,67,4,90],[7,63,3,73],[10,60,11,82]]
+    let break_line = [[6,70,12,65],[20,67,8,57],[30,62,15,60]]
+    let tail = [[2,70,4,70],[7,67,3,58],[10,62,12,62]]
+
+    // Give the pluck an entire two-bar answer after the hook.
+    theme(sc,0,false,0.68)
+    line(sc,6,turn[0..turn.len],0.77)
+    theme(sc,8,false,1.0)
+    line(sc,14,turn[0..turn.len],1.0)
+
+    // Keep the denser arpeggios in front. The low version of the hook
+    // comes back over Cm and leads into the broken beat.
+    line(sc,20,low[0..low.len],0.86)
+    line(sc,22,turn[0..turn.len],0.91)
+    theme(sc,24,false,0.94)
+    line(sc,28,low[0..low.len],0.91)
+
+    // Stretch the original three notes through the breakdown.
+    line(sc,32,break_line[0..break_line.len],1.0)
+    line(sc,36,low[0..low.len],0.63)
+    line(sc,44,low[0..low.len],0.77)
+    line(sc,46,turn[0..turn.len],0.91)
+
+    // With only one bar of Cm here, release C before the bass moves to Eb.
+    let short = [[2,67,4,90],[7,63,3,73],[10,60,4,82]]
+    theme(sc,48,true,1.0)
+    line(sc,54,turn[0..turn.len],1.0)
+    line(sc,60,short[0..short.len],0.86)
+    line(sc,62,turn[0..turn.len],0.95)
+    theme(sc,64,true,0.93)
+    line(sc,68,short[0..short.len],0.93)
+    line(sc,70,turn[0..turn.len],0.90)
+    line(sc,72,tail[0..tail.len],1.0)
+}
+
+// Hold common tones through the chord changes. The low layer comes up
+// as the lead recedes. Its filter and level pulse with the beat.
+fn support(sc: *score.Score) {
+    _ = sc.add_track("Tenor",89,0,1.0,0.0)
+    let intro = [[0,55,32,48],[32,51,32,55],[64,48,32,79],[96,50,24,55]]
+    let drop = [[42,51,22,51],[64,48,32,85],[96,50,32,53]]
+    let pulse = [[0,50,64,83],[64,48,32,57],[96,50,30,50]]
+    let broken = [[42,51,22,53],[64,48,32,51],[96,50,26,82]]
+    let space = [[0,55,64,58],[64,48,32,55],[96,50,32,74]]
+    let build = [[0,50,64,70],[64,48,32,52],[96,50,24,50]]
+    let lift = [[42,53,22,54],[64,55,32,83],[96,50,32,50]]
+    let upper = [[0,50,48,81],[48,53,16,76],[64,55,32,52],[96,50,30,48]]
+    let finish = [[42,53,22,52],[64,55,32,50],[96,50,32,48]]
+    let fade = [[0,50,32,49],[32,51,32,67],[64,48,32,66],[96,50,29,57]]
+    line(sc,0,intro[0..intro.len],1.0)
+    line(sc,8,drop[0..drop.len],1.0)
+    line(sc,16,pulse[0..pulse.len],1.0)
+    line(sc,24,broken[0..broken.len],1.0)
+    line(sc,32,space[0..space.len],1.0)
+    line(sc,40,build[0..build.len],1.0)
+    line(sc,48,lift[0..lift.len],1.0)
+    line(sc,56,upper[0..upper.len],1.0)
+    line(sc,64,finish[0..finish.len],1.0)
+    line(sc,72,fade[0..fade.len],1.0)
+}
+
+// A round pulse with a sine core, slower glide and a pair of detuned
+// upper harmonics. The filter swells with the beat between attacks.
+type Tenor = {
+    phase: f64 = 0.0, pitch: f64 = 0.0, amp: f64 = 0.0,
+    filter: dsp.Svf = dsp.Svf {}, side: dsp.Svf = dsp.Svf {}
+}
+
+fn Tenor.play(self: *Tenor, b: c.Bus, t: i64, note: i64, gate: i64, n: i64, v: f64, tie: bool) {
+    let goal = dsp.pitch_to_hz(note as f64)/48000.0
+    let linked = self.amp>0.0
+    let start = if linked { self.pitch } else { goal }
+    var edge = if linked { 0.54 } else { 0.86 }
+    loop i in 0..n {
+        let time = (t+i) as f64
+        let beat = 0.5-0.5*c.s(time/20000.0+0.25)
+        self.pitch = start+(goal-start)*ease(i as f64/2130.0)
+        let d = self.pitch*(1.0+0.0019*c.s(time/10500.0))
+        self.phase += d
+        let p = self.phase
+        let width = 0.35+0.09*c.s(time/140000.0)
+        let pulse = saw(p,d)-saw(p+width,d)+2.0*width-1.0
+        let mid = self.filter.process(pulse,470.0+940.0*edge+390.0*beat,0.84,48000.0,dsp.FilterMode.Lowpass)
+        let color = self.side.process(saw(p*1.992,d*1.992)-saw(p*2.009,d*2.009),
+            1320.0,0.67,48000.0,dsp.FilterMode.Lowpass)
+        let tone = c.sat(0.47*c.s(p+0.075)-0.92*mid+0.29*c.s(2.0*p))
+        let dip = 1.0-0.20*ease((i-gate) as f64/6300.0)
+        self.amp += 0.0012*(v*(0.44+0.56*beat+0.12*edge)*dip-self.amp)
+        let gain = self.amp*if tie { 1.0 } else { ease((n-i) as f64/(n-gate) as f64) }
+        c.put(b,t+i,gain*(tone+0.22*color),gain*(tone-0.22*color))
+        edge *= 0.99984
+    }
+    if !tie { self.amp = 0.0 }
+}
+
+fn melody(sc: *score.Score, b: c.Bus, lower: bool) {
+    var tenor = Tenor {}
+    let air = [0.32,0.79,0.60,0.69,0.14,0.35,0.78,0.70,0.75,0.24]
+    var reed = Reed {}
+    loop k in 0..sc.notes.len {
+        let a = sc.notes.ptr[k]
+        let at = sc.tick_to_frame(a.start_tick,48000)
+        let gate = sc.tick_to_frame(a.start_tick+a.dur_tick,48000)-at
+        let next = if k+1<sc.notes.len { sc.tick_to_frame(sc.notes.ptr[k+1].start_tick,48000) } else { N }
+        let space = next-at-gate
+        if space<0 { panic("Overlapping lead notes") }
+        let tie = space<=3*STEP+125 && k+1<sc.notes.len
+        let duration = gate+if tie { space } else { 10600 }
+        // Trim the upper register before both the direct and effect sends.
+        let high = unit((a.pitch-67) as f64/7.0)
+        let gain = 0.202*a.velocity*(1.0-0.135*high)
+        if lower {
+            tenor.play(b,at,a.pitch,gate,duration,0.148*a.velocity,tie)
+        } else {
+            reed.play(b,at,a.pitch,gate,duration,gain,air[at/640000],tie)
+        }
+    }
+}
+
+fn backing(b: c.Bus, bar: i64) {
+    let notes = chord(harmony(bar))
+    let t = bar*80000
+    let still = bar>=32 && bar<48
+    let spare = bar<8 || bar>=72 || still
+    if bar!=47 && bar!=79 {
+        loop k in 0..4 {
+            let gain = if still { 0.089 } else if spare { 0.061 } else { 0.038 }
+            veil(b,t+k*410,notes[k],85000,gain,0.14*(k as f64-1.5))
+        }
+    }
+    let dense = (bar>=16 && bar<24) || (bar>=40 && bar<47) || (bar>=56 && bar<64)
+    let pos = [0,3,6,8,10,13,15]
+    let rising = [0,1,2,1,3,2,1]
+    let down = [3,2,1,0,2,1,0]
+    loop k in 0..7 {
+        if bar==47 || bar==79 || (bar%8==7 && k>3) { break }
+        if !dense && (bar%2==0 || k<3 || k==5) { continue }
+        let idx = if bar%2==0 { rising[k] } else { down[k] }
+        let oct: i64 = if idx<2 { 12 } else { 0 }
+        let gain = if dense && k%2==0 { 0.117 } else { 0.076 }
+        pluck(b,t+STEP*pos[k]+117,notes[idx]+oct,gain,if k%2==0 { -0.36 } else { 0.39 })
+    }
+}
+
+// The ducking envelope follows actual kick events, including broken bars.
+up fn drums(dr: c.Bus, tops: c.Bus, sub: c.Bus, growl: c.Bus, key: *f32, bar: i64) {
+    let t = bar*80000
+    let part = bar%8
+    let broken = (bar>=24 && bar<32) || (bar>=64 && bar<72)
+    let bridge = bar>=32 && bar<48
+    let peak = (bar>=8 && bar<32) || (bar>=48 && bar<72)
+    let cut = bar==7 || bar==31 || bar==47 || bar==79
+    let roots = [31,27,36,26,26,34,29]
+    let root = roots[harmony(bar)]
+    if bridge && bar<44 { reese(sub,growl,t,root,73500,0.227,0.09,0.0) }
+    // A pickup behind the backbeat, then leave the downbeat clean.
+    if peak && part==3 {
+        crack(dr,t+11*STEP+381,0.102)
+        crack(dr,t+15*STEP+96,0.139)
+    }
+    loop j in 0..16 {
+        if cut && j>=12 { break }
+        let at = t+j*STEP
+        let swing: i64 = if j%2==1 { 264 } else { 0 }
+        let down = if broken { j==0 || j==6 || j==10 || (part%2==1 && j==13) } else { j%4==0 }
+        if !bridge && down && !(part==7 && j==12) {
+            kick(dr,at,0.711)
+            loop i in 0..11400 {
+                let u = unit((i as f64-830.0)/10570.0)
+                let g = (1.0-u*u*(3.0-2.0*u))*unit(i as f64/82.0)
+                key[at+i] = (g*0.77) as f32
+            }
+        }
+        if (!bridge && bar>=2 && (j==4 || j==12)) || (bar>=40 && bar<44 && j==8) {
+            crack(dr,at+134,if broken { 0.354 } else { 0.309 })
+        }
+        if bar>=44 && bar<48 && (bar>=46 || j%2==0) {
+            let u = ((bar-44)*16+j) as f64/64.0
+            crack(dr,at,0.065+0.185*u*u)
+        }
+        if !bridge || bar>=40 {
+            if j%4==2 { hat(tops,at,if peak { 0.28 } else { 0.16 },0.14,peak || j==14) }
+            if peak && j%2==1 && (j!=5 && j!=13) {
+                hat(tops,at+swing,if j%4==3 { 0.14 } else { 0.083 },-0.28,false)
+            }
+        }
+        if part==7 && j>=12 && !bridge {
+            if j==14 || j==15 { crack(dr,at,if j==14 { 0.125 } else { 0.203 }) }
+            continue
+        }
+        if bridge { continue }
+        if broken {
+            if j==1 || j==7 || j==11 || j==14 {
+                let n: i64 = if j==1 { 22800 } else if j==7 { 13900 } else { 9200 }
+                reese(sub,growl,at,root,n,0.399,0.98,if j==1 { 0.5 } else { -0.105 })
+            }
+        } else {
+            let edge = if peak { 0.78+0.21*c.s(bar as f64*0.13) } else { 0.29 }
+            let roll = peak && (j==2 || j==10 || (bar>=48 && j==6))
+            if j%4==2 {
+                let bend = if j==14 && part==3 { -0.24 } else { 0.0 }
+                reese(sub,growl,at,root,if roll { 4680 } else { 9170 },0.399,edge,bend)
+            }
+            if peak && (j==1 || j==9 || j==3 || j==11 || (bar>=48 && j==7)) {
+                let key = if j==11 && part%2==1 { root+12 } else { root }
+                reese(sub,growl,at+swing,key,4270,if j%4==1 { 0.188 } else { 0.29 },edge,0.0)
+            }
+        }
+    }
+}
+
+// Prepend the final four bars before running the production effects.
+// The returned view borrows its samples from the session.
+up let PRE: i64 = 320000
+up fn body(b: c.Bus) -> c.Bus {
+    return c.Bus { a:&b.a[2*PRE], n:N }
+}
+
+fn prime(b: c.Bus) {
+    loop i in 0..(2*PRE) { b.a[i] = b.a[2*N+i] }
+}
+
+// Print the common rhythm section and prime all buses after scoring the parts.
+up fn arrange(a: *c.Session) {
+    loop bar in 0..80 {
+        let t = bar*80000
+        drums(body(a.drums),body(a.tops),body(a.sub),body(a.growl),&a.key[PRE],bar)
+        if bar==8 || bar==24 || bar==32 || bar==48 || bar==64 || bar==72 {
+            sweep(body(a.air),t,136000,false)
+        }
+        if bar==6 || bar==22 || bar==62 { sweep(body(a.air),t,138000,true) }
+        if bar==44 { sweep(body(a.air),t,298000,true) }
+    }
+    prime(a.hook)
+    prime(a.drums)
+    prime(a.tops)
+    prime(a.sub)
+    prime(a.growl)
+    prime(a.sky)
+    prime(a.air)
+    loop i in 0..PRE { a.key[i] = a.key[N+i] }
+}
+
+up fn ride(r: *prod.Rides, bar: i64, echo: f64, open: f64, width: f64, wash: f64) {
+    let frame = PRE+bar*80000
+    r.echo.add(frame,echo,mix.CurveKind.Smooth)
+    r.open.add(frame,open,mix.CurveKind.Smooth)
+    r.width.add(frame,width,mix.CurveKind.Smooth)
+    r.wash.add(frame,wash,mix.CurveKind.Smooth)
+}
+
+fn print_mix(a: *c.Session, out: c.Bus) {
+    var r = prod.Rides {}
+    ride(&r,-4,0.32,0.15,1.07,0.51)
+    ride(&r,0,0.21,0.24,0.96,0.37)
+    ride(&r,6,0.27,0.39,1.04,0.46)
+    ride(&r,8,0.18,0.76,1.12,0.30)
+    ride(&r,16,0.25,0.44,1.04,0.40)
+    ride(&r,24,0.17,0.92,1.06,0.32)
+    ride(&r,31,0.31,0.52,1.12,0.45)
+    ride(&r,33,0.39,0.13,1.19,0.69)
+    ride(&r,40,0.33,0.18,1.14,0.59)
+    ride(&r,46,0.27,0.33,0.94,0.44)
+    ride(&r,47,0.15,0.46,0.87,0.27)
+    ride(&r,48,0.19,0.97,1.17,0.32)
+    ride(&r,56,0.26,0.56,1.08,0.41)
+    ride(&r,64,0.19,0.89,1.12,0.33)
+    ride(&r,72,0.27,0.33,1.09,0.42)
+    ride(&r,76,0.32,0.15,1.07,0.51)
+    ride(&r,80,0.21,0.24,0.96,0.37)
+    prod.render(a,out,&r)
+}
+
+fn render_part(b: c.Bus, lower: bool, path: str, stem: str) -> bool {
+    var sc = score.Score.init(&mem.heap,"Dead Current",144.0,4,4)
+    defer sc.free()
+    if lower { support(&sc) } else { compose(&sc) }
+    let mid = midi.export_smf(&mem.heap,&sc)
+    defer mem.heap.free(mid.ptr,mid.len as u64,8)
+    let wrote = fs.write_file(path,mid) catch { 0 }
+    if wrote!=mid.len { return false }
+    melody(&sc,b,lower)
+    return prod.write_master(b,stem)
+}
+
+up fn main() -> i64 {
+    fs.mkdir_all("docs") catch {}
+    var a = c.Session.init(N+PRE,144.0,0.0)
+    defer a.free()
+    let lead = body(a.hook)
+    if !render_part(lead,false,"docs/dead_current_lead.mid","docs/dead_current_lead.wav") { return 3 }
+    let lower = c.bus(N)
+    defer c.free_bus(lower)
+    if !render_part(lower,true,"docs/dead_current_tenor.mid","docs/dead_current_tenor.wav") { return 4 }
+    // Send the tenor through the pad bus, including kick ducking and
+    // the hall. Reserve the more prominent tempo delay for the hook.
+    let pads = body(a.sky)
+    loop i in 0..(2*N) { pads.a[i] += lower.a[i] }
+    loop bar in 0..80 { backing(pads,bar) }
+    arrange(&a)
+    let out = c.bus(N+PRE)
+    defer c.free_bus(out)
+    print_mix(&a,out)
+    if !prod.master(out) { return 1 }
+    if !prod.write_master(body(out),"docs/dead_current.wav") { return 2 }
+    fmt.println("Dead Current | 144 BPM | 80 bars | 48 kHz stereo")
+    return 0
+}

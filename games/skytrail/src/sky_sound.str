@@ -1,54 +1,120 @@
-//! Skytrail's sound, on the engine's audio system: wind that follows the plane's speed, a bell at
-//! each gate (bright through it, dull past it), a rising arpeggio at the finish, and music composed
-//! by `kit.music` on a thread of its own while the course loads. Muffled behind the settings.
+//! Dead Current loops in the menus. Afterimage streams once from takeoff.
+//! The flight, wind, turbine and bell cues still work without the music file.
 use kit.strata3d.audio.system
 use kit.strata3d.audio.procedural as proc
-use kit.strata3d.audio.music
-use kit.strata3d.audio.mix
 use kit.strata3d.audio.bus
-use kit.music.gen
-use kit.music.score
+use kit.strata3d.audio.live
+use kit.math.linalg as v
 use std.math
+use std.mem
+use std.fs
+use std.env
+use std.path
 use flight
+use turbines
+use soundscape
 
-// A note to start (`velocity` above 0) or the bells to let go (`velocity` 0), at `at` seconds.
 type Note = { at: f64 = 0.0, note: i64 = 0, velocity: f64 = 0.0 }
-
-up let TEMPO: f64 = 104.0
 
 up type SkySound = {
     audio: system.AudioSystem = system.AudioSystem {},
+    shore: system.Voice = system.Voice {},
     wind: system.Voice = system.Voice {},
-    wind_sent: f64 = -1.0,
+    motor: system.Voice = system.Voice {},
     bells: proc.Instrument = proc.Instrument {},
-    score: music.Music = music.Music {},
-    composing: ?*music.Generation = null,
+    track: i64 = -1,
+    title_track: i64 = -1,
+    title: system.Voice = system.Voice {},
+    song: system.Voice = system.Voice {},
     queue: [24]Note = [Note {}; 24],
     count: i64 = 0,
     time: f64 = 0.0,
     passed: i64 = 0,
     finished: bool = false,
-    perfect: i64 = 0,
+    hits: i64 = 0,
     missed: i64 = 0,
-    muffle: i64 = 0,
-    playing_music: bool = false,
+    started: bool = false,
 }
 
-/// The course's music: sixteen bars, Lydian, bright and unhurried.
-up fn brief() -> gen.MusicBrief {
-    return gen.MusicBrief { title: "Skytrail", seed: 4242, mode: score.Mode.Lydian, root_midi: 62, bpm: TEMPO, bars: 16, density: 0.5 }
+fn load_song(s: *system.AudioSystem, name: str, title: bool) -> i64 {
+    var arena = mem.Arena.pages(65536)
+    defer arena.destroy()
+    let exe = env.exe_path(&arena) catch { "" }
+    let dir = path.dirname(exe)
+    // Portable bundle, project build/release, and the two CLI working directories.
+    let paths = [path.join(dir,name,&arena),path.join(dir,path.join("../..",name,&arena),&arena),
+        name,path.join("games/skytrail",name,&arena)]
+    // The race buses are paused on the front end, so follow the shoreline.
+    let id = s.cue(system.Cue { bus:if title { bus.Bus.Interface } else { bus.Bus.Music },
+        positional:false, pitched:false, looping:title, instances:1, stream:true,
+        volume:if title { 0.46 } else { 0.79 }, fade_in:if title { 0.16 } else { 0.04 } })
+    loop candidate in paths[0..4] {
+        let file = path.normalize(candidate,&arena)
+        if fs.exists(file) && s.add_file(id,file) { return id }
+    }
+    return -1
 }
 
-/// Starts sound (on the device with `system.game()`, or offline for checks). False when there is no
-/// audio endpoint: the game then runs silent.
+up fn SkySound.menu_music(o: *SkySound) {
+    if o.title_track>=0 { o.title = o.audio.play_flat(o.title_track) }
+}
+
 up fn SkySound.start(o: *SkySound, cfg: system.Config) -> bool {
     if !o.audio.start(cfg) { return false }
-    o.wind = proc.wind(&o.audio, 0.15, 17)
+    o.wind = proc.wind(&o.audio,0.0,17)
+    let id = o.audio.cue(system.bed())
+    if system.host_live(&o.audio,id,turbines.Fans { rate:o.audio.sample_rate() })!=null {
+        o.motor = o.audio.play_variation(id,0,v.Vec3 {})
+    }
     var c = proc.instrument_cue()
-    c.bus = bus.Bus.Interface
-    o.bells = proc.instrument(&o.audio, "FmBell", 12, c)
-    o.composing = music.generate(brief(), o.audio.sample_rate())
+    c.bus = bus.Bus.World
+    o.bells = proc.instrument(&o.audio,"FmBell",12,c)
+    var fx = system.bed()
+    fx.bus = bus.Bus.Interface
+    fx.fade_in = 0.18
+    let room = o.audio.cue(fx)
+    if system.host_live(&o.audio,room,soundscape.Shore { rate:o.audio.sample_rate() })!=null {
+        o.shore = o.audio.play_variation(room,0,v.Vec3 {})
+    }
+    o.track = load_song(&o.audio,"assets/afterimage.mp3",false)
+    o.title_track = load_song(&o.audio,"assets/dead_current.flac",true)
+    o.audio.pause(true,true)
+    o.menu_music()
     return true
+}
+
+up fn SkySound.cue(o: *SkySound, kind: i32) {
+    if o.shore.valid() { _ = o.audio.send(o.shore,live.Command { kind:kind }) }
+}
+
+up fn SkySound.place(o: *SkySound, outdoors: f64, indoors: f64, time: f64) {
+    if o.shore.valid() {
+        _ = o.audio.send(o.shore,live.Command { x:outdoors, y:indoors, z:soundscape.pass(time) })
+    }
+}
+
+// Called from input as well as the fixed tick. When paused the host stops ticking.
+up fn SkySound.sync(o: *SkySound, g: *flight.Flight, panel: bool) {
+    if !o.audio.running() { return }
+    if o.started && (g.passed<o.passed || (!g.active && g.ticks==0)) {
+        o.audio.stop(o.song,0.0)
+        _ = o.bells.all_off()
+        o.count = 0
+        o.passed = 0
+        o.finished = false
+        o.started = false
+    }
+    o.audio.pause(panel || (!g.active && !g.finished()),true)
+    if g.active && !o.started && !panel {
+        if o.title.valid() {
+            o.audio.stop(o.title,0.18)
+            o.title = system.Voice {}
+        }
+        o.started = true
+        o.place(0.0,0.0,0.0)
+        o.cue(soundscape.START)
+        if o.track>=0 { o.song = o.audio.play_flat(o.track) }
+    }
 }
 
 fn SkySound.after(o: *SkySound, delay: f64, note: i64, velocity: f64) {
@@ -72,52 +138,57 @@ fn SkySound.ring(o: *SkySound) {
     o.count = kept
 }
 
-/// Once a tick, after the flight's: wind, bells, music, and the settings' muffle.
 up fn SkySound.tick(o: *SkySound, g: *flight.Flight, panel_open: bool, dt: f64) {
     if !o.audio.running() { return }
+    o.sync(g,panel_open)
+    if o.audio.paused() { return }
     o.time += dt
-    // The music, once composed: in over three seconds, looping.
-    let c = o.composing
-    if c != null && c.ready() {
-        let t = o.score.clip(&o.audio, c.take(), music.Tempo { bpm: TEMPO, beats_per_bar: 4 })
-        o.composing = null
-        if t >= 0 { _ = o.score.play(&o.audio, t, 3.0, music.Sync.Now) o.playing_music = true }
+    if g.passed>o.passed || (g.active && g.ticks%6==0) {
+        let steer = math.sqrt(g.vx*g.vx+g.vy*g.vy)/16.5
+        let load = if g.active { 0.38+(flight.speed(g.passed)-20.0)*0.03+0.27*steer } else { 0.0 }
+        // Let the air pressure build just before crossing. A miss passes
+        // on one side, so the wake moves to the side of the nearest rim.
+        var gust = 0.0
+        var steer_pan = g.vx/15.0
+        if g.active && g.ticks%flight.BAR==flight.BAR-12 {
+            let delta = g.target(g.passed,false).sub(g.pos)
+            let dist = math.sqrt(delta.x*delta.x+delta.y*delta.y)
+            gust = 0.75/(1.0+0.08*dist)
+            steer_pan = math.clamp_f64(delta.x*0.24,-1.0,1.0)
+        }
+        if g.passed>o.passed && g.award>0 { gust = if g.last_ace { 1.23 } else { 0.86 } }
+        let deck = 12.0*math.floor(g.pos.z/12.0)
+        let under = flight.bridge(deck) && g.pos.z-deck<flight.speed(g.passed)*0.05
+        if under { gust = 0.98 }
+        let city: i64 = if g.passed>=32 && g.passed<48 { 1 } else { 0 }
+        _ = o.audio.send(o.motor,live.Command { x:load,y:steer_pan,z:gust,a:g.racer,b:city })
+        _ = proc.wind_level(&o.audio,o.wind,load*0.55)
     }
-    // Wind with the plane's speed, a breeze when it waits.
-    let speed = math.sqrt(g.vx*g.vx + g.vy*g.vy + 18.0*18.0)
-    let level = if g.active { 0.35 + 0.65*math.min_f64(1.0, (speed - 18.0)/6.0) } else { 0.15 }
-    if math.abs_f64(level - o.wind_sent) > 0.02 && proc.wind_level(&o.audio, o.wind, level) { o.wind_sent = level }
-    // A gate: two bells up through it, a low pair past it.
-    if g.passed < o.passed { o.passed = 0 o.finished = false }
-    loop o.passed < g.passed {
+    loop o.passed<g.passed {
         if g.collected[o.passed] {
-            o.after(0.0, 84, 0.8)
-            o.after(0.09, 91, 0.7)
-            o.perfect += 1
+            let scale = [72,77,80,84]
+            let root = scale[o.passed%4]
+            o.after(0.0,root,0.52)
+            if g.bull || g.last_ace { o.after(0.075,root+12,0.43) }
+            if g.last_ace { o.after(0.15,89,0.46) o.after(0.225,96,0.36) }
+            o.hits += 1
         } else {
-            o.after(0.0, 52, 0.55)
-            o.after(0.05, 53, 0.45)
+            o.after(0.0,53,0.42)
+            o.after(0.075,48,0.34)
             o.missed += 1
         }
-        o.after(1.2, 0, 0.0)
+        o.after(0.85,0,0.0)
         o.passed += 1
     }
-    // The finish: up an arpeggio.
     if g.finished() && !o.finished {
-        let notes = [72, 76, 79, 84, 88]
-        loop k in 0..5 { o.after(0.35 + k as f64*0.12, notes[k], 0.85) }
-        o.after(3.0, 0, 0.0)
+        let notes = [65,68,72,77,84,89]
+        loop k in 0..6 { o.after(0.9+k as f64*0.15,notes[k],0.59) }
+        o.after(3.0,0,0.0)
         o.finished = true
+        o.cue(soundscape.TOUCHDOWN)
     }
     o.ring()
-    if panel_open && o.muffle == 0 { o.muffle = o.audio.snapshot(mix.paused(), 0.25) }
-    if !panel_open && o.muffle != 0 { o.audio.release(o.muffle, 0.35) o.muffle = 0 }
     o.audio.tick(dt)
 }
 
-up fn SkySound.free(o: *SkySound) {
-    // A composition still running is waited for, then let go.
-    let c = o.composing
-    if c != null { var clip = c.take() clip.free() o.composing = null }
-    o.audio.free()
-}
+up fn SkySound.free(o: *SkySound) { o.audio.free() }

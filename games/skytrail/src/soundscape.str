@@ -1,0 +1,137 @@
+//! Local synthesis for the pilot desk. The audio thread owns every delay,
+//! phase and envelope. Position updates follow the same clock as the flyby.
+use kit.strata3d.audio.live
+use kit.audio.core as acore
+use std.math
+
+up let SELECT: i32 = 1
+up let ACCEPT: i32 = 2
+up let BACK: i32 = 3
+up let START: i32 = 4
+up let INVALID: i32 = 5
+up let TOUCHDOWN: i32 = 6
+
+up fn pass(t: f64) -> f64 { return t-18.0*math.floor(t/18.0)-6.5 }
+
+type Air = {
+    seed: u32 = 31, slow: f64 = 0.0, mid: f64 = 0.0, high: f64 = 0.0,
+    delay: [4096]f32 = [0.0;4096], index: i64 = 0,
+}
+fn Air.random(s: *Air, rate: f64) -> f64 {
+    s.seed = s.seed*%1664525 +% 1013904223
+    let noise = (s.seed>>8) as f64/8388608.0-1.0
+    s.slow += (noise-s.slow)*0.011*rate
+    s.mid += (noise-s.mid)*0.086*rate
+    s.high += (noise-s.high)*0.43*rate
+    return noise
+}
+
+fn Air.room(s: *Air, dry: f64, size: i64) -> f64 {
+    let echo = s.delay[s.index] as f64
+    s.delay[s.index] = (dry+echo*0.35) as f32
+    s.index = (s.index+1)%size
+    return dry+echo*0.24
+}
+
+up type Shore = {
+    rate: i64 = 48000, time: f64 = 0.0, crossing: f64 = -6.5,
+    left: Air = Air {}, right: Air = Air { seed:1931 },
+    outside: f64 = 0.0, inside: f64 = 0.0, sea: f64 = 0.0, hangar: f64 = 0.0,
+    bird: f64 = 0.0, jet: f64 = 0.0, whine: f64 = 0.0,
+    click: f64 = 9.0, pitch: f64 = 0.0, kind: i32 = 0,
+}
+
+up fn Shore.channels(s: *Shore) -> i64 { return 2 }
+up fn Shore.sample_rate(s: *Shore) -> i64 { return s.rate }
+up fn Shore.total_frames(s: *Shore) -> i64 { return -1 }
+up fn Shore.reset_to(s: *Shore, frame: i64) -> void ! acore.AudioErr { return ok() }
+up fn Shore.command(s: *Shore, c: live.Command) {
+    if c.kind==0 {
+        s.outside = c.x
+        s.inside = c.y
+        s.crossing = c.z
+    } else {
+        s.kind = c.kind
+        s.click = 0.0
+        s.pitch = 0.0
+    }
+}
+
+fn Shore.detent(s: *Shore, dt: f64, noise: f64) -> f64 {
+    let t = s.click
+    if t>1.65 { return 0.0 }
+    s.click += dt
+    let attack = math.min_f64(1.0,t*800.0)
+    if s.kind==START || s.kind==TOUCHDOWN {
+        let f = if s.kind==START { 48.0+133.0*t } else { 46.0+88.0*math.exp(-t*8.0) }
+        s.pitch += math.TAU*f*dt
+        let sweep = math.sin(s.pitch)+0.39*math.sin(s.pitch*2.02)+0.18*math.sin(s.pitch*7.0)
+        let rise = if s.kind==START { math.min_f64(t*3.6,1.0) } else { 1.0 }
+        return 0.19*attack*sweep*rise*math.exp(-t*3.7)+noise*0.34*t*math.exp(-5.0*t)
+    }
+    if t>0.42 { return 0.0 }
+    var f = 694.0
+    var decay = 53.0
+    if s.kind==ACCEPT { f = 475.0+405.0*math.min_f64(1.0,t*14.0) decay = 16.0 }
+    if s.kind==BACK { f = 588.0-268.0*math.min_f64(1.0,t*16.0) decay = 25.0 }
+    if s.kind==INVALID { f = 137.0+18.0*math.sin(117.0*t) decay = 12.0 }
+    s.pitch += math.TAU*f*dt
+    let spring = math.sin(s.pitch)+0.32*math.sin(2.73*s.pitch)+0.25*math.sin(0.51*s.pitch)
+    return attack*(spring*0.062*math.exp(-decay*t)+noise*0.11*math.exp(-420.0*t))
+}
+
+fn Shore.gull(s: *Shore, dt: f64, wind: f64) -> f64 {
+    let cycle = s.time-12.7*math.floor(s.time/12.7)
+    var t = (cycle-1.45)*1.46
+    if cycle>2.3 { t = (cycle-2.34)*2.5 }
+    if t<=0.0 || t>=1.0 { return 0.0 }
+    let shape = math.sin(math.PI*t)
+    let hz = 1250.0-570.0*t+215.0*shape+16.0*math.sin(39.0*t)+wind*38.0
+    s.bird += math.TAU*hz*dt
+    return shape*shape*0.021*(math.sin(s.bird)+0.39*math.sin(s.bird*2.0)+0.13*math.sin(s.bird*3.0)+wind)
+}
+
+up fn Shore.render_frames(s: *Shore, out: ?*f32, frames: i64, start: i64) {
+    let dt = 1.0/s.rate as f64
+    let rate = math.min_f64(2.0,48000.0*dt)
+    loop i in 0..frames {
+        s.sea += (s.outside-s.sea)*dt*6.5
+        s.hangar += (s.inside-s.hangar)*dt*6.5
+        if s.sea<0.0001 && s.hangar<0.0001 && s.click>1.65 {
+            if out!=null { out[2*i] = 0.0 out[2*i+1] = 0.0 }
+            continue
+        }
+        let left = &s.left
+        let right = &s.right
+        let a = left.random(rate)
+        let b = right.random(rate)
+        let t = s.time
+        s.time += dt
+        s.crossing += dt
+        let button = s.detent(dt,(a+b)*0.5)
+        let wave = 0.5+0.28*math.sin(1.08*t)+0.22*math.sin(1.57*t+2.0)
+        let foam = wave*wave*0.115
+        let bird = s.gull(dt,left.mid)
+        // The component of velocity along the ray changes sign at closest approach.
+        let d = s.crossing*2.5
+        let radius = math.sqrt(1.0+d*d)
+        let pan = d/radius
+        let shift = dt*math.TAU/(1.0+0.235*pan)
+        s.jet += shift*91.0
+        s.whine += shift*719.0
+        if s.jet>math.TAU { s.jet -= math.TAU }
+        if s.whine>math.TAU { s.whine -= math.TAU }
+        let fan = 0.064*math.sin(s.jet)+0.021*math.sin(s.jet*3.0)+0.017*math.sin(s.whine+math.sin(s.jet)*0.8)
+        let far = math.max_f64(0.0,1.0/radius-0.055)
+        let motor = 0.026*math.sin(t*math.TAU*58.0)+0.016*math.sin(t*math.TAU*116.4)
+        let l = left.slow*(0.31+wave*0.35)+left.mid*0.064+(left.high-left.mid)*foam
+        let r = right.slow*(0.34+wave*0.30)+right.mid*0.072+(right.high-right.mid)*foam
+        let pass_l = (fan+left.slow*1.4+left.mid*0.43)*far*(1.0-pan*0.82)
+        let pass_r = (fan+right.slow*1.4+right.mid*0.43)*far*(1.0+pan*0.82)
+        let dry_l = button+s.sea*(l+bird+pass_l)+s.hangar*(motor+left.slow*0.43+left.mid*0.03)
+        let dry_r = button+s.sea*(r+bird*0.54+pass_r)+s.hangar*(motor+right.slow*0.37+right.mid*0.04)
+        let y = left.room(dry_l,3559)
+        let z = right.room(dry_r,4013)
+        if out!=null { out[2*i] = y as f32 out[2*i+1] = z as f32 }
+    }
+}

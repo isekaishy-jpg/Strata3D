@@ -4,8 +4,10 @@
 use kit.math.linalg as v
 use kit.audio.core as acore
 use kit.synth.sfx
+use kit.sfx.event as event
 use kit.synth.core as sc
 use kit.synth.engines as seng
+use std.fmt
 use std.mem
 use std.math
 use std.str as strings
@@ -265,4 +267,74 @@ up fn wind(s: *system.AudioSystem, level: f64, seed: u64) -> system.Voice {
 /// Moves the wind towards `level` (0 calm to 1 a gale) over about half a second.
 up fn wind_level(s: *system.AudioSystem, vo: system.Voice, level: f64) -> bool {
     return s.send(vo, live.Command { kind: WIND_LEVEL, x: level })
+}
+
+/// Mono downmix at the emitter. The engine applies panning, falloff, room
+/// processing and occlusion once, after the event's own inserts.
+up type Emitter={defaults:event.Controls=event.Controls{},seed:i64=1,player:*event.Player,active:bool=true}
+up fn Emitter.free(q:*Emitter){q.player.free()}
+up fn Emitter.channels(q:*Emitter)->i64{return 1}
+up fn Emitter.sample_rate(q:*Emitter)->i64{return q.player.sr}
+up fn Emitter.total_frames(q:*Emitter)->i64{return q.player.total_frames()}
+up fn Emitter.reset_to(q:*Emitter,frame:i64)->void ! acore.AudioErr{
+ q.active=true
+ q.player.event.params=q.defaults;q.player.event.seed=q.seed
+ return q.player.reset_to(frame)
+}
+up fn Emitter.command(q:*Emitter,c:live.Command){
+ if c.kind==74{
+  q.player.skip(c.a)
+  q.player.source_frame+=c.a
+  if q.player.released && q.player.release_ms>=q.player.event.tail{q.active=false}
+ }
+ if c.kind==71{q.player.trigger(c.a);q.active=true}
+ if c.kind==72{q.player.stop()}
+ if c.kind==73{let _=q.player.set(event.Controls{speed:c.x,wear:c.y,force:c.z,direction:c.a as f64/1000.0})}
+}
+up fn Emitter.render_frames(q:*Emitter,out:?*f32,n:i64,first:i64){
+ q.player.source_frame=first+n
+ loop i in 0..n{
+ var x=0.0
+ if q.active{
+ let y=q.player.tick()
+ x=(y.l+y.r)*0.5
+ if q.player.released && q.player.release_ms>=q.player.event.tail{q.active=false}
+ }
+ if out!=null{out[i]=x as f32}
+ }
+}
+/// Preload once, then use AudioSystem.play_asset without constructing a renderer.
+up fn register_event(s:*system.AudioSystem,asset:event.Event,folder:str,manual:bool,limit:i64)->system.Asset {
+    if limit<1 || limit>64 {return system.Asset{}}
+    var temp=mem.Arena.new(&mem.heap)
+    defer temp.destroy()
+    var definition=asset
+    let key=fmt.format(&temp,"event/{}/{}/{}/{}",limit,if manual {1}else{0},folder,definition.snapshot(&temp))
+    let found=s.lookup_asset(key)
+    if found.cue>=0 {return found}
+    let first=event.prepare(&mem.heap,asset,s.sample_rate(),folder)
+    if first==null {return system.Asset{}}
+    first.manual=manual
+    var cue=system.impact()
+    cue.volume_jitter=0.0
+    cue.pitch_jitter=0.0
+    cue.instances=limit
+    let id=s.cue(cue)
+    loop i in 0..limit {
+        var p:?*event.Player=first
+        if i>0 {p=first.instance()}
+        if p==null {break}
+        if system.host_live_owned(s,id,Emitter{player:p,defaults:asset.params,seed:asset.seed})==null {p.free();break}
+    }
+    return s.bind_asset(id,key)
+}
+up fn event_at(s:*system.AudioSystem,asset:event.Event,folder:str,at:v.Vec3,manual:bool)->system.Voice{
+    let handle=register_event(s,asset,folder,manual,if manual {4}else{32})
+    return s.play_asset(handle,at)
+}
+up fn retrigger(s:*system.AudioSystem,voice:system.Voice,seed:i64)->bool{return s.send(voice,live.Command{kind:71,a:seed})}
+up fn finish(s:*system.AudioSystem,voice:system.Voice)->bool{return s.send(voice,live.Command{kind:72})}
+up fn adjust_event(s:*system.AudioSystem,voice:system.Voice,p:event.Controls)->bool{
+ if !event.valid(p){return false}
+ return s.send(voice,live.Command{kind:73,a:(p.direction*1000.0) as i64,x:p.speed,y:p.wear,z:p.force})
 }

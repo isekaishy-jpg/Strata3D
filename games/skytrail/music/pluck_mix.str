@@ -1,0 +1,242 @@
+//! Dead Current / Pluck Mix V3. Standalone alternate, unused by Skytrail.
+//! From games/skytrail: strata run music/pluck_mix.str
+//! Writes docs/dead_current_pads.wav. Shares drums and instruments with Dead Current.
+use dead_current as dc
+use kit.synth.club as c
+use kit.synth.core as dsp
+use kit.music.production as prod
+use std.fs
+use std.fmt
+
+let STEP: i64 = 5000
+let BAR: i64 = 16*STEP
+
+// A short chord with a filtered attack and a darker, diffuse repeat.
+// The voices come in just behind one another like a brushed chord.
+fn stab(b: c.Bus, at: i64, notes: [3]i64, strength: f64, shade: f64) {
+    loop j in 0..3 {
+        let d = dsp.pitch_to_hz(notes[j] as f64)/48000.0
+        var low = dsp.Svf {}
+        var a = 1.0
+        var e = 1.0
+        let pan = (j as f64-1.0)*0.36
+        loop i in 0..28800 {
+            let p = d*i as f64
+            let x = c.s(p+0.16*e*c.s(p))+0.51*c.s(p*2.012)+0.33*c.s(p*2.986)+0.20*c.s(p*5.0)
+            let y = low.process(x,380.0+shade*e*2900.0,0.92,48000.0,dsp.FilterMode.Lowpass)
+            let amp = strength*a*dsp.clamp(i as f64/340.0,0.0,1.0)
+            let t = at+i+j*121
+            let v = c.sat(y)*amp
+            c.put(b,t,v*(1.0-pan),v*(1.0+pan))
+            c.put(b,t+15000,v*0.31*(1.0+pan),v*0.21*(1.0-pan))
+            c.put(b,t+30000,v*0.075,v*0.14)
+            e *= 0.99931
+            a *= 0.99979
+        }
+    }
+}
+
+// Two-bar pluck figure. Offsets are sixteenths and pitches are MIDI keys.
+fn event(chord: [4]i64, j: i64) -> (i64, i64, f64) {
+    let steps = [0,3,6,10,13,16,19,22,26,30]
+    let degree = [0,1,2,0,3,2,1,0,2,1]
+    let accents = [0.68,0.47,1.0,0.62,0.85,0.51,0.8,0.42,0.92,0.46]
+    let k = degree[j]
+    let octave: i64 = if k<2 { 12 } else { 0 }
+    return (steps[j],chord[k]+octave,accents[j])
+}
+
+fn hit(plucks: c.Bus, t: i64, j: i64, step: i64, key: i64, strength: f64) {
+    let pan = if j%2==0 { -0.19 } else { 0.24 }
+    let at = t+(step%16)*STEP+(step%2)*210
+    dc.pluck(plucks,at,key,0.235*strength,pan)
+}
+
+// Shared two-bar pattern. With the optional ghost notes off, only
+// the accented plucks remain. The low chord answers in the gaps.
+fn pattern(plucks: c.Bus, pads: c.Bus, bar: i64, t: i64, gain: f64, chords: f64, ghosts: bool) {
+    let chord = dc.chord(dc.harmony(bar))
+    loop j in 0..4 {
+        dc.veil(pads,t+j*410,chord[j],85000,0.038,0.14*(j as f64-1.5))
+    }
+    if gain>0.0 {
+        loop j in 0..10 {
+            let (step, key, accent) = event(chord,j)
+            if step/16!=bar%2 || (!ghosts && accent<0.65) { continue }
+            hit(plucks,t,j,step,key,accent*gain)
+        }
+    }
+    if chords==0.0 { return }
+    let notes = [chord[0],chord[1],chord[2]]
+    if bar%2==1 {
+        stab(pads,t+STEP*2,notes,0.164*chords,0.69)
+        stab(pads,t+STEP*11,notes,0.117*chords,0.42)
+    } else {
+        stab(pads,t+STEP*8,notes,0.134*chords,0.84)
+    }
+}
+
+// Sustain the same chord as the stab, with no independent melodic part.
+// The outer voices drift apart above the fundamental. A gentle pulse
+// blooms on the offbeat, under the sharper pluck transients.
+fn bloom(b: c.Bus, bar: i64, gain: f64) {
+    let tones = dc.chord(dc.harmony(bar))
+    loop k in 0..3 {
+        let d = dsp.pitch_to_hz(tones[k] as f64)/48000.0
+        let pan = (k as f64-1.0)*0.27
+        let phase = 0.21*k as f64
+        let offset = bar*BAR
+        var p = phase
+        loop i in 0..90000 {
+            let t = offset+i
+            let swell = dsp.smoothstep(i as f64/12500.0)*dsp.smoothstep((90000-i) as f64/15600.0)
+            let beat = 0.5-0.5*c.s(t as f64/20000.0+0.25)
+            let drift = c.s(t as f64/240000.0+phase)
+            p += d*(1.0+0.001*drift)
+            let core = c.s(p+0.052*c.s(p)) + 0.31*c.s(2.0*p)
+            let air = 0.53+0.26*beat+0.16*drift
+            let l = c.s(2.007*p+phase)+0.62*c.s(2.991*p)
+            let r = c.s(1.993*p+phase)+0.62*c.s(3.009*p)
+            let a = gain*swell*(0.64+0.36*beat)
+            c.put(b,t%dc.N,a*(core+air*l)*(1.0-pan),a*(core+air*r)*(1.0+pan))
+        }
+    }
+}
+
+// A short stereo return built only from the plucks. Use asymmetrical
+// reflections with dark cross-feedback, and keep the low end out.
+// Read the previous two bars first so the return wraps at the seam.
+fn reflections(src: c.Bus, dst: c.Bus) {
+    let delay = c.bus(8192)
+    defer c.free_bus(delay)
+    var l = 0.0
+    var r = 0.0
+    var low_l = 0.0
+    var low_r = 0.0
+    loop k in 0..(dc.N+2*BAR) {
+        let i = (dc.N+k-2*BAR)%dc.N
+        let x = 2*(k%3563)
+        let y = 2*(k%4931)+1
+        l += 0.244*(delay.a[x] as f64-l)
+        r += 0.244*(delay.a[y] as f64-r)
+        low_l += 0.028*(l-low_l)
+        low_r += 0.028*(r-low_r)
+        let a = l-low_l
+        let b = r-low_r
+        delay.a[x] = (src.a[2*i+1] as f64+0.44*b+0.32*a) as f32
+        delay.a[y] = (src.a[2*i] as f64+0.44*a-0.32*b) as f32
+        if k>=2*BAR { c.put(dst,i,0.39*a+0.08*b,0.39*b+0.08*a) }
+    }
+}
+
+// Keep the pluck voicing, swing and instrument. Remove attacks by phrase,
+// leaving a bar for echoes to die away before the drums drop out.
+fn pad_break(plucks: c.Bus, pads: c.Bus, bar: i64, chord_level: f64) {
+    let t = bar*BAR
+    if bar>=31 && bar<44 {
+        // The chord stabs also have a picked attack. Leave only the
+        // sustained voices over the bass, sweeps and returning hats.
+        pattern(plucks,pads,bar,t,0.0,0.0,false)
+        return
+    }
+    if bar<31 {
+        let exit = [0.95,0.79,0.56]
+        let v = exit[bar-28]
+        pattern(plucks,pads,bar,t,v,chord_level*v,bar==28)
+        return
+    }
+    // Re-enter with the snare build. Restore the two anchor notes,
+    // then the offbeats. Keep beat four clear before the full groove.
+    let levels = [0.52,0.68,0.84,0.96]
+    let v = levels[bar-44]
+    pattern(plucks,pads,bar,t,0.0,chord_level*v,false)
+    let chord = dc.chord(dc.harmony(bar))
+    loop j in 0..10 {
+        let (step, key, accent) = event(chord,j)
+        if step/16!=bar%2 { continue }
+        if bar==44 && j!=0 && j!=2 { continue }
+        if bar==45 && accent<0.65 { continue }
+        if bar==46 && j==1 { continue }
+        if bar==47 && step%16>=12 { continue }
+        hit(plucks,t,j,step,key,accent*v)
+    }
+}
+
+fn score(a: *c.Session) {
+    let plucks = dc.body(a.hook)
+    let pads = dc.body(a.sky)
+    // Give each voice a bar of extra space after the last downbeat.
+    let end_plucks = c.bus(2*BAR)
+    defer c.free_bus(end_plucks)
+    let end_pads = c.bus(2*BAR)
+    defer c.free_bus(end_pads)
+    // The first drop opens at bar 8. The second has a wider chord layer.
+    let hits = [0.87,1.0,0.97,1.0,0.74,0.89,1.0,0.97,1.0,0.82]
+    let chords = [0.72,1.0,1.14,0.94,0.53,0.84,1.08,1.18,1.0,0.69]
+    let bed = [0.041,0.057,0.052,0.046,0.067,0.059,0.060,0.055,0.048,0.041]
+    loop bar in 0..80 {
+        let section = bar/8
+        let sparse = bar<2 || bar>=76
+        let cut = bar==7 || bar==31 || bar==47 || bar==79
+        let amount = if cut { 0.47 } else { 1.0 }
+        let level = hits[section]*amount
+        if bar>=28 && bar<48 {
+            pad_break(plucks,pads,bar,chords[section]*amount)
+        } else if bar==79 {
+            pattern(end_plucks,end_pads,bar,0,level,chords[section]*amount,false)
+            loop i in 0..(2*BAR) {
+                let t = (bar*BAR+i)%dc.N
+                c.put(plucks,t,end_plucks.a[2*i] as f64,end_plucks.a[2*i+1] as f64)
+                c.put(pads,t,end_pads.a[2*i] as f64,end_pads.a[2*i+1] as f64)
+            }
+        } else {
+            pattern(plucks,pads,bar,bar*BAR,level,chords[section]*amount,!sparse && !cut)
+        }
+        bloom(pads,bar,bed[section]*amount)
+    }
+    loop i in (2*32*BAR)..(2*44*BAR) {
+        if plucks.a[i]!=0.0 { panic("Pluck in pad break") }
+    }
+    reflections(plucks,pads)
+    dc.arrange(a)
+}
+
+fn mix(a: *c.Session, out: c.Bus) {
+    var r = prod.Rides {}
+    // Echo, bass filter, stereo width, room return. The first four
+    // bars of processing replay the automation at the end of the loop.
+    dc.ride(&r,-4,0.35,0.21,1.09,0.53)
+    dc.ride(&r,0,0.28,0.34,1.01,0.42)
+    dc.ride(&r,6,0.39,0.56,1.12,0.58)
+    dc.ride(&r,8,0.31,1.0,1.10,0.43)
+    dc.ride(&r,16,0.31,1.0,1.10,0.43)
+    dc.ride(&r,22,0.38,0.48,1.17,0.53)
+    dc.ride(&r,24,0.23,0.94,1.04,0.37)
+    dc.ride(&r,31,0.41,0.63,1.14,0.57)
+    dc.ride(&r,33,0.50,0.15,1.21,0.74)
+    dc.ride(&r,40,0.45,0.21,1.16,0.64)
+    dc.ride(&r,46,0.26,0.47,0.94,0.42)
+    dc.ride(&r,47,0.15,0.58,0.82,0.27)
+    dc.ride(&r,48,0.31,1.0,1.17,0.44)
+    dc.ride(&r,56,0.39,0.65,1.13,0.54)
+    dc.ride(&r,64,0.25,0.93,1.10,0.40)
+    dc.ride(&r,72,0.37,0.43,1.12,0.48)
+    dc.ride(&r,76,0.35,0.21,1.09,0.53)
+    dc.ride(&r,80,0.28,0.34,1.01,0.42)
+    prod.render(a,out,&r)
+}
+
+up fn main() -> i64 {
+    fs.mkdir_all("docs") catch {}
+    var a = c.Session.init(dc.N+dc.PRE,144.0,0.0)
+    defer a.free()
+    score(&a)
+    let out = c.bus(dc.N+dc.PRE)
+    defer c.free_bus(out)
+    mix(&a,out)
+    if !prod.master(out) { return 1 }
+    let path = "docs/dead_current_pads.wav"
+    if !prod.write_master(dc.body(out),path) { return 2 }
+    fmt.println("Dead Current | 144 BPM | 80 bars | {}",path)
+    return 0
+}

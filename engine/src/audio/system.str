@@ -15,6 +15,9 @@ use kit.audio.device as dev
 use kit.audio.source_base as sb
 use kit.audio.resource
 use kit.synth.source as ssrc
+use std.time
+use kit.dsp.chain as dsp
+use std.str as text
 use std.mem
 use std.vec
 use std.math
@@ -31,7 +34,37 @@ up type Focus = | Keep | Duck | Mute
 /// How blocked the straight path from a sound to the listener is, 0 (clear) to 1 (walled off).
 up type Occluder = interface { fn blocked(from: v.Vec3, to: v.Vec3) -> f64 }
 
+/// Load is summed renderer time / block period, excluding the device mixer.
+/// An opt-in governor reserves headroom and only parks registered events.
+up type Governor={
+    cap:i64=0,
+    hot:f64=0.0,
+    cool:f64=0.0,
+}
+up fn Governor.advance(self:*Governor,limit:i64,target:f64,load:f64,dt:f64)->i64{
+    if limit<1 || limit>64{self.*=Governor{};return 0}
+    if self.cap<=0 || self.cap>limit || !(target>=0.1 && target<=1.0){
+        self.*=Governor{cap:limit}
+        return limit
+    }
+    let elapsed=math.max_f64(0.0,math.min_f64(dt,0.1))
+    self.hot=if load>target{self.hot+elapsed}else{0.0}
+    self.cool=if load<target*0.65{self.cool+elapsed}else{0.0}
+    if self.hot>=0.05 && self.cap>1{
+        self.cap=math.max_f64(1.0,self.cap as f64*target/load) as i64
+        self.hot=0.0
+    }
+    if self.cool>=1.0 && self.cap<limit{
+        self.cap+=1
+        self.cool=0.0
+    }
+    return self.cap
+}
+up type Pressure={limit:i64=0,warning:bool=false,audible:i64=0,parked:i64=0,load:f64=0.0,overruns:i64=0}
+up type Asset = {cue:i64= -1,serial:i64=0}
 up type Config = {
+    target_load:f64=0.0, // 0 fixed budget, 0.1..1 adaptive (live only)
+    max_events:i64=0, // 0 unlimited, 1..64 virtualize quieter registered emitters
     sample_rate: i64 = 48000,
     channels: i64 = 2,
     period_ms: i64 = 10,
@@ -108,6 +141,10 @@ type Slot = {
 }
 
 type CueState = {
+    importance:f64=1.0,
+    asset:str="",
+    serial:i64=0,
+    next_slot:i64=0,
     cue: Cue,
     slots: vec.Vec[Slot],
     first: vec.Vec[i64],         // each variation's first slot
@@ -133,6 +170,8 @@ type State = {
     focus_id: i64 = 0,
     context: ?*dev.Context = null,   // the null backend's, when asked for
     retry: f64 = 0.0,                // seconds until the next try to reopen a lost device
+    governor:Governor=Governor{},
+    pressure:Pressure=Pressure{},
     reopened: i64 = 0,
     // A recording of what `render` produces (offline), for listening renders.
     rec: ?*f32 = null,
@@ -458,6 +497,70 @@ fn State.occlude_all(st: *State) {
     }
 }
 
+
+up fn AudioSystem.pressure(s:*AudioSystem)->Pressure{
+    let st=s.st;if st==null{return Pressure{}}
+    return st.pressure
+}
+up fn AudioSystem.insert(s:*AudioSystem,which:bus.Bus,recipe:dsp.Recipe,allowed_frames:i64)->i64{
+    let st=s.st;if st==null{return -1}
+    let node=st.buses.fx(which);if node==null{return -1}
+    return node.insert(recipe,allowed_frames)
+}
+/// Rank registered event instances only. Never park transport, beds or external live renderers.
+up fn AudioSystem.event_budget(s:*AudioSystem,limit:i64,target:f64)->bool{
+    let st=s.st
+    if st==null || limit<0 || limit>64 || !(target==0.0 || limit>0 && target>=0.1 && target<=1.0){return false}
+    st.cfg.max_events=limit
+    st.cfg.target_load=target
+    st.governor=Governor{}
+    return true
+}
+fn State.balance(st:*State,dt:f64){
+    var keep:[64]?*live.Hosted=[null;64]
+    var scores:[64]f64=[0.0;64]
+    var p=Pressure{}
+    let target=if st.cfg.offline{0.0}else{st.cfg.target_load}
+    let cap=st.governor.advance(st.cfg.max_events,target,st.pressure.load,dt)
+    p.limit=cap
+    loop i in 0..st.cues.len{
+        let c=&st.cues.ptr[i]
+        loop j in 0..c.slots.len{
+            let sl=&c.slots.ptr[j];let h=sl.hosted;let snd=sl.sound
+            if h==null || snd==null{continue}
+            p.overruns+=h.misses()
+            if !snd.is_playing(){continue}
+            p.load+=h.load() as f64*0.000001
+            if c.asset.len==0{continue}
+            if cap<1 || cap>64{h.sleep(false);p.audible+=1;continue}
+            let x=sl.at.x-st.listener.x;let y=sl.at.y-st.listener.y;let z=sl.at.z-st.listener.z
+            let dist=math.sqrt(x*x+y*y+z*z)
+            let f=c.cue.falloff
+            let gain=if c.cue.positional{math.min_f64(1.0,math.max_f64(0.0,(f.max_distance-dist)/math.max_f64(0.001,f.max_distance-f.min_distance)))}else{1.0}
+            let weight=gain*c.importance*snd.get_volume() as f64*(1.0-sl.occluded*0.65)*(if h.virtualized(){1.0}else{1.08})
+            var k=cap
+            loop{if k<=0 || scores[k-1]>=weight{break};k-=1}
+            if k>=cap{p.parked+=1;h.sleep(true);continue}
+            let last=keep[cap-1]
+            if last!=null{last.sleep(true);p.parked+=1}else{p.audible+=1}
+            var a=cap-1
+            loop{if a<=k{break};scores[a]=scores[a-1];keep[a]=keep[a-1];a-=1}
+            scores[k]=weight;keep[k]=h;h.sleep(false)
+        }
+    }
+    p.warning=p.load>(if target>0.0{target*0.9}else{0.8}) || p.overruns>st.pressure.overruns
+    st.pressure=p
+}
+
+up fn AudioSystem.importance(s:*AudioSystem,key:Asset,weight:f64)->bool{
+    let st=s.st
+    if st==null || key.cue<0 || key.cue>=st.cues.len || !(weight>=0.0 && weight<=1000.0){return false}
+    let c=&st.cues.ptr[key.cue]
+    if c.serial!=key.serial || c.asset.len==0{return false}
+    c.importance=weight
+    return true
+}
+
 /// Advances the system once a frame or tick: cooldowns and voice ages, snapshot fades, the
 /// listener's room, and occlusion.
 up fn AudioSystem.tick(s: *AudioSystem, dt: f64) {
@@ -470,6 +573,7 @@ up fn AudioSystem.tick(s: *AudioSystem, dt: f64) {
     _ = st.rooms.step(st.listener, dt)
     st.apply_room(frames)
     st.occlude_all()
+    st.balance(dt)
 }
 
 /// Renders `frames` frames into `out` (interleaved f32). Offline systems only.
@@ -527,6 +631,29 @@ up fn AudioSystem.cue(s: *AudioSystem, c: Cue) -> i64 {
     return st.cues.len - 1
 }
 
+/// A registration is good for one audio-system lifetime. Call from the control thread.
+
+up fn AudioSystem.lookup_asset(s:*AudioSystem,key:str)->Asset{
+    let st=s.st
+    if st!=null && key.len>0 {
+        loop i in 0..st.cues.len {
+            let c=&st.cues.ptr[i]
+            if text.eq(c.asset,key){return Asset{cue:i,serial:c.serial}}
+        }
+    }
+    return Asset{}
+}
+up fn AudioSystem.bind_asset(s:*AudioSystem,id:i64,key:str)->Asset{
+    let st=s.st
+    if st==null || id<0 || id>=st.cues.len || key.len==0 {return Asset{}}
+    let c=&st.cues.ptr[id]
+    if c.asset.len!=0 || c.slots.len<1 {return Asset{}}
+    let data=mem.alloc_bytes(&mem.heap,key.len)
+    loop i in 0..key.len {data[i]=key[i]}
+    c.asset=data[0..key.len] as str
+    c.serial=time.now_ns()
+    return Asset{cue:id,serial:c.serial}
+}
 up fn AudioSystem.cue_settings(s: *AudioSystem, id: i64) -> ?*Cue {
     let st = s.st
     if st == null || id < 0 || id >= st.cues.len { return null }
@@ -701,6 +828,7 @@ fn State.start_slot(st: *State, cs: *CueState, slot: i64, at: v.Vec3, positional
     if snd == null { return }
     let c = &cs.cue
     stop_now(snd)
+    let host=sl.hosted;if host!=null{host.restart()}
     // A fade-out leaves a stop time behind; clear it, or the sound would stop again at once.
     snd.reset_start_time()
     snd.reset_stop_time_and_fade()
@@ -753,7 +881,24 @@ up fn AudioSystem.play_variation(s: *AudioSystem, id: i64, variation: i64, at: v
     return st.play_variation(id, variation, at, 0, -1.0)
 }
 
-/// Like `play_variation`, starting at engine frame `when` (see `now`) and fading in over `fade` seconds.
+/// Drop new requests at capacity without disturbing active tails.
+up fn AudioSystem.play_asset(s:*AudioSystem,asset:Asset,at:v.Vec3)->Voice{
+    let st=s.st
+    if st==null || !st.valid_cue(asset.cue){return Voice{}}
+    let c=&st.cues.ptr[asset.cue]
+    if c.asset.len==0 || c.serial!=asset.serial {return Voice{}}
+    loop i in 0..c.slots.len {
+        let slot=(c.next_slot+i)%c.slots.len
+        let snd=c.slots.ptr[slot].sound
+        if snd!=null && !snd.is_playing() {
+            c.next_slot=(slot+1)%c.slots.len
+            return st.play_variation(asset.cue,slot,at,0,-1.0)
+        }
+    }
+    return Voice{}
+}
+
+/// Like play_variation, starting at engine frame `when` (see `now`) and fading in over `fade` seconds.
 up fn AudioSystem.play_variation_at(s: *AudioSystem, id: i64, variation: i64, at: v.Vec3, when: i64, fade: f64) -> Voice {
     let st = s.st
     if st == null { return Voice {} }
@@ -921,6 +1066,7 @@ up fn AudioSystem.free(s: *AudioSystem) {
             if owned != null { owned.free() }
             mem.heap_free(sl.renderer)
         }
+        if cs.asset.len>0 {mem.heap.free(cs.asset.ptr,cs.asset.len as u64,8)}
         cs.slots.free()
         cs.first.free()
         cs.count.free()

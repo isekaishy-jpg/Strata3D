@@ -1,0 +1,69 @@
+//! Two detuned impellers and the rush of air as the jet clears a gate.
+//! Only the render callback touches oscillator, noise and filter state.
+use kit.audio.core as acore
+use kit.strata3d.audio.live
+use std.math
+
+up type Fans = {
+    rate: i64 = 48000,
+    target: f64 = 0.0, throttle: f64 = 0.0,
+    pan: f64 = 0.0, steer: f64 = 0.0,
+    phase: f64 = 0.0, phase2: f64 = 0.0,
+    seed: u32 = 7413, lp: f64 = 0.0, slow: f64 = 0.0,
+    tune: f64 = 1.0, body: f64 = 0.0, canyon: f64 = 0.0,
+    echo: [6144]f32 = [0.0;6144], cursor: i64 = 0,
+    hiss: f64 = 0.0, air: f64 = 0.0, blade: f64 = 0.0,
+    gust: f64 = 0.0, hit: f64 = 0.0,
+}
+
+up fn Fans.channels(f: *Fans) -> i64 { return 2 }
+up fn Fans.sample_rate(f: *Fans) -> i64 { return f.rate }
+up fn Fans.total_frames(f: *Fans) -> i64 { return -1 }
+up fn Fans.reset_to(f: *Fans, frame: i64) -> void ! acore.AudioErr { return ok() }
+up fn Fans.command(f: *Fans, c: live.Command) {
+    f.target = c.x
+    f.tune = if c.a==1 { 1.24 } else { if c.a==2 { 0.82 } else { 1.0 } }
+    f.canyon = c.b as f64
+    f.steer = c.y
+    if c.z>0.0 { f.hit = c.z }
+}
+
+up fn Fans.render_frames(f: *Fans, out: ?*f32, frames: i64, start_frame: i64) {
+    let dt = 1.0/f.rate as f64
+    loop i in 0..frames {
+        f.throttle += (f.target-f.throttle)*dt*5.0
+        f.pan += (f.steer-f.pan)*dt*12.0
+        f.hit -= f.hit*dt*9.0
+        f.gust += (f.hit-f.gust)*dt*53.0
+        let advance = f.tune*math.TAU*dt*(47.0+f.throttle*42.0+f.gust*20.0)
+        f.phase += advance
+        f.phase2 += advance*1.019
+        if f.phase>math.TAU { f.phase -= math.TAU }
+        if f.phase2>math.TAU { f.phase2 -= math.TAU }
+        f.seed = f.seed*%1664525 +% 1013904223
+        let white = (f.seed>>8) as f64/8388608.0-1.0
+        f.lp += (white-f.lp)*(0.05+f.gust*0.35)
+        f.slow += (white-f.slow)*0.014
+        let rush = (f.lp-f.slow)*(0.11*f.throttle+f.gust*0.43)
+        let gain = f.throttle*0.025
+        let l = gain*(math.sin(f.phase)+0.33*math.sin(f.phase*5.0))
+        let r = gain*(math.sin(f.phase2)+0.33*math.sin(f.phase2*5.0))
+        f.body += (f.canyon-f.body)*dt*4.0
+        f.seed = f.seed*%1664525 +% 1013904223
+        let other = (f.seed>>8) as f64/8388608.0-1.0
+        f.hiss += (other-f.hiss)*(0.27+f.gust*0.22)
+        f.air += (other-f.air)*0.04
+        f.blade += advance*(7.9+f.gust*1.2)
+        if f.blade>math.TAU { f.blade -= math.TAU }
+        let flare = (f.hiss-f.air)*(0.039*f.throttle+0.14*f.gust)+math.sin(f.blade)*gain*0.21
+        let tail_l = f.echo[(f.cursor+2339)%6144] as f64
+        let tail_r = f.echo[(f.cursor+967)%6144] as f64
+        let amount = 0.09+0.29*f.body
+        f.echo[f.cursor] = (rush+l+r+flare+0.22*tail_r) as f32
+        f.cursor = (f.cursor+1)%6144
+        if out!=null {
+            out[i*2] = ((rush+l+r*0.3+flare*0.18)*(1.0-0.34*f.pan)+amount*tail_l) as f32
+            out[i*2+1] = ((rush+r+l*0.3+flare)*(1.0+0.34*f.pan)+amount*tail_r) as f32
+        }
+    }
+}

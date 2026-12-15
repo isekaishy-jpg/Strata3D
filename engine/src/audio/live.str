@@ -4,10 +4,12 @@
 //! The engine reads ahead of what it plays, so a command is heard within one of its read blocks.
 use kit.audio.core as acore
 use std.spsc
+use std.atomic
+use std.time
 use std.mem
 
 /// A message to a live renderer. What the fields mean is up to the renderer.
-up type Command = { kind: i32 = 0, a: i64 = 0, b: i64 = 0, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+up type Command = { epoch:i64=0, kind: i32 = 0, a: i64 = 0, b: i64 = 0, x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
 
 /// A renderer that takes commands (`kit.synth.source.Renderer` plus `command`).
 up type Live = interface {
@@ -25,21 +27,38 @@ up type Freeable = interface { fn free() }
 let QUEUE: i64 = 256
 
 /// A live renderer behind its command queue: a renderer in its own right.
-up type Hosted = { live: Live, queue: spsc.Spsc[Command] }
+up type Hosted = { epoch:i64=0, sleeping:i64=0, load_ppm:i64=0, late:i64=0, live: Live, queue: spsc.Spsc[Command] }
 
 up fn hosted(l: Live) -> Hosted { return Hosted { live: l, queue: spsc.Spsc.new[Command](&mem.heap, QUEUE) } }
 
 /// Game thread: queue a command. False when the queue is full.
-up fn Hosted.send(h: *Hosted, c: Command) -> bool { return h.queue.push(c) }
+up fn Hosted.send(h: *Hosted, c: Command) -> bool { var msg=c;msg.epoch=atomic.load(&h.epoch,atomic.Order.Acquire);return h.queue.push(msg) }
 
+up fn Hosted.restart(h:*Hosted){
+    atomic.store(&h.epoch,atomic.load(&h.epoch,atomic.Order.Acquire)+1,atomic.Order.Release)
+    atomic.store(&h.sleeping,0,atomic.Order.Release)
+}
+up fn Hosted.sleep(h:*Hosted,on:bool){atomic.store(&h.sleeping,if on{1}else{0},atomic.Order.Release)}
+up fn Hosted.virtualized(h:*Hosted)->bool{return atomic.load(&h.sleeping,atomic.Order.Acquire)!=0}
+up fn Hosted.load(h:*Hosted)->i64{return atomic.load(&h.load_ppm,atomic.Order.Acquire)}
+up fn Hosted.misses(h:*Hosted)->i64{return atomic.load(&h.late,atomic.Order.Acquire)}
 // Audio thread: apply everything queued, in order, then render.
 up fn Hosted.render_frames(h: *Hosted, out: ?*f32, frames: i64, start_frame: i64) {
-    loop {
+    let mark=time.now_ns()
+    loop i in 0..QUEUE {
         let c = h.queue.pop()
         if c == null { break }
-        h.live.command(c)
+        if c.epoch==atomic.load(&h.epoch,atomic.Order.Acquire){h.live.command(c)}
     }
-    h.live.render_frames(out, frames, start_frame)
+    if h.virtualized(){
+        h.live.command(Command{kind:74,a:frames})
+        if out!=null{loop i in 0..frames*h.live.channels(){out[i]=0.0}}
+    }else{h.live.render_frames(out, frames, start_frame)}
+    if frames>0{
+        let cost=(time.now_ns()-mark)*h.live.sample_rate()/(frames*1000)
+        atomic.store(&h.load_ppm,cost,atomic.Order.Release)
+        if cost>1000000{atomic.store(&h.late,h.misses()+1,atomic.Order.Release)}
+    }
 }
 
 up fn Hosted.reset_to(h: *Hosted, frame: i64) -> void ! acore.AudioErr { return h.live.reset_to(frame) }

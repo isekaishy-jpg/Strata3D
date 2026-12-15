@@ -5,12 +5,17 @@
 //! grid started, so cuts and stingers can land on the next beat or bar of the engine's clock.
 use kit.math.linalg as v
 use kit.audio.core as acore
-use kit.synth.engines as seng
+use kit.music.timeline
+use kit.music.project
+use kit.music.transport
+use kit.music.freeze
+use kit.synth.values
 use kit.synth.core as sc
 use kit.music.adaptive
 use kit.music.score
 use kit.music.gen
 use kit.music.player
+use kit.music.performance as perf
 use std.mem
 use std.math
 use std.atomic
@@ -115,154 +120,65 @@ up fn Generation.take(g: *Generation) -> Clip {
 
 // ---- live scores --------------------------------------------------------------------------------
 
-/// A note starting or ending, at a frame of the score.
-up type ScoreEvent = {
-    frame: i64 = 0, on: bool = true, id: i64 = 0, track: i64 = 0, patch: i64 = 0,
-    pitch: i64 = 60, velocity: f64 = 0.8, pan: f64 = 0.0, cutoff: f64 = -1.0, slide: bool = false,
-}
+up use kit.music.timeline.Event as ScoreEvent
 
 let PLAY: i32 = 1
 let HALT: i32 = 2
+up let SET_MACRO:i32=3
 
 /// A `kit.music` score played live, sample-accurately, on its own polysynth. It loops at the end of
 /// its last bar, or plays once and lets its notes ring out.
 up type Sequence = {
-    events: ?*ScoreEvent = null, count: i64 = 0, next: i64 = 0,
-    cursor: i64 = 0, length: i64 = 0, looping: bool = true, playing: bool = true,
-    rate: i64 = 48000,
-    synth: seng.PolySynth,
+    count:i64=0, cursor:i64=0, length:i64=0, looping:bool=true, playing:bool=true,
+    rate:i64=48000, plan:timeline.Plan, bank:perf.Bank=perf.Bank{},
 }
 
-fn sort_events(e: *ScoreEvent, n: i64) {
-    var gap = n/2
-    loop gap > 0 {
-        loop i in gap..n {
-            let t = e[i]
-            var j = i
-            loop j >= gap {
-                let p = e[j - gap]
-                // Note-offs go before note-ons on the same frame.
-                let less = t.frame < p.frame || (t.frame == p.frame && !t.on && p.on)
-                if !less { break }
-                e[j] = p
-                j -= gap
-            }
-            e[j] = t
-        }
-        gap /= 2
-    }
+/// Compile and resolve portable instrument IDs off the device thread.
+/// The catalog must outlive the stream. The score may be freed immediately.
+up fn sequence_bank(piece:*score.Score,rate:i64,looping:bool,bank:perf.Bank)->Sequence ! timeline.Error {
+    let plan=timeline.prepare(&mem.heap,piece,rate,-1,bank) catch |ex| {return err(ex)}
+    var q=Sequence{rate:rate,looping:looping,bank:bank,plan:plan,count:plan.events.len}
+    q.length=if looping {piece.tick_to_frame(piece.loop_ticks(),rate)}else{piece.tick_to_frame(piece.total_ticks(),rate)+rate*5/2}
+    if q.length<=0 {q.length=rate}
+    return ok(q)
 }
-
-/// Prepares `piece` to play live at `rate`, on the game thread. The score can be freed afterwards.
-up fn sequence(piece: *score.Score, rate: i64, looping: bool) -> Sequence {
-    var q = Sequence { rate: rate, looping: looping, synth: seng.PolySynth.init(&mem.heap, rate, 64) }
-    q.synth.fx_enabled = false
-    let n = piece.notes.len*2
-    if n == 0 { return q }
-    let e = mem.heap_alloc((n*sizeof(ScoreEvent)) as u64) as *ScoreEvent
-    var k: i64 = 0
-    loop i in 0..piece.notes.len {
-        let note = piece.notes.ptr[i]
-        if note.track < 0 || note.track >= piece.tracks.len { continue }
-        let tr = piece.tracks.ptr[note.track]
-        if tr.muted { continue }
-        e[k] = ScoreEvent { frame: piece.tick_to_frame(note.start_tick, rate), id: i + 1, track: note.track, patch: tr.patch_idx,
-            pitch: note.pitch, velocity: note.velocity*tr.gain, pan: sc.clamp(note.pan + tr.pan, -1.0, 1.0),
-            cutoff: note.cutoff_override, slide: note.slide }
-        e[k + 1] = ScoreEvent { frame: piece.tick_to_frame(note.start_tick + note.dur_tick, rate), on: false, id: i + 1, track: note.track }
-        k += 2
-    }
-    sort_events(e, k)
-    q.events = e
-    q.count = k
-    // Loop at the end of the last bar; played once, leave the notes 2.5 s to ring out.
-    let bar = score.bar_ticks(piece.meters.ptr[0].numerator, piece.meters.ptr[0].denominator)
-    let ticks = piece.total_ticks()
-    let bars = (ticks + bar - 1)/bar
-    q.length = if looping { piece.tick_to_frame(bars*bar, rate) } else { piece.tick_to_frame(ticks, rate) + rate*5/2 }
-    if q.length <= 0 { q.length = rate }
-    return q
+up fn sequence(piece:*score.Score,rate:i64,looping:bool)->Sequence{
+    return sequence_bank(piece,rate,looping,perf.Bank{}) catch {panic("Cannot prepare score")}
 }
 
 up fn Sequence.channels(q: *Sequence) -> i64 { return 2 }
 up fn Sequence.sample_rate(q: *Sequence) -> i64 { return q.rate }
 up fn Sequence.total_frames(q: *Sequence) -> i64 { return -1 }
 
-fn Sequence.restart(q: *Sequence) {
-    q.synth.all_notes_off()
-    q.cursor = 0
-    q.next = 0
-    q.playing = true
+fn Sequence.restart(q:*Sequence){
+    q.plan.rewind(true)
+    q.cursor=0
+    q.playing=true
 }
-
-up fn Sequence.reset_to(q: *Sequence, frame: i64) -> void ! acore.AudioErr {
+up fn Sequence.reset_to(q:*Sequence,frame:i64)->void ! acore.AudioErr{
+    if frame!=0 {return err(acore.AudioErr.NotImplemented)}
     q.restart()
     return ok()
 }
-
-/// Commands: kind 1 plays from the start, kind 2 halts (held notes are released).
-up fn Sequence.command(q: *Sequence, c: live.Command) {
-    if c.kind == PLAY { q.restart() }
-    if c.kind == HALT { q.synth.all_notes_off() q.playing = false }
+up fn Sequence.command(q:*Sequence,c:live.Command){
+    if c.kind==PLAY {q.restart()}
+    if c.kind==SET_MACRO {let _=q.plan.set_macro(c.a,c.b,c.x)}
+    if c.kind==HALT {q.plan.synth.all_notes_off() q.playing=false}
 }
-
-fn Sequence.dispatch(q: *Sequence) {
-    let e = q.events
-    if e == null { return }
-    loop q.next < q.count && e[q.next].frame <= q.cursor {
-        let ev = e[q.next]
-        if ev.on {
-            var p = seng.preset_by_index(ev.patch)
-            if ev.cutoff > 0.0 { p.cutoff_hz = ev.cutoff }
-            if ev.slide { p.play_mode = seng.PlayMode.Legato p.glide_s = 0.055 }
-            _ = q.synth.note_on_id(p, ev.track, ev.id, ev.pitch, ev.velocity, ev.pan)
-        } else { q.synth.note_off_id(ev.id) }
-        q.next += 1
-    }
-}
-
-// At the loop point: release what is still held, and go round.
-fn Sequence.wrap(q: *Sequence) {
-    let e = q.events
-    if e != null {
-        loop q.next < q.count {
-            if !e[q.next].on { q.synth.note_off_id(e[q.next].id) }
-            q.next += 1
-        }
-    }
-    q.cursor = 0
-    q.next = 0
-}
-
-up fn Sequence.render_frames(q: *Sequence, out: ?*f32, frames: i64, start_frame: i64) {
-    var done: i64 = 0
-    loop done < frames {
-        var step = frames - done
-        if q.playing {
-            q.dispatch()
-            let e = q.events
-            if e != null && q.next < q.count {
-                let until = e[q.next].frame - q.cursor
-                if until > 0 && until < step { step = until }
-            }
-            if q.cursor + step > q.length { step = q.length - q.cursor }
-        }
-        if out != null { q.synth.render_frames(&out[done*2], step, q.cursor) } else { q.synth.render_frames(null, step, q.cursor) }
-        done += step
-        if q.playing {
-            q.cursor += step
-            if q.cursor >= q.length {
-                if q.looping { q.wrap() } else { q.playing = false }
+up fn Sequence.render_frames(q:*Sequence,out:?*f32,frames:i64,start_frame:i64){
+    loop i in 0..frames{
+        if q.playing && q.looping && q.plan.frame>=q.length {q.plan.rewind(false)}
+        let x=q.plan.tick(q.bank,null,q.playing)
+        if out!=null {out[2*i]=x.l as f32 out[2*i+1]=x.r as f32}
+        if q.playing{
+            q.cursor+=1
+            if q.cursor>=q.length {
+                if q.looping {q.cursor=0} else {q.playing=false}
             }
         }
     }
 }
-
-up fn Sequence.free(q: *Sequence) {
-    q.synth.free()
-    mem.heap_free(q.events as ?*u8)
-    q.events = null
-}
+up fn Sequence.free(q:*Sequence){q.plan.free()}
 
 // ---- adaptive music -----------------------------------------------------------------------------
 
@@ -365,7 +281,24 @@ up fn Adaptive.free(a: *Adaptive) { a.player.free() }
 
 // ---- the director -------------------------------------------------------------------------------
 
-up type MusicTrack = { cue: i64 = -1, tempo: Tempo = Tempo {} }
+up type MusicTrack = {
+    frozen:i64=0, sections:i64=0, score_stream:bool=false,
+    cue: i64 = -1, tempo: Tempo = Tempo {}, track_count:i64=0,
+    macros:[16]i64=[0;16],
+}
+
+// Copy the controls the prepared program actually exposes. The game
+// thread must not inspect the renderer while the audio device is using it.
+fn MusicTrack.controls(t:*MusicTrack,p:*timeline.Plan){
+    t.score_stream=true
+    t.track_count=p.count
+    t.frozen=p.frozen_mask
+    loop i in 0..p.count {
+        if i>=16 {break}
+        let state=p.tracks[i].state
+        if state!=null {t.macros[i]=state.p.macros}
+    }
+}
 
 up let MAX_TRACKS: i64 = 16
 
@@ -408,13 +341,29 @@ up fn Music.clip(m: *Music, s: *system.AudioSystem, c: Clip, tempo: Tempo) -> i6
 }
 
 /// Adds a score, played live, as a track. The tempo is the score's opening tempo and meter.
-up fn Music.score(m: *Music, s: *system.AudioSystem, piece: *score.Score, looping: bool) -> i64 {
+up fn Music.score_bank(m: *Music, s: *system.AudioSystem, piece: *score.Score, looping: bool, bank: perf.Bank) -> i64 {
     if m.count >= MAX_TRACKS { return -1 }
     var cue = track_cue()
     cue.instances = 1
+    var stream=sequence_bank(piece,s.sample_rate(),looping,bank) catch {return -1}
     let id = s.cue(cue)
-    if system.host_live_owned(s, id, sequence(piece, s.sample_rate(), looping)) == null { return -1 }
-    return m.add(id, Tempo { bpm: piece.tempos.ptr[0].bpm, beats_per_bar: piece.meters.ptr[0].numerator })
+    if system.host_live_owned(s,id,stream)==null {stream.free();return -1}
+    let index=m.add(id, Tempo { bpm: piece.tempos.ptr[0].bpm, beats_per_bar: piece.meters.ptr[0].numerator })
+    if index>=0 {m.tracks[index].controls(&stream.plan)}
+    return index
+}
+
+/// Send a named-instrument macro index through the audio system's live queue.
+up fn Music.score_macro(m:*Music,s:*system.AudioSystem,track:i64,macro:i64,value:f64)->bool{
+    if m.current<0 || m.current>=m.count || track<0 || macro<0 || macro>=8 || !sc.is_finite(value){return false}
+    let t=&m.tracks[m.current]
+    if !t.score_stream || track>=t.track_count {return false}
+    if track<16 && ((t.frozen & 1<<track)!=0 || macro>=t.macros[track]) {return false}
+    return s.send(m.voice,live.Command{kind:SET_MACRO,a:track,b:macro,x:value})
+}
+
+up fn Music.score(m: *Music, s: *system.AudioSystem, piece: *score.Score, looping: bool) -> i64 {
+    return m.score_bank(s,piece,looping,perf.Bank {})
 }
 
 /// Adds `kit.music`'s adaptive player at `bpm` as a track, steered with `state`, `intensity` and
@@ -528,4 +477,51 @@ up fn Music.adaptive_transitions(m: *Music) -> i64 {
     let p = m.adaptive
     if p == null { return 0 }
     return atomic.load(&p.transitions, atomic.Order.Acquire)
+}
+
+/// A Studio production uses the same prepared inserts, mix, clip expansion
+/// and section clock as the standalone player. Only the bank remains borrowed.
+up let JUMP:i32=4
+up let FADER:i32=5
+up type Production={player:*transport.Player}
+up fn Production.channels(q:*Production)->i64{return 2}
+up fn Production.sample_rate(q:*Production)->i64{return q.player.sample_rate()}
+up fn Production.total_frames(q:*Production)->i64{return q.player.total_frames()}
+up fn Production.reset_to(q:*Production,frame:i64)->void ! acore.AudioErr{return q.player.reset_to(frame)}
+up fn Production.free(q:*Production){q.player.free()}
+up fn Production.render_frames(q:*Production,out:?*f32,n:i64,first:i64){q.player.render_frames(out,n,first)}
+up fn Production.command(q:*Production,c:live.Command){
+ let p=q.player
+ if c.kind==SET_MACRO{let _=p.plan.set_macro(c.a,c.b,c.x)}
+ if c.kind==JUMP{let _=p.section(c.a)}
+ if c.kind==FADER{p.fader(c.a,c.x)}
+ if c.kind==PLAY{p.restart(true)}
+ if c.kind==HALT{p.playing=false;p.plan.synth.all_notes_off()}
+}
+/// Keep the bank and any cache alive through AudioSystem.free(). Validate
+/// before registering the cue. The audio thread only reads prepared PCM.
+up fn Music.production_cached(m:*Music,s:*system.AudioSystem,doc:*project.Document,bank:perf.Bank,looping:bool,cache:?*freeze.Cache,issue:*values.Problem)->i64{
+ if m.count>=MAX_TRACKS{return -1}
+ let p=transport.prepare(&mem.heap,doc,bank,s.sample_rate(),issue)
+ if p==null{return -1}
+ if cache!=null && !cache.attach(p,doc){
+    p.free()
+    let _=issue.fail(0,"Frozen track data does not match this production")
+    return -1
+ }
+ p.looping=looping
+ var cue=track_cue()
+ cue.instances=1;cue.looping=looping
+ let id=s.cue(cue)
+ if system.host_live_owned(s,id,Production{player:p})==null{p.free();return -1}
+ let i=m.add(id,Tempo{bpm:doc.piece.tempos.ptr[0].bpm,beats_per_bar:doc.piece.meters.ptr[0].numerator})
+ if i>=0{m.tracks[i].controls(&p.plan);m.tracks[i].sections=doc.piece.markers.len}
+ return i
+}
+up fn Music.production(m:*Music,s:*system.AudioSystem,doc:*project.Document,bank:perf.Bank,looping:bool,issue:*values.Problem)->i64{
+ return m.production_cached(s,doc,bank,looping,null,issue)
+}
+up fn Music.section(m:*Music,s:*system.AudioSystem,index:i64)->bool{
+ if m.current<0 || m.current>=m.count || index<0 || index>=m.tracks[m.current].sections{return false}
+ return s.send(m.voice,live.Command{kind:JUMP,a:index})
 }

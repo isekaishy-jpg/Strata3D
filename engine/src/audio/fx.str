@@ -7,6 +7,7 @@
 use kit.audio.engine as eng
 use kit.audio.graph
 use kit.synth.fx as sfx
+use kit.dsp.chain as dsp
 use kit.synth.core as synthcore
 use std.mem
 use std.math
@@ -38,6 +39,8 @@ up type FxNode = {
     duck_release: i64,
     side: ?*FxNode,
     effects: [4]?Effect,
+    adapters:[4]?*Adapter,
+    delay:i64,
     count: i64,
     bypass: [4]i64,
     // Published by the audio thread: the level (RMS, followed).
@@ -210,6 +213,32 @@ up fn FxNode.add(n: *FxNode, e: Effect) -> bool {
     return true
 }
 
+type Adapter={rack:*dsp.Chain}
+up fn Adapter.process(q:*Adapter,buf:*f32,frames:i64,channels:i64){
+    if channels==2{q.rack.block(buf,frames,null);return}
+    if channels==1{
+        loop i in 0..frames{
+            let x=buf[i] as f64
+            let y=q.rack.tick(synthcore.Stereo{l:x,r:x},-1.0)
+            buf[i]=((y.l+y.r)*0.5) as f32
+        }
+    }
+}
+/// Prepare on the game thread. Callers must explicitly accept technical delay.
+up fn FxNode.insert(n:*FxNode,recipe:dsp.Recipe,budget:i64)->i64{
+    let i=atomic.load(&n.count,atomic.Order.Acquire)
+    if i>=MAX_EFFECTS || n.channels<1 || n.channels>2{return -1}
+    let rack=dsp.prepare(&mem.heap,recipe,n.rate)
+    if rack==null{return -1}
+    let lag=n.delay+rack.latency
+    if lag>budget{rack.free();return -1}
+    let a=mem.alloc_array[Adapter](&mem.heap,1)
+    a[0]=Adapter{rack:rack}
+    if !n.add(a){rack.free();mem.free_array[Adapter](&mem.heap,a,1);return -1}
+    n.adapters[i]=a;n.delay=lag
+    return lag
+}
+
 /// Takes effect `k` out of the path (or puts it back).
 up fn FxNode.set_bypass(n: *FxNode, k: i64, off: bool) {
     if k >= 0 && k < MAX_EFFECTS { atomic.store(&n.bypass[k], if off { 1 } else { 0 }, atomic.Order.Release) }
@@ -218,6 +247,10 @@ up fn FxNode.set_bypass(n: *FxNode, k: i64, off: bool) {
 /// Detaches the node and frees it. Its effects are the owner's to free, after this.
 up fn FxNode.free(n: *FxNode) {
     n.base.uninit() catch {}
+    loop i in 0..4{
+        let a=n.adapters[i]
+        if a!=null{a.rack.free();mem.free_array[Adapter](&mem.heap,a,1)}
+    }
     mem.heap_free(n as *u8)
 }
 

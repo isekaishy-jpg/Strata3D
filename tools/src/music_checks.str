@@ -2,11 +2,23 @@
 use kit.math.linalg as v
 use kit.audio.core as acore
 use std.math
+use std.env
+use std.fs
+use std.fmt
+use kit.synth.catalog
+use kit.synth.values
 use std.mem
 use kit.music.adaptive
+use kit.music.project
+use kit.music.transport
+use kit.music.freeze
+use kit.sfx.event as effects
+use kit.strata3d.audio.procedural
 use kit.music.score
 use kit.music.gen
 use kit.music.player
+use kit.music.performance as perf
+use kit.synth.engines as seng
 use kit.strata3d.audio.system
 use kit.strata3d.audio.live
 use kit.strata3d.audio.music
@@ -255,4 +267,194 @@ test "generated music loops seamlessly and is the same for the same brief, on a 
     var same = true
     loop i in 0..(c.frames*2) { if o[i] != d[i] { same = false } }
     assert(same)
+}
+
+test "prepared bass patches, bends, accents and outgoing slides match irregular live blocks" {
+    var piece=score.Score.init(&mem.heap,"Bass",100.0,4,4)
+    defer piece.free()
+    let tr=piece.add_track("Patch",300,0,0.91,0.0)
+    piece.add_note(score.NoteEvent {track:tr,pitch:30,start_tick:0,dur_tick:600,slide:true,accent:0.93})
+    piece.add_note(score.NoteEvent {track:tr,pitch:34,start_tick:480,dur_tick:1160,bend_cents:170.0,macro_end:0.58})
+    var patch=seng.preset_by_index(52)
+    patch.design.drive=2.41
+    let bank=perf.Bank {slots:&patch,first:300,count:1}
+    var n:i64=0
+    let want=player.render_score_bank(&mem.heap,&piece,SR,0.75,-1,0.0,0.0,false,&n,bank)
+    defer mem.free_array[f32](&mem.heap,want,n*2)
+    var q=music.sequence_bank(&piece,SR,false,bank) catch {assert(false) return}
+    defer q.free()
+    var block=[0.0 as f32;1024]
+    let chunks=[17,213,512,110]
+    var pos:i64=0
+    var j:i64=0
+    var peak=0.0
+    loop pos<n {
+        let left=n-pos
+        let size=if left<chunks[j%4] {left} else {chunks[j%4]}
+        q.render_frames(&block[0],size,pos)
+        loop i in 0..(size*2) {
+            peak=math.max_f64(peak,math.abs_f64(block[i] as f64))
+            assert(block[i]==want[2*pos+i])
+        }
+        pos+=size
+        j+=1
+    }
+    assert(peak>0.05)
+}
+
+test "portable sampler and dual-table bass matches dry score and restart with variable block sizes" {
+    let root=env.get("STRATA_HOME",&mem.heap) catch {assert(false) return}
+    defer {if root!=null {mem.heap.free(root.ptr,(root.len+1) as u64,8)}}
+    let base:str=if root!=null {root} else {"../Strata"}
+    // Optional editor-exported Undertow variation with its rebound audition score.
+    let export_dir=env.get("STRATA_TEST_BASS",&mem.heap) catch {assert(false) return}
+    defer {if export_dir!=null {mem.heap.free(export_dir.ptr,(export_dir.len+1) as u64,8)}}
+    let path=if export_dir!=null {fmt.format(&mem.heap,"{}",export_dir)} else {fmt.format(&mem.heap,"{}/kit/synth/factory/bass/undertow-ii",base)}
+    defer mem.heap.free(path.ptr,path.len as u64,8)
+    var lib=catalog.Library.init(&mem.heap)
+    defer lib.free()
+    var issue=values.Problem{}
+    assert(lib.add(path,"instrument.sinst",&issue))
+    let file=fmt.format(&mem.heap,"{}/audition.sscore",path)
+    defer mem.heap.free(file.ptr,file.len as u64,8)
+    let text=fs.read_file(file,&mem.heap) catch {assert(false) return}
+    defer mem.heap.free(text.ptr,(text.len+1) as u64,8)
+    var sc=score.Score.from_text(&mem.heap,text)
+    defer sc.free()
+    assert(sc.controls.len==4 && sc.notes.len==4)
+    let bank=perf.Bank{library:&lib}
+    var n=0
+    let samples=player.render_score_bank(&mem.heap,&sc,SR,0.3,-1,0.0,0.0,false,&n,bank)
+    defer mem.free_array[f32](&mem.heap,samples,n*2)
+    var q=music.sequence_bank(&sc,SR,false,bank) catch {assert(false) return}
+    defer q.free()
+    let sizes=[37,256,18,511]
+    var buf=[0.0 as f32;1024]
+    var peak=0.0
+    loop pass in 0..2 {
+        var i=0
+        var j=0
+        loop i<n {
+            var k=sizes[j%4]
+            if k>n-i {k=n-i}
+            q.render_frames(&buf[0],k,i)
+            loop a in 0..2*k {
+                assert(buf[a]==samples[2*i+a])
+                peak=math.max_f64(peak,math.abs_f64(buf[a] as f64))
+            }
+            i+=k
+            j+=1
+        }
+        q.reset_to(0) catch {assert(false) return}
+    }
+    assert(peak>0.05 && peak<1.0)
+    q.render_frames(&buf[0],512,0)
+    q.command(live.Command{kind:music.SET_MACRO,a:0,b:2,x:1.0})
+    q.render_frames(&buf[0],512,512)
+    var diff=0.0
+    loop i in 0..1024 {diff=math.max_f64(diff,math.abs_f64((buf[i]-samples[1024+i]) as f64))}
+    assert(diff>0.0001)
+}
+
+test "a Studio production, adaptive jump and moving door use the game render path" {
+    let root=env.get("STRATA_HOME",&mem.heap) catch {assert(false);return}
+    defer {if root!=null{mem.heap.free(root.ptr,(root.len+1) as u64,8)}}
+    var arena=mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let base:str=if root!=null{root}else{"../Strata"}
+    var lib=catalog.Library.init(&mem.heap)
+    defer lib.free()
+    var issue=values.Problem{}
+    assert(lib.scan(fmt.format(&arena,"{}/kit/synth/factory",base),&issue))
+    let dir=fmt.format(&arena,"{}/examples/audio_studio/projects",base)
+    let doc=project.open(&mem.heap,fmt.format(&arena,"{}/Foundry.saudio",dir),&issue)
+    if doc==null{assert(false);return}
+    defer{if doc!=null{doc.free()}}
+    let raw=fs.read_file(fmt.format(&arena,"{}/Bulkhead.ssfx",dir),&arena) catch {assert(false);return}
+    let asset=effects.checked(raw,&issue)
+    if asset==null{assert(false);return}
+    let bank=perf.Bank{library:&lib}
+    var sys=started()
+    defer sys.free()
+    sys.listen(v.Vec3{},v.vec3(0.0,0.0,1.0),v.vec3(0.0,1.0,0.0),v.Vec3{})
+    let door=procedural.event_at(&sys,asset,dir,v.vec3(-2.0,0.0,1.0),true)
+    assert(sys.playing(door))
+    assert(procedural.adjust_event(&sys,door,effects.Controls{speed:1.4,wear:0.71}))
+    var data=[0.0 as f32;8192]
+    render_into(&sys,&data[0],4096)
+    var diff=0.0
+    loop i in 0..4096{diff+=math.abs_f64((data[i*2]-data[i*2+1]) as f64)}
+    assert(diff>0.01)
+    sys.move(door,v.vec3(2.0,0.0,1.0),v.Vec3{})
+    assert(procedural.finish(&sys,door))
+    var director=music.Music{}
+    let track=director.production(&sys,doc,bank,true,&issue)
+    assert(track>=0)
+    assert(director.play(&sys,track,0.0,music.Sync.Now)>=0)
+    assert(director.score_macro(&sys,2,0,0.88))
+    assert(director.section(&sys,3) && !director.section(&sys,5))
+    render_into(&sys,&data[0],4096)
+    var peak=0.0
+    loop i in 0..8192{peak=math.max_f64(peak,math.abs_f64(data[i] as f64))}
+    assert(peak>0.01 && peak<2.0)
+    assert(procedural.retrigger(&sys,door,209))
+    // Shorten only the quantization interval to exercise the jump without
+    // making the debug suite synthesize eight seconds at full polyphony.
+    doc.piece.markers.ptr[1].tick=48
+    let ptr=transport.prepare(&mem.heap,doc,bank,SR,&issue)
+    if ptr==null{assert(false);return}
+    var q=music.Production{player:ptr}
+    defer q.free()
+    q.command(live.Command{kind:music.JUMP,a:3})
+    q.render_frames(&data[0],1200,0)
+    assert(ptr.position==1200)
+    q.render_frames(&data[0],256,1200)
+    assert(ptr.position==1152000+256)
+}
+
+test "cached production keeps live score controls and rejects stale prints before cue registration" {
+    var lib=catalog.Library.init(&mem.heap)
+    defer lib.free()
+    var issue=values.Problem{}
+    let root=env.get("STRATA_HOME",&mem.heap) catch {assert(false);return}
+    defer {if root!=null{mem.heap.free(root.ptr,(root.len+1) as u64,8)}}
+    var arena=mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let base:str=if root!=null{root}else{"../Strata"}
+    assert(lib.scan(fmt.format(&arena,"{}/examples/audio_studio/instruments",base),&issue))
+    var piece=score.Score.init(&mem.heap,"Cache",120.0,4,4)
+    loop i in 0..3{
+        let t=piece.add_track("Voice",0,i,0.43,0.0)
+        piece.tracks.ptr[t].instrument="studio.keys.cinder"
+        piece.add_note(score.NoteEvent{track:t,pitch:41+5*i,dur_tick:72})
+    }
+    piece.add_marker(0,"Start")
+    piece.add_marker(95,"B")
+    let doc=project.create(&mem.heap,piece)
+    defer doc.free()
+    doc.end_tick=150
+    doc.tail=0.1
+    let bank=perf.Bank{library:&lib}
+    assert(freeze.capture_mask(doc,bank,8,SR,&issue)==null)
+    let result=freeze.capture_mask(doc,bank,5,SR,&issue)
+    if result==null{assert(false);return}
+    var cache:freeze.Cache=result
+    defer cache.free()
+    assert(cache.track==0 && cache.extra[2]!=null)
+    var sys=started()
+    defer sys.free()
+    var director=music.Music{}
+    doc.buses[0].fader=2.0
+    assert(director.production_cached(&sys,doc,bank,true,&cache,&issue)<0 && director.count==0)
+    doc.buses[0].fader=0.0
+    let track=director.production_cached(&sys,doc,bank,true,&cache,&issue)
+    assert(track==0 && director.play(&sys,track,0.0,music.Sync.Now)>=0)
+    assert(!director.score_macro(&sys,0,0,0.7) && !director.score_macro(&sys,2,0,0.7))
+    assert(director.score_macro(&sys,1,4,0.7) && !director.score_macro(&sys,1,7,0.9))
+    assert(director.section(&sys,0))
+    var data=[0.0 as f32;8192]
+    render_into(&sys,&data[0],4096)
+    var peak=0.0
+    loop i in 0..8192{peak=math.max_f64(peak,math.abs_f64(data[i] as f64))}
+    assert(peak>0.001 && peak<1.1)
 }

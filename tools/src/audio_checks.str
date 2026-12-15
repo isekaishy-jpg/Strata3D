@@ -12,6 +12,8 @@ use kit.strata3d.audio.emitter
 use kit.strata3d.audio.live
 use kit.strata3d.audio.procedural as proc
 use kit.synth.sfx
+use kit.sfx.event
+use kit.dsp.chain
 use std.sync
 use std.time
 
@@ -410,4 +412,81 @@ test "a lost device is reported, reopened by tick, and its sounds carry on" {
     waited = 0
     loop (s.lost() || cursor(&s, vo) <= held) && waited < 300 { s.tick(0.01) time.sleep_ms(10) waited += 1 }
     assert(!s.lost() && s.reopened() >= 1 && cursor(&s, vo) > held && s.playing(vo))
+}
+
+test "finite emitters keep their source cursor through queued retriggers, rate changes and virtualization" {
+    var e = event.Event { duration: 1000.0, tail: 50.0 }
+    assert(e.add(event.Cue { kind: 13, hz: 220.0, ms: 0.0 }))
+    let p = event.prepare(&mem.heap, e, SR, ".")
+    if p == null { assert(false); return }
+    var emitter = proc.Emitter { player: p }
+    defer emitter.free()
+    var h = live.hosted(&emitter)
+    defer h.free()
+    var src = ssrc.SynthSource.init(&h) catch { assert(false); return }
+    let start = src.read(null, 36000) catch { assert(false); return }
+    assert(start == 36000 && !p.released)
+    assert(h.send(live.Command { kind: 71, a: 23 }))
+    let block = src.read(null, 480) catch { assert(false); return }
+    assert(block == 480 && p.time < 11.0 && h.total_frames() == 86400)
+    h.sleep(true)
+    let parked = src.read(null, 35520) catch { assert(false); return }
+    assert(parked == 35520 && h.total_frames() == 86400)
+    h.sleep(false)
+    assert(h.send(live.Command { kind: 73, a: 1000, x: 2.0, y: 0.1, z: 0.8 }))
+    let changed = src.read(null, 480) catch { assert(false); return }
+    let next = src.read(null, 480) catch { assert(false); return }
+    assert(changed == 480 && next == 480 && !p.released)
+    let tail = src.read(null, 48000) catch { assert(false); return }
+    assert(tail > 7000 && tail < 9000 && p.released && p.release_ms > 49.9)
+    src.seek(0) catch { assert(false); return }
+    assert(h.total_frames() == 50400 && !p.released && p.source_frame == 0)
+}
+
+test "live event budget backs off rapidly and recovers with headroom" {
+    var governor=system.Governor{}
+    assert(governor.advance(16,0.5,0.1,0.1)==16)
+    assert(governor.advance(16,0.5,1.0,0.02)==16)
+    assert(governor.advance(16,0.5,1.0,0.04)==8)
+    loop i in 0..12 { _=governor.advance(16,0.5,0.20,0.1) }
+    assert(governor.cap==9)
+    assert(governor.advance(16,0.0,2.0,0.1)==16)
+}
+
+test "event budgets preserve deadlines, generation and bus contracts" {
+    var s=system.AudioSystem{}
+    var cfg=system.offline(SR)
+    cfg.max_events=1
+    assert(s.start(cfg))
+    defer s.free()
+    var fx=chain.Recipe{}
+    assert(fx.add(chain.Spec{kind:0}))
+    assert(s.insert(bus.Bus.World,fx,-1)<0)
+    assert(s.insert(bus.Bus.World,fx,0)==0)
+    var e=event.Event{duration:125.0,tail:125.0}
+    assert(e.add(event.Cue{kind:0,ms:20.0}))
+    let id=proc.register_event(&s,e,".",false,32)
+    assert(s.importance(id,1.0))
+    var stale=id;stale.serial+=1
+    assert(!s.importance(stale,2.0))
+    var ids:[32]system.Voice=[system.Voice{};32]
+    loop i in 0..32 {
+        ids[i]=s.play_asset(id,v.Vec3{x:i as f64})
+        assert(ids[i].valid())
+    }
+    s.tick(0.0)
+    let p=s.pressure()
+    assert(p.audible==1 && p.parked==31)
+    _=listen_for(&s,3000)
+    s.move(ids[0],v.Vec3{x:99.0},v.Vec3{})
+    s.move(ids[31],v.Vec3{},v.Vec3{})
+    s.tick(0.0625)
+    _=listen_for(&s,512)
+    let silence=listen_for(&s,512)
+    assert(silence.left<0.00001 && silence.right<0.00001)
+    _=listen_for(&s,12000)
+    s.tick(0.25)
+    loop i in 0..32{assert(!s.playing(ids[i]))}
+    let next=s.play_asset(id,v.Vec3{})
+    assert(next.valid() && !s.playing(ids[0]))
 }
