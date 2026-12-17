@@ -1,0 +1,40 @@
+[layouts]
+Validated 71 embedded modules and 15 material interfaces
+[importer]
+RIG_OK shuffled nodes, helper socket, shared joints, bind omission, sparse morph, 3 interpolations
+[scene_lab]
+occluders=1 compact=true vertices=45/18615
+occluders=0 compact=true vertices=18615/18615
+HIZ_OK 3 x 16 views incl odd size, moving occluder, fence, disappearance, near crossing, FOV
+SCENE_OK 18 frames HDR, motion, depth, alpha and color matched, resize, history isolation, device rebake passed
+[effects_lab]
+EFFECTS_OK peak=7949 dropped=313
+[optics_lab]
+OPTICS_OK
+[visit-smoke]
+Observatory seed=142228769 meshes=126 triangles=410936
+Bookmark written=true
+Bookmark restored=true
+iterations=22 rebind=true minimize=true restore=true device=1677624861090900 flags=187 uploads=1973120
+[terrain]
+TERRAIN_SMOKE_OK frames=30 sim_ticks=120 world_rev=3
+[openpbr]
+=== Strata3D OpenPBR (all) PASSED ===
+[weather]
+WEATHER_OK 54 fixed + 72 flying, published=214
+[pressure]
+DRAIN 0 bytes=50333344 evictions=23 views=0
+DRAIN 1 bytes=50333344 evictions=47 views=0
+DRAIN 2 bytes=50333344 evictions=71 views=0
+[rigs]
+RIGS_OK captures=36 faces_pending=1
+[deep]
+lookup checkpoint=7500 ns_per_hit=34
+churn 7500 evicted=7500 textures=5 sets=3 heap=1370240 payload=340 resident=62995408
+lookup checkpoint=10000 ns_per_hit=27
+churn 10000 evicted=10000 textures=5 sets=3 heap=1370240 payload=340 resident=62995408
+[fallback]
+OPENPBR_SMOKE_OK: panel_aff=217 seam_pairs=41 lod_matched=462 gpu_ok=true
+[endurance]
+SOAK frames=4096 bytes=62414592 samplers=1 allocations=841
+SOAK frames=4096 bytes=62414592 samplers=1 allocations=841

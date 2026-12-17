@@ -138,6 +138,7 @@ fn Sound.step(o: *Sound, s: *system.AudioSystem, m: Material, impulse: f64, size
 /// Footsteps by distance walked, landings by fall speed, and jumps, on the surface underfoot.
 /// Call after the character's tick.
 up fn Sound.character(o: *Sound, s: *system.AudioSystem, sc: *scene.Scene, c: *character.Character, dt: f64) {
+    o.feet.rest(s)
     let feet = c.feet()
     let ev = c.events
     if ev.teleported { o.walked = 0.0 return }
@@ -184,6 +185,7 @@ fn was_touching(sc: *scene.Scene, a: i32, b: i32) -> bool {
 /// Rigid bodies that have just struck something, as impacts where they touched, by the moving
 /// body's material and the speed it lost. Call after the scene's `end`.
 up fn Sound.physics(o: *Sound, s: *system.AudioSystem, sc: *scene.Scene) {
+    o.knocks.rest(s)
     let ms = &sc.rigid.manifolds
     loop k in 0..ms.len {
         let m = &ms.ptr[k]

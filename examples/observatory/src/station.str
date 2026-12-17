@@ -1,0 +1,212 @@
+//! One retained world for inspection, motion captures and timing.
+//! Physics steps at 60 Hz. A camera cut can seek without advancing
+//! animation while TAA is accumulating at a single tick.
+use actuator
+use crossing
+use hoist
+use machine
+use inspector
+use tour
+use hall
+use works.p
+use kit.strata3d.gpu.display
+use kit.physics.world as phys
+use kit.strata3d.render.render
+use kit.strata3d.render.scene
+use kit.strata3d.render.settings
+use kit.strata3d.render.features
+use kit.strata3d.render.outdoors
+use works
+use kit.strata3d.render.particles as draw
+use kit.strata3d.assets.retained
+use kit.strata3d.assets.world
+use kit.strata3d.assets.residency
+use kit.strata3d.core.media
+use kit.strata3d.environment.weather
+use kit.strata3d.effects.particles
+use kit.strata3d.core.colour
+use kit.strata3d.core.emitters
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.water.waves
+use kit.math.linalg as v
+use std.fmt
+use std.math as m
+use std.time
+
+// Shared with the bookmark validator. Captured meters are FP16.
+up let EXPOSURE_LOW=0.53
+up let EXPOSURE_HIGH=2.85
+up type Station={
+    links:*actuator.Pair,
+    data:*scene.Library,s:*retained.Scene,w:*world.World,air:*outdoors.System,
+    bot:*machine.Body,source:*inspector.Source,agent:*inspector.Agent,ropes:*hoist.Lines,
+    lift:world.Entity,dish:world.Entity,door:world.Entity,bulb:world.Entity,
+    field:*hall.Field,foam:*particles.Pool,plan:*residency.Plan,deviation:f64,
+    high:bool=false,streaming:bool=true,door_open:f64=1.0,lamp:bool=false,
+    settled:bool=false,serial:u64=0,stepped:i64= -1,robot:i64=0,last_view:u64=0,last_route:i64= -1,
+    last_distance:f64=0.0,stream_us:i64=0,pumps:i64=0,ready:bool=false,
+    restore_meter:f64=0.0,overlays:bool=false,shade:i64= -1,lock_door:i64= -1,lock_light:i64= -1,
+    trial:i64= -1,cut:bool=true,telemetry:bool=false,uploads:u64=0,
+    occurrences:u32=0,debug:bool=false,
+}
+up fn Station.populate(a:*Station,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    let socket=world.mat4_point(world.transform_to_mat4(crossing.drive(a.air.time)),a.agent.lamp)
+    if g==null {return false}
+    g.scene.ambient=(0.86+0.14*m.clamp_f64((a.air.sky.elevation+0.15)/0.34,0.0,1.0)) as f32
+    if !a.data.submit(a.s,r,0) || !hall.light(r,a.lamp) ||
+        !emitters.point(&g.scene,socket,2.4,emitters.Power {rgb:p(0.6,1.23,1.5)}) {return false}
+    let night=m.clamp_f64((0.09-a.air.sky.elevation)*4.0,0.0,1.0)
+    if !emitters.point(&g.scene,p(12.52,5.53,-10.49),8.3,emitters.Power {rgb:p(4.0,2.3,1.16).scale(1.0+night*11.0)}) {return false}
+    loop i in 0..5 {
+        if !emitters.point(&g.scene,p(-25.04-2.38*i as f64,12.67,0.0),6.0,emitters.Power {rgb:p(14.0,9.2,5.86)}) {return false}
+    }
+    if night>0.0 {
+        if !emitters.point(&g.scene,p(23.1,13.4,3.36),12.0,emitters.Power {rgb:p(147.0,208.0,249.0).scale(night)}) ||
+            !emitters.point(&g.scene,p(27.85,9.41,-9.56),8.1,emitters.Power {rgb:p(96.0,59.0,24.0).scale(night)}) {return false}
+        loop i in 0..4 {
+            if !emitters.point(&g.scene,p(-15.2+10.2*i as f64,10.9,1.2),9.0,emitters.Power {rgb:p(84.0,49.5,21.2).scale(night)}) {return false}
+        }
+    }
+    return true
+}
+fn Station.animate(a:*Station,k:tour.Key) -> bool {
+    let t=k.tick
+    let s=a.air
+    s.time=t as f64/60.0
+    s.sky=tour.climate(if a.shade>=0 {a.shade} else {t})
+    a.door_open=if a.lock_door<0 {tour.opening(t)} else {a.lock_door as f64}
+    a.lamp=if a.lock_light<0 {tour.lit(t)} else {a.lock_light==1}
+    let w=a.w
+    let rotation=crossing.drive(s.time)
+    if !w.set_position(a.door,p(hall.door_x(a.door_open),0.0,0.0)) || !w.set_visible(a.bulb,a.lamp) ||
+        !w.set_position(a.lift,p(0.0,hoist.floor(s.time),0.0)) || !w.set_transform(a.dish,rotation) || !a.links.track(w,rotation) {return false}
+    // A rotating work table carries the rig and socket light as one.
+    let step=(t%240)+1
+    if step<a.robot || a.robot==0 {
+        a.agent.destroy()
+        a.agent.*=a.source.spawn(p(23.72,11.59,6.15))
+        a.agent.walker.yaw=1.57079632679
+        a.robot=0
+    }
+    var floor=[phys.box(p(20.0,11.0,5.6),p(27.0,11.59,7.25))]
+    loop a.robot<step {
+        a.robot+=1
+        // Walk short patrols without changing the physical support height.
+        a.agent.walker.yaw=if a.robot<=60 || a.robot>180 {1.57079632679} else {-1.57079632679}
+        if !a.agent.advance(a.robot as u64,floor[0..1],0.74) {return false}
+    }
+    if !a.bot.sync(w,a.agent) {return false}
+    // Replay the live lifetime on seeks. Impacts are rising crossings
+    // of the seaward edges on the two outer piles, in fixed simulation time.
+    if t!=a.stepped {
+        let pool=a.foam
+        var start=a.stepped+1
+        if t<start || t-start>320 {
+            start=m.max_i64(0,t-320)
+            pool.items.len=0
+            s.wake=waves.Wake {}
+        }
+        loop i in start..(t+1) {
+            s.time=i as f64/60.0
+            loop k in 0..2 {
+                let x=works.dock_x(k)-0.21
+                let z=works.dock_z(3)
+                let wave=s.sea.sample(x,z,s.time)
+                if wave.velocity.y<0.12 || wave.point.y<0.092 || wave.point.y>0.12 {continue}
+                if s.sea.sample(x,z,s.time-1.0/60.0).point.y>=0.092 {continue}
+                let power=m.clamp_f64(wave.velocity.y*1.32,0.2,0.91)
+                pool.seed=8773+i as u32+71*k as u32
+                _=s.splash(pool,0,p(x,0.0,z),power)
+                pool.sources[1].origin=pool.sources[0].origin
+                pool.sources[1].velocity=wave.velocity.add(p(-0.31,0.41,0.0))
+                _=pool.burst(1,7)
+            }
+            pool.tick(1.0/60.0)
+        }
+        s.time=t as f64/60.0;a.stepped=t
+    }
+    a.s.sync(w)
+    return true
+}
+fn Station.pump(a:*Station,r:*render.Renderer,cam:render.Camera) -> bool {
+    if !a.streaming {a.ready=true;return true}
+    let d=cam.eye.sub(p(0.0,7.0,-2.0)).length()
+    let start=time.now_ns()
+    let plan=a.plan
+    let h=r.client_height as f64
+    let lead=m.max_f64(0.0,a.last_distance-d)
+    a.pumps=0
+    plan.begin(residency.Limits {io:4000000,upload:4000000,publish:2,hold:3})
+    if !plan.request(0,residency.Demand {pixels:h*cam.focal*2.08/m.max_f64(d,1.0),distance:d,approach:lead}) ||
+       !plan.request(1,residency.Demand {pixels:0.0,distance:d,error:h*cam.focal*a.deviation/m.max_f64(1.0,d-4.0)/2.0}) {return false}
+    r.begin_mesh(cam)
+    if !a.data.pump(plan,r) {return false}
+    a.pumps+=1;a.uploads+=plan.stats.uploaded as u64
+    a.ready=true
+    loop i in 0..2 {
+        let item=&plan.items.ptr[i]
+        if item.target!=item.level || item.want!=item.level {a.ready=false}
+    }
+    a.last_distance=d;a.stream_us=((time.now_ns()-start)/1000) as i64
+    return true
+}
+up fn Station.draw_frame(a:*Station,r:*render.Renderer,k:tour.Key) -> bool {
+    let cam=tour.camera(k)
+    let g=r.gpu
+    if g==null {return false}
+    // The settings panel can recreate the Vulkan device mid-visit.
+    g.curve=display.FILMIC
+    if !r.select_view(k.view,r.color.pixels.width,r.color.pixels.height) {return false}
+    a.serial+=1;g.timeline.parent=a.serial
+    let cut=a.cut || a.last_view!=k.view || a.last_route!=k.route
+    if cut {g.cut_history()}
+    if !a.animate(k) || !a.pump(r,cam) {return false}
+    g.timeline.stream_us=a.stream_us
+    let pose=a.ropes.sample(a.air.time)
+    if !a.bot.stage(r,a.serial,cut) || !a.ropes.track.stage(r,a.ropes.id,a.serial,cut,pose) {return false}
+    let air=a.air
+    let high=a.high
+    g.medium=outdoors.marine(&air.sky,high)
+    if !g.medium.add(media.Local {center:p(35.5,10.1,-6.93),half:p(6.36,2.23,3.2),edge:0.25,
+        material:media.Medium {scattering:p(0.013,0.011,0.009),g:0.43}}) {return false}
+    if !r.view_quality(settings.Override {}) {return false}
+    if r.hwnd==null {r.begin_mesh(cam)} else {r.begin(cam,0x132430)}
+    var finish=colour.Finish {enabled:true,automatic:true,low:EXPOSURE_LOW,high:EXPOSURE_HIGH,middle:0.16,rate:3.8,
+        grade:colour.Grade {bloom:0.072,threshold:1.42,contrast:1.0,saturation:1.065,sharpness:0.23,vignette:0.21}}
+    if a.restore_meter>0.0 {finish.low=a.restore_meter;finish.high=a.restore_meter}
+    let opts=features.Options {sky:true,ocean:true,stable:true,specular_filter:true,finish:finish}
+    if !features.apply(r,air,opts) || !a.populate(r) {return false}
+    if g.allow_field {
+        if !a.field.apply(r,a.door_open,a.lamp,air.sky.tint.scale(0.23),a.settled) {return false}
+    } else {g.field.enabled=false}
+    if g.translucent.limit>0 {
+        if !hall.glazing(r) {return false}
+        draw.spray(&g.translucent,cam,a.foam,air.sky.energy().scale(0.16).add(air.sky.tint.scale(0.26)))
+    }
+    if a.trial>=0 {
+        g.occlusion=(a.trial&1)!=0
+        g.ssgi=(a.trial&2)!=0
+        g.indirect=g.occlusion || g.ssgi
+    }
+    if a.telemetry {
+        if !g.measure_meshes() {return false}
+    } else {r.finish()}
+    if r.failed_gpu {return false}
+    if r.hwnd!=null {
+        let status=r.present()
+        if status<0 {return false}
+        if status==0 {a.cut=true;return true}
+    }
+    if !a.bot.commit(r) || !a.ropes.track.commit(r,pose,true) {return false}
+    a.restore_meter=0.0
+    a.cut=false;a.last_route=k.route;a.last_view=k.view
+    if g.pyramid_bytes>0 && g.occluder_draws>0 {a.occurrences=a.occurrences|2}
+    if g.plan.field_bytes>0 {a.occurrences=a.occurrences|4}
+    if g.plan.media_rows>0 && g.plan.cloud_rows>0 {a.occurrences=a.occurrences|8}
+    if g.translucent.items.len>8 {a.occurrences=a.occurrences|16}
+    if g.skins.runs>0 {a.occurrences=a.occurrences|32}
+    if g.raster.active {a.occurrences=a.occurrences|64}
+    if g.history.adapted {a.occurrences=a.occurrences|128}
+    return true
+}

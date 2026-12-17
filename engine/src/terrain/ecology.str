@@ -1,0 +1,159 @@
+//! Cosmetic vegetation cells. The existing terrain recipe, collision mesh
+//! and navigation world remain authoritative. Evaluate actual upward SDF
+//! crossings, including ledges above the base height and holes below it.
+use kit.strata3d.terrain.terrain_gen as tg
+use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.sdf_field as sf
+use kit.procgen.sample
+use kit.math.linalg as v
+use std.vec
+use std.mem
+use std.math as m
+
+up type Site={
+    pos:v.Vec3,normal:v.Vec3,material:i32,
+    slope:f64,rock:f64,exposure:f64,moisture:f64,excluded:bool,
+}
+type Column={r:*tg.TerrainRecipe,x:f64,z:f64,height:f64,inv:f64}
+fn Column.at(c:*Column,y:f64) -> f64 {
+    let base=sf.FieldSample {d:(y-c.height)*c.inv,mat:0,source_id:0,lipschitz:1.0}
+    return c.r.vol_ops.sample_from(v.vec3(c.x,y,c.z),base,true).d
+}
+fn gradient(h:*tw.HybridVolume,p:v.Vec3) -> v.Vec3 {
+    let x=v.vec3(0.04,0.0,0.0);let y=v.vec3(0.0,0.04,0.0);let z=v.vec3(0.0,0.0,0.04)
+    return v.vec3(h.distance(p.add(x))-h.distance(p.sub(x)),
+        h.distance(p.add(y))-h.distance(p.sub(y)),h.distance(p.add(z))-h.distance(p.sub(z))).normalize()
+}
+// A ceiling below an overhang can explicitly select the lower floor.
+// A ray starting in solid material first has to emerge into air.
+up fn surface(r:*tg.TerrainRecipe,x:f64,z:f64,ceiling:f64) -> ?Site {
+    var stamp:i32= -1;var tmp:i32= -1
+    var height=r.eval_height(x,z,&stamp)
+    let dx=r.eval_height(x+0.5,z,&tmp)-r.eval_height(x-0.5,z,&tmp)
+    let dz=r.eval_height(x,z+0.5,&tmp)-r.eval_height(x,z-0.5,&tmp)
+    var normal=v.vec3(-dx,1.0,-dz).normalize()
+    var mat=r.eval_material(x,height,z,normal.y,stamp)
+    if tw.chunk_needs_volume(r,x,x,z,z) {
+        var c=Column {r:r,x:x,z:z,height:height,inv:normal.y}
+        var hi=height+1.0;var low=height-1.0
+        loop i in 0..r.vol_ops.ops.len {
+            let op=&r.vol_ops.ops.ptr[i]
+            if !op.active || x<op.lo.x-1.0 || x>op.hi.x+1.0 || z<op.lo.z-1.0 || z>op.hi.z+1.0 {continue}
+            hi=m.max_f64(hi,op.hi.y+1.0);low=m.min_f64(low,op.lo.y-1.0)
+        }
+        hi=m.min_f64(hi,ceiling)
+        var above=c.at(hi)
+        var found=false
+        loop j in 0..1024 {
+            if hi<=low {break}
+            let next=hi-0.125
+            let d=c.at(next)
+            if above>0.0 && d<=0.0 {
+                var lo=next
+                loop k in 0..15 {
+                    let y=(lo+hi)*0.5
+                    if c.at(y)>0.0 {hi=y} else {lo=y}
+                }
+                height=(lo+hi)*0.5
+                found=true;break
+            }
+            above=d;hi=next
+        }
+        if !found {return null}
+        let p=v.vec3(x,height,z)
+        var field=tw.HybridVolume {recipe:r}
+        normal=gradient(&field,p)
+        mat=field.sample_full(p).mat
+        if field.distance(p.add(v.vec3(0.0,0.25,0.0)))<=0.0 {return null}
+    } else if height>=ceiling {return null}
+    let elevation=height-r.sea_level
+    var excluded=stamp==tg.MAT_PATH || mat==tg.MAT_PATH || mat==tg.MAT_RUST_STEEL ||
+        normal.y<0.52 || elevation<0.54 || m.abs_f64(x)>=r.world_half || m.abs_f64(z)>=r.world_half
+    loop k in 0..r.pads.len {
+        let pad=&r.pads.ptr[k]
+        let a=x-pad.x;let b=z-pad.z
+        if pad.active && a*a+b*b<(pad.radius+0.3)*(pad.radius+0.3) {excluded=true}
+    }
+    let slope=1.0-normal.y
+    let rock=if mat==tg.MAT_SCREE || mat==tg.MAT_CLIFF || mat==tg.MAT_BORED_ROCK {1.0}
+        else {sample.smoothstep(0.06,0.28,slope)}
+    let damp=tg.noise2(x*0.065,z*0.065,r.seed+%147)
+    let exposure=m.clamp_f64(elevation/22.0+normal.x*0.37,0.0,1.0)
+    let wet=m.clamp_f64(0.62+damp*0.45-exposure*0.53+0.3*(1.0-sample.smoothstep(1.0,4.0,elevation)),0.0,1.0)
+    return Site {pos:v.vec3(x,height,z),normal:normal,material:mat,slope:slope,
+        rock:rock,moisture:wet,exposure:exposure,excluded:excluded}
+}
+type Tile={x:i64,z:i64,dirty:bool=true,items:vec.Vec[tw.ScatterItem]}
+up type Garden={
+    cells:sample.Cells,tiles:vec.Vec[Tile],revision:u64=0,rebuilt:u64=0,probes:u64=0,
+}
+up fn Garden.new(alloc:mem.Allocator,seed:u64) -> Garden {
+    return Garden {cells:sample.Cells {seed:seed,spacing:2.0,separation:1.32},tiles:vec.Vec.new[Tile](alloc)}
+}
+up fn Garden.destroy(g:*Garden) {
+    loop i in 0..g.tiles.len {g.tiles.ptr[i].items.free()}
+    g.tiles.free()
+}
+up fn Garden.invalidate(g:*Garden,p:v.Vec3,radius:f64) {
+    let tile=8.0*g.cells.spacing
+    let pad=radius+0.55+g.cells.halo() as f64*g.cells.spacing
+    loop i in 0..g.tiles.len {
+        let t=&g.tiles.ptr[i]
+        let x=t.x as f64*tile;let z=t.z as f64*tile
+        if p.x+pad>=x && p.x-pad<=x+tile && p.z+pad>=z && p.z-pad<=z+tile {t.dirty=true}
+    }
+}
+fn fill(g:*Garden,t:*Tile,r:*tg.TerrainRecipe) -> bool {
+    var candidates=[sample.Candidate {id:0,x:0,y:0,point:sample.Point2 {},rank:0,level:0.0};64]
+    let n=g.cells.query(t.x*8,t.z*8,8,8,candidates[0..64])
+    if n==null {return false}
+    t.items.len=0
+    loop i in 0..n {
+        let c=&candidates[i]
+        let site=surface(r,c.point.x,c.point.y,100000.0)
+        g.probes+=1
+        if site==null || site.excluded {continue}
+        let q=((c.id>>32)&65535) as f64/65536.0
+        let kind=if site.rock>0.66 || site.moisture<0.17 || q<0.12 {tw.ScatterKind.ScreeRock}
+            else if q<0.44+site.exposure*0.37 {tw.ScatterKind.GrassClump} else {tw.ScatterKind.CoastalShrub}
+        let scale=(0.48+0.9*c.level)*(1.0-0.34*site.exposure)
+        t.items.push(tw.ScatterItem {world_id:c.id,kind:kind,pos:site.pos,normal:site.normal,
+            yaw:(c.id&65535) as f64*0.000095873799,scale:scale})
+    }
+    t.dirty=false;g.rebuilt+=1
+    return true
+}
+// Fixed ring. Reuse the previous occupant's storage on a wrap. Emit in
+// coordinate order so a revisit produces the same order as a fresh load.
+up fn Garden.move(g:*Garden,r:*tg.TerrainRecipe,eye:v.Vec3,radius:i64,out:*vec.Vec[tw.ScatterItem]) -> bool {
+    if radius<0 || radius>32 || g.cells.halo()<0 {return false}
+    let side=2*radius+1;let tile=g.cells.spacing*8.0
+    if !(m.abs_f64(eye.x)/tile<2000000.0 && m.abs_f64(eye.z)/tile<2000000.0) {return false}
+    let cx=m.floor(eye.x/tile) as i64;let cz=m.floor(eye.z/tile) as i64
+    var change=false
+    if g.tiles.len!=side*side {
+        loop i in 0..g.tiles.len {g.tiles.ptr[i].items.free()}
+        g.tiles.len=0
+        loop i in 0..(side*side) {g.tiles.push(Tile {x:0,z:0,items:vec.Vec.new[tw.ScatterItem](r.alloc)})}
+    }
+    loop j in 0..side {
+        loop i in 0..side {
+            let x=cx+i-radius;let z=cz+j-radius
+            let t=&g.tiles.ptr[((z%side+side)%side)*side+(x%side+side)%side]
+            if t.x==x && t.z==z && !t.dirty {continue}
+            t.x=x;t.z=z;t.dirty=true
+            if !fill(g,t,r) {return false}
+            change=true
+        }
+    }
+    if !change {return true}
+    out.len=0;g.revision+=1
+    loop j in 0..side {
+        loop i in 0..side {
+            let x=cx+i-radius;let z=cz+j-radius
+            let t=&g.tiles.ptr[((z%side+side)%side)*side+(x%side+side)%side]
+            loop k in 0..t.items.len {out.push(t.items.ptr[k])}
+        }
+    }
+    return true
+}

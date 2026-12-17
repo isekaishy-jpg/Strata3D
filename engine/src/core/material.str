@@ -19,6 +19,44 @@ up type Surface = {
 
 up let UNLIT: u32 = 1
 up let NO_BOUNCE: u32 = 2
+up let NO_SHADOW: u32 = 1024
+up let TWO_SIDED:u32=4096
+up let FLEX:u32=8192
+up let LEAF:u32=16384
+up let WOODY:u32=32768
+// Soften extrapolation across triangle edges on smooth terrain receivers.
+up let RELIEF:u32=65536
+// Single-surface static meshes. Keep base UVs, project a repeating detail
+// normal onto the three world planes at 64 texels per world unit. Its
+// linear alpha multiplies base colour (0.5 is neutral). Use for terrain
+// with a separately authored colour ramp, never on moving objects.
+up let WORLD_DETAIL:u32=131072
+// Static, opaque terrain. UV is the coordinate in an authored base/ORM
+// palette. Break up paint boundaries with triplanar detail height.
+up let WORLD_PAINT:u32=262144
+// Parallax occlusion (F4): the normal map's alpha is height (1 the surface, 0 the deepest point,
+// the convention WORLD_PAINT uses); every map is read at the UV the view ray meets that height.
+// Needs a normal map; ignored with WORLD_DETAIL, WORLD_PAINT and stacks.
+up let PARALLAX:u32=524288
+// The three rows carry wind XZ in metres/second, clock, and up to two
+// moving contact spheres. The shader clamps the resulting local shear.
+up type Wind={rows:[3][4]f32=[[0.0;4];3]}
+// The clock wraps every 20*pi seconds, a whole number of turns of both of
+// wind.glsl's gust waves (2.2 and 3.7 rad/s: 22 and 37 turns), so the sway
+// is seamless and stays precise in f32 however long the game runs.
+let WIND_PERIOD:f64=62.83185307179586
+up fn Wind.weather(w:*Wind,x:f64,z:f64,seconds:f64) {
+    var t=seconds-WIND_PERIOD*((seconds/WIND_PERIOD) as i64 as f64)
+    if t<0.0 {t+=WIND_PERIOD}
+    w.rows[0]=[(x*0.12) as f32,(z*0.12) as f32,t as f32,0.0]
+}
+up fn Wind.mover(w:*Wind,index:i64,x:f64,y:f64,z:f64,radius:f64) -> bool {
+    if index<0 || index>=2 || !(radius>=0.0 && radius<=100.0) {return false}
+    w.rows[index+1]=[x as f32,y as f32,z as f32,radius as f32]
+    return true
+}
+up let SKY: u32 = 64
+up let OCEAN: u32 = 128
 
 // Three rows of the affine object-to-world transform, followed by the material.
 up type Instance = {
@@ -34,4 +72,37 @@ up type Camera = {
     forward: [4]f32 = [0.0; 4],
     // The optional lighting prepass fills w with the inverse focal length in pixels.
     eye: [4]f32 = [0.0; 4],
+}
+
+// Epoch keys reference transient authoring rows. Generation keys hold table leases.
+// Each instance has an independent row selector in vertex binding 2.
+up type LayerId = { device: u64 = 0, epoch: u64 = 0, generation:u64=0, slot: u32 = 0 }
+up type Bound = { surface: Surface, key: LayerId }
+up let MAX_LAYERS: i64 = 65536
+up type Layers = {
+    coat: [4]f32 = [1.0,1.0,1.0,0.0],
+    coat_params: [4]f32 = [0.1,0.0,1.6,1.0],
+    fuzz: [4]f32 = [1.0,1.0,1.0,0.0],
+    extra: [4]f32 = [0.5,0.0,0.0,0.5],
+    film: [4]f32 = [1.4,0.0,0.0,0.0],
+    normal: [4]f32 = [0.0;4],
+    tangent: [4]f32 = [0.0;4],
+    coat_normal: [4]f32 = [0.0;4],
+    coat_tangent: [4]f32 = [0.0;4],
+    projection:[4]f32=[0.0;4], region:[4]f32=[0.0;4], mask:[4]f32=[0.0;4],
+    base:[4]f32=[0.0;4], params:[4]f32=[0.0;4], spec:[4]f32=[0.0;4], emission:[4]f32=[0.0;4],
+}
+
+// Oriented projector. center.w is 1 for object attachment, 0 for world.
+// Axes are unit length, w stores the half extent along each. Atlas mode
+// samples the linear RGBA marking sheet in plane 6 of the paint image.
+up type Decal = {
+    center:[4]f32=[0.0,0.0,0.0,1.0],
+    right:[4]f32=[1.0,0.0,0.0,0.5],
+    up_axis:[4]f32=[0.0,1.0,0.0,0.5],
+    facing:[4]f32=[0.0,0.0,1.0,0.1],
+    color:[4]f32=[1.0;4],
+    response:[4]f32=[0.45,0.0,0.0,0.5], // roughness, embossed slope, emission, minimum cosine
+    rect:[4]f32=[0.0,0.0,1.0,1.0],
+    animation:[4]f32=[0.0,0.0,0.0,100.0], // shape, start, lifetime (0 permanent), range
 }

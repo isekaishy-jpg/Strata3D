@@ -1,0 +1,201 @@
+//! Bounded ASCII LM-63-2002 Type C photometry. No external TILT files.
+//! Angles in degrees from the optical axis, horizontal zero along local X.
+//! Candela values include multiplier and ballast. Units apply to dimensions
+//! only. Absolute and relative measurements are never scaled by lamp lumens.
+use std.str as text
+use std.math as m
+use std.vec
+use std.mem
+
+up type Failure= | Revision | Tilt | Format | Type | Units | Extent | Angles | Intensity | Dark | Resolution
+type Reader={s:str,pos:i64=0}
+fn Reader.line(t:*Reader) -> str {
+    let a=t.pos
+    loop t.pos<t.s.len && t.s[t.pos]!=10 {t.pos+=1}
+    let b=t.pos
+    if b<t.s.len {t.pos+=1}
+    return text.trim(t.s[a..b])
+}
+fn space(b:u8) -> bool {return b==32 || b==9 || b==10 || b==13 || b==44}
+fn digit(b:u8) -> bool {return b>=48 && b<=57}
+fn Reader.skip(t:*Reader) {loop t.pos<t.s.len && space(t.s[t.pos]) {t.pos+=1}}
+fn Reader.take(t:*Reader,b:u8) -> bool {
+    if t.pos>=t.s.len || t.s[t.pos]!=b {return false}
+    t.pos+=1;return true
+}
+fn Reader.number(t:*Reader) -> f64 ! Failure {
+    t.skip()
+    let negative=t.take(45)
+    if !negative {_=t.take(43)}
+    var x=0.0;var n=0
+    loop t.pos<t.s.len && digit(t.s[t.pos]) {
+        x=10.0*x+(t.s[t.pos]-48) as f64;t.pos+=1;n+=1
+    }
+    if t.take(46) {
+        var factor=0.1
+        loop t.pos<t.s.len && digit(t.s[t.pos]) {
+            x+=factor*(t.s[t.pos]-48) as f64;t.pos+=1;n+=1;factor*=0.1
+        }
+    }
+    if n==0 || n>30 {return err(Failure.Format)}
+    if t.take(69) || t.take(101) {
+        let neg=t.take(45)
+        if !neg {_=t.take(43)}
+        if t.pos==t.s.len || !digit(t.s[t.pos]) {return err(Failure.Format)}
+        var power=0
+        loop t.pos<t.s.len && digit(t.s[t.pos]) {
+            power=10*power+(t.s[t.pos]-48) as i64;t.pos+=1
+            if power>32 {return err(Failure.Format)}
+        }
+        loop i in 0..power {x*=if neg {0.1} else {10.0}}
+    }
+    if (t.pos<t.s.len && !space(t.s[t.pos])) || x>1e18 {return err(Failure.Format)}
+    return ok(if negative { -x} else {x})
+}
+fn Reader.count(t:*Reader,limit:i64) -> i64 ! Failure {
+    let x=try t.number()
+    if x<1.0 || x>limit as f64 || x as i64 as f64!=x {return err(Failure.Extent)}
+    return ok(x as i64)
+}
+
+up type Profile={
+    nv:i64,nh:i64,vertical:[361]f64=[0.0;361],horizontal:[361]f64=[0.0;361],
+    cd:vec.Vec[f64],lumens:f64=0.0,dimensions:[3]f64=[0.0;3],
+}
+up fn Profile.destroy(p:*Profile) {p.cd.free()}
+// Exact integral of linear intensity against sin(theta) on one interval.
+fn band(a:f64,b:f64,x:f64,y:f64) -> f64 {
+    let slope=(y-x)/(b-a)
+    return x*m.cos(a)-y*m.cos(b)+slope*(m.sin(b)-m.sin(a))
+}
+fn vertical_flux(p:*Profile,j:i64) -> f64 {
+    var sum=0.0
+    loop i in 1..p.nv {
+        let k=j*p.nv+i
+        sum+=band(p.vertical[i-1]*m.PI/180.0,p.vertical[i]*m.PI/180.0,p.cd.ptr[k-1],p.cd.ptr[k])
+    }
+    return sum
+}
+up fn parse(source:str,alloc:mem.Allocator) -> Profile ! Failure {
+    if source.len>8388608 {return err(Failure.Extent)}
+    var t=Reader {s:source}
+    if !text.eq(t.line(),"IESNA:LM-63-2002") {return err(Failure.Revision)}
+    loop t.pos<source.len {
+        let line=t.line()
+        if text.starts_with(line,"TILT=") {
+            if !text.eq(line,"TILT=NONE") {return err(Failure.Tilt)}
+            break
+        }
+        if line.len>0 && line[0]!=91 {return err(Failure.Format)}
+    }
+    let lamps=try t.count(65536);let lumens=try t.number();let mult=try t.number()
+    let nv=try t.count(361);let nh=try t.count(361)
+    if (try t.number())!=1.0 {return err(Failure.Type)}
+    let unit=try t.number()
+    if unit!=1.0 && unit!=2.0 {return err(Failure.Units)}
+    var p=Profile {nv:nv,nh:nh,cd:vec.Vec.new[f64](alloc)}
+    var accepted=false;defer {if !accepted {p.destroy()}}
+    loop k in 0..3 {p.dimensions[k]=(try t.number())*(if unit==1.0 {0.3048} else {1.0})}
+    let ballast=try t.number();let reserved=try t.number();let watts=try t.number()
+    if lamps<1 || (lumens<=0.0 && lumens!= -1.0) || mult<=0.0 || ballast<=0.0 || reserved!=1.0 || watts<0.0 {return err(Failure.Format)}
+    loop i in 0..nv {
+        let x=try t.number()
+        if i>0 && x-p.vertical[i-1]<0.0001 {return err(Failure.Angles)}
+        p.vertical[i]=x
+    }
+    loop j in 0..nh {
+        let x=try t.number()
+        if j>0 && x-p.horizontal[j-1]<0.0001 {return err(Failure.Angles)}
+        p.horizontal[j]=x
+    }
+    let lo=p.vertical[0];let hi=p.vertical[nv-1];let sweep=p.horizontal[nh-1]
+    if nv<2 || (lo!=0.0 && lo!=90.0) || (hi!=90.0 && hi!=180.0) || p.horizontal[0]!=0.0 ||
+        (nh>1 && sweep!=90.0 && sweep!=180.0 && sweep!=360.0) {return err(Failure.Angles)}
+    p.cd.reserve(nv*nh)
+    loop k in 0..(nv*nh) {
+        let x=(try t.number())*mult*ballast
+        if !(x>=0.0 && x<=1e18) {return err(Failure.Intensity)}
+        if sweep==360.0 && k>=(nh-1)*nv && m.abs_f64(x-p.cd.ptr[k%nv])>1e-5*(1.0+x) {return err(Failure.Angles)}
+        p.cd.push(x)
+    }
+    t.skip()
+    if t.pos!=source.len {return err(Failure.Format)}
+    var prev=vertical_flux(&p,0)
+    if nh==1 {p.lumens=prev*2.0*m.PI} else {
+        loop j in 1..nh {
+            let now=vertical_flux(&p,j)
+            p.lumens+=(prev+now)*m.PI*(p.horizontal[j]-p.horizontal[j-1])/sweep
+            prev=now
+        }
+    }
+    if !(p.lumens>1e-10) {return err(Failure.Dark)}
+    accepted=true;return ok(p)
+}
+fn cell(a:[]f64,n:i64,x:f64) -> i64 {
+    var lo=0;var hi=n-1
+    loop hi-lo>1 {
+        let k=(lo+hi)/2
+        if a[k]>x {hi=k} else {lo=k}
+    }
+    return lo
+}
+up fn Profile.intensity(p:*Profile,theta:f64,phi:f64) -> f64 {
+    if !(theta>=p.vertical[0] && theta<=p.vertical[p.nv-1] && phi>=0.0 && phi<=360.0) {return 0.0}
+    var x=phi
+    let end=p.horizontal[p.nh-1]
+    if end<=180.0 && x>180.0 {x=360.0-x}
+    if end==90.0 && x>90.0 {x=180.0-x}
+    let i=cell(p.vertical[0..361],p.nv,theta)
+    let j=cell(p.horizontal[0..361],p.nh,x)
+    let f=(theta-p.vertical[i])/(p.vertical[i+1]-p.vertical[i])
+    let q=j*p.nv+i
+    let left=p.cd.ptr[q]*(1.0-f)+p.cd.ptr[q+1]*f
+    if p.nh==1 {return left}
+    let right=p.cd.ptr[q+p.nv]*(1.0-f)+p.cd.ptr[q+p.nv+1]*f
+    return left+(right-left)*(x-p.horizontal[j])/(p.horizontal[j+1]-p.horizontal[j])
+}
+
+// GPU-ready angular page integrates to one over the source's support.
+// A projected linear mask absorbs flux *after* normalization. Its border
+// is black. A zero tangent selects a bare profile with no projector.
+up type Page={
+    info:[4]f32=[0.0;4], // theta range in radians, tangent, reserved
+    angular:[4160]f32=[0.0;4160],
+    cookie:[4096]f32=[0.0;4096],
+}
+up fn Profile.bake(p:*Profile,dst:*Page) -> bool {
+    let low=p.vertical[0];let step=(p.vertical[p.nv-1]-low)/64.0
+    var flux=0.0
+    loop j in 0..64 {
+        var prev=0.0
+        loop i in 0..65 {
+            let x=p.intensity(low+step*i as f64,j as f64*5.625)
+            dst.angular[j*65+i]=x as f32
+            let theta=(low+step*i as f64)*m.PI/180.0
+            if i>0 {flux+=band(theta-step*m.PI/180.0,theta,prev,x)*m.PI/32.0}
+            prev=x
+        }
+    }
+    // Reject lobes too narrow for this table before normalizing.
+    if !(flux>1e-10 && m.abs_f64(flux/p.lumens-1.0)<=0.05) {dst.info=[0.0;4];return false}
+    loop k in 0..4160 {dst.angular[k]=(dst.angular[k] as f64/flux) as f32}
+    dst.info=[(low*m.PI/180.0) as f32,(p.vertical[p.nv-1]*m.PI/180.0) as f32,0.0,0.0]
+    return true
+}
+up fn Page.project(p:*Page,pixels:[]f32,tangent:f64) -> bool {
+    if pixels.len!=4096 || !(tangent>0.0001 && tangent<=100.0) {return false}
+    loop i in 0..4096 {if !(pixels[i]>=0.0 && pixels[i]<=1.0) {return false}}
+    loop i in 0..4096 {p.cookie[i]=pixels[i]}
+    p.info[2]=tangent as f32;return true
+}
+
+up let LIMIT:i64=16
+up type Bank={pages:vec.Vec[Page],revision:u64=0}
+up fn Bank.new(a:mem.Allocator) -> Bank {return Bank {pages:vec.Vec.new[Page](a)}}
+up fn Bank.destroy(b:*Bank) {b.pages.free()}
+up fn Bank.set(b:*Bank,slot:i64,page:*Page) -> bool {
+    if slot<0 || slot>b.pages.len || slot>=LIMIT || !(page.info[1]>page.info[0]) {return false}
+    if slot==b.pages.len {b.pages.push(page.*)} else {b.pages.ptr[slot]=page.*}
+    b.revision+=1;return true
+}
+

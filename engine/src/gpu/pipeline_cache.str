@@ -1,0 +1,103 @@
+//! Cache blobs are specific to an adapter and driver. Never give the
+//! driver partial data, a stale UUID or a cache from another implementation.
+use kit.strata3d.gpu.shaders
+use kit.vk.api as vk
+use kit.vk.dispatch as load
+use kit.vk.loader
+use std.mem
+use std.fs
+use std.path
+use std.env
+use std.fmt
+use std.time
+
+let MAX:u64=67108864
+up type Identity = { vendor:u32=0, device:u32=0, driver:u32=0, uuid:[16]u8=[0;16] }
+fn location(key:Identity,a:mem.Allocator) -> str {
+    let override=env.get("STRATA3D_CACHE",a) catch {return ""}
+    let root=env.get("LOCALAPPDATA",a) catch {return ""}
+    var dir=""
+    if override!=null { dir=override } else if root!=null { dir=path.join(root,"Strata3D",a) }
+    if dir.len==0 { return "" }
+    fs.mkdir_all(dir) catch {return ""}
+    return path.join(dir,fmt.format(a,"renderer-v2-{}-{}-{}.vkcache",key.vendor,key.device,key.driver),a)
+}
+
+fn digest(data:str) -> u64 {
+    var hash:u64=1469598103934665603
+    loop i in 0..data.len { hash=(hash^data.ptr[i] as u64)*%1099511628211 }
+    return hash
+}
+
+// A driver may append new pipelines while retaining every obsolete
+// shader. Once the blob exceeds MAX it can never be saved again. Start
+// fresh for a new shader generation and keep just one file per driver.
+fn stamp(data:str,source:str,split:bool) -> u64 {
+    let tag=if split {1 as u64} else {0 as u64}
+    return digest(data)^digest(source)^tag
+}
+fn checksum(data:str) -> u64 {
+    return stamp(data,shaders.SOURCE_DIGEST,shaders.SPLIT_DEPTH)
+}
+
+fn valid(data:str,key:Identity) -> bool {
+    if data.len<40 || data.len as u64>MAX+8 { return false }
+    let head=&data.ptr[8] as *u32
+    if head[0]!=32 || head[1]!=1 || head[2]!=key.vendor || head[3]!=key.device { return false }
+    loop i in 0..16 { if data.ptr[i+24]!=key.uuid[i] { return false } }
+    return (data.ptr as *u64)[0]==checksum(data[8..data.len])
+}
+up fn create(dev:*loader.Device,d:vk.VkDevice,key:Identity,out:*vk.VkPipelineCache) -> u64 {
+    let make=load.vkCreatePipelineCache(dev)
+    if make==null { return 0 }
+    var a=mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let name=location(key,&a)
+    let size=fs.file_size(name) catch {0}
+    var cfg=vk.VkPipelineCacheCreateInfo {}
+    if size>=40 && size as u64<=MAX+8 {
+        let data=fs.read_file(name,&a) catch {""}
+        if data.len==size && valid(data,key) {
+            cfg.initialDataSize=(size-8) as u64; cfg.pInitialData=&data.ptr[8]
+            if make(d,&cfg,null,out)==0 { return cfg.initialDataSize }
+        }
+    }
+    cfg=vk.VkPipelineCacheCreateInfo {}
+    if make(d,&cfg,null,out)!=0 { out.*=null }
+    return 0
+}
+
+up fn save(dev:*loader.Device,d:vk.VkDevice,key:Identity,cache:vk.VkPipelineCache) {
+    let get=load.vkGetPipelineCacheData(dev)
+    if get==null || cache==null { return }
+    var n:u64=0
+    if get(d,cache,&n,null)!=0 || n<32 || n>MAX { return }
+    var a=mem.Arena.new(&mem.heap)
+    defer a.destroy()
+    let name=location(key,&a)
+    if name.len==0 { return }
+    let buf=mem.try_alloc_bytes(&a,n as i64+8)
+    if buf==null || get(d,cache,&n,&buf[8])!=0 { return }
+    let data=buf[0..(n as i64+8)]
+    (buf as *u64)[0]=checksum(data[8..data.len])
+    if !valid(data,key) { return }
+    let tmp=fmt.format(&a,"{}.{}.tmp",name,time.now_ns())
+    defer { _=fs.delete_file(tmp) }
+    let bytes=fs.write_file(tmp,data) catch {return}
+    if bytes==data.len { fs.rename_file(tmp,name) catch {return} }
+}
+
+test "truncated, damaged and foreign pipeline blobs are rejected" {
+    var words=[0 as u64;6]
+    let data=(&words[0] as *u8)[0..48]
+    words[1]=4294967328
+    words[0]=stamp(data[8..48],"old",shaders.SPLIT_DEPTH)
+    assert(!valid(data,Identity {}))
+    words[0]=stamp(data[8..48],shaders.SOURCE_DIGEST,!shaders.SPLIT_DEPTH)
+    assert(!valid(data,Identity {}))
+    words[0]=checksum(data[8..48])
+    assert(valid(data,Identity {}))
+    assert(!valid(data,Identity {device:1}) && !valid(data[0..25],Identity {}))
+    words[5]=17
+    assert(!valid(data,Identity {}))
+}

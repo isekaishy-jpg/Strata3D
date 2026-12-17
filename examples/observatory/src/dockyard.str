@@ -1,0 +1,182 @@
+//! The route cache and the raw reference use exactly one source definition.
+use crossing
+use route
+use kit.strata3d.assets.cache
+use kit.strata3d.assets.storage
+use kit.strata3d.assets.bundle
+use kit.strata3d.assets.district
+use kit.strata3d.assets.asset
+use kit.strata3d.assets.cook
+use kit.texture.recipe
+use kit.texture.bake
+use kit.texture.stream
+use kit.texture.pages
+use kit.openpbr.color as colour
+use kit.jobs.runtime as jobs
+use std.fs
+use std.mem
+use std.math as m
+use std.fmt
+
+up let PATH="crossing.s3pk"
+let TEMP="crossing.s3pk.partial"
+// Canonical material authoring record. Bump when changing the remap or
+// the mesh construction procedure. Encoded recipe fields are hashed below.
+let RECORD="primer_v2 paint-red147 steel-noise amount0.42 low0.76 high0.97 scale0.48 coat0.26 rough0.42 contrast2.1"
+fn paint_source(j:i64) -> recipe.Recipe {
+    var spec=recipe.Recipe {kind:if j==0 {recipe.PAINT} else {recipe.STEEL},seed:route.SEED as u64+j as u64,
+        repeat:3,wear:0.045,relief:0.008}
+    if j==0 {spec.tint=colour.rgb(1.0,0.55,1.0)}
+    return spec
+}
+fn manifest(high:bool) -> [6]bundle.Source {
+    var h=cache.DepHasher.new()
+    h.add_str("finish",RECORD);h.add_u64(if high {512 as u64} else {256 as u64})
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    loop j in 0..2 {
+        var spec=paint_source(j)
+        h.add_str("layer",bake.encode(&spec,&a))
+    }
+    var list=[bundle.Source {id:1,kind:bundle.GEOMETRY,generator:2,
+        dependency:route.SEED as u64*256+if high {2 as u64} else {1 as u64},data:"-"};6]
+    loop k in 0..4 {
+        list[k+1]=bundle.Source {id:k as u64+2,kind:bundle.MAPS,generator:cook.VERSION,dependency:h.finish(),data:"-"}
+    }
+    list[5]=bundle.Source {id:6,kind:bundle.GROUP,generator:2,dependency:h.finish(),data:RECORD}
+    return list
+}
+up fn compile(runtime:*jobs.Runtime,high:bool,destination:mem.Allocator) -> ?[]u8 {
+    var arena=mem.Arena.pages(4194304);defer arena.destroy()
+    var empty=[0 as u8]
+    var planes=[bake.Maps {w:0,h:0,plane:0,data:empty[0..0]};2]
+    var baking=stream.Queue.new(runtime,67108864)
+    defer {assert(baking.destroy())}
+    loop j in 0..2 {
+        let spec=paint_source(j)
+        let size=if high {512} else {256}
+        if !baking.request(j as u64+1,1,spec,size,size,false) {return null}
+    }
+    // The settled image fixture explicitly waits for the two source
+    // layers before applying the authored tint and cooking the stack.
+    loop j in 0..2 {
+        let job=baking.find(j as u64+1)
+        if job==null {return null}
+        loop !job.delivered {
+            _=runtime.wait_owner_work(20)
+            _=runtime.pump(4,0) catch {return null}
+        }
+        let maps=baking.result(job.id,1)
+        if maps==null {return null}
+        planes[j]=maps
+        // Remap the blue shop-primer recipe to warm red at every mip.
+        if j==0 {
+            let base=planes[j].channel(0)
+            loop i in 0..(base.len/4) {
+                let r=base[i*4]
+                base[4*i]=m.min_i64(255,base[4*i+2] as i64*147/100) as u8
+                base[4*i+2]=r
+            }
+        }
+    }
+    let cooked=cook.stack(planes[0..2],false,67108864,&arena)
+    if cooked==null {return null}
+    var files=cooked
+    var panels=district.Group.new(crossing.JOINTS,crossing.GALVANIZED)
+    defer panels.destroy()
+    if !crossing.joints(&panels,high) {return null}
+    let finish=crossing.paint(crossing.GALVANIZED)
+    var list=manifest(high)
+    var encoded=panels.encode(finish,list[0].dependency);defer encoded.free()
+    list[0].data=encoded.ptr[0..encoded.len]
+    loop k in 0..4 {list[k+1].data=files.files[k]}
+    let bytes=bundle.cook(list[0..6],16777216,destination)
+    if bytes==null {return null}
+    return bytes
+}
+
+up type Sources={geometry:asset.Asset,planes:[]bake.Maps,index:?storage.Index=null}
+fn validate(g:*asset.Asset) -> bool {
+    return g.components.len==1 && g.components.ptr[0].lods.levels.len==2 &&
+        g.components.ptr[0].material_slot==crossing.GALVANIZED && g.components.ptr[0].layer==crossing.JOINTS as i64
+}
+fn from_file(a:mem.Allocator) -> ?Sources {
+    var list=manifest(false)
+    let key=bundle.fingerprint(list[0..6])
+    let handle=storage.open(PATH,16777216)
+    if handle==null {return null}
+    var file:storage.File=handle;defer file.close()
+    if key==null {return null}
+    let directory=file.directory(key,6,a)
+    if directory==null {return null}
+    var dir:bundle.Directory=directory
+    let record=dir.find(6,bundle.GROUP)
+    var text=[0 as u8;256]
+    if record==null || record.size!=RECORD.len || !file.read(record.offset,text[0..record.size]) ||
+        !record.verify(text[0..record.size]) || bake.digest(RECORD)!=record.hash {return null}
+    let idx=file.index(&dir,PATH,2,pages.Spec {width:256,height:256,slices:2,role:1,
+        source:list[1].dependency,generator:cook.VERSION},false,a)
+    if idx==null {return null}
+    var src:storage.Index=idx
+    let small=src.load(5,65536,a,null)
+    if small==null {return null}
+    var tail:cook.Ready=small
+    let planes=storage.unpack(&tail,a)
+    if planes==null {return null}
+    let g=file.geometry(&dir,1,8388608)
+    if g==null {return null}
+    var geo:asset.Asset=g
+    if !validate(&geo) {geo.destroy();return null}
+    let cost=src.cost(5)
+    if cost!=null {fmt.println("bootstrap bytes={} total={} mip=5",file.bytes+cost.io,file.length)}
+    return Sources {geometry:geo,planes:planes,index:src}
+}
+up fn recook(runtime:*jobs.Runtime) -> bool {
+    var a=mem.Arena.pages(4194304);defer a.destroy()
+    let data=compile(runtime,false,&a)
+    if data==null {return false}
+    let bytes:[]u8=data
+    let written=fs.write_file(TEMP,bytes) catch {return false}
+    if written!=bytes.len {return false}
+    fs.rename_file(TEMP,PATH) catch {return false}
+    return true
+}
+up fn build(runtime:*jobs.Runtime,high:bool,streaming:bool,a:mem.Allocator) -> ?Sources {
+    if streaming {
+        let stored=from_file(a)
+        if stored!=null {return stored}
+        fmt.println("Rebuilding missing or stale district")
+        if !recook(runtime) {return null}
+        return from_file(a)
+    }
+    var scratch=mem.Arena.pages(4194304);defer scratch.destroy()
+    let input=compile(runtime,high,&scratch)
+    var list=manifest(high)
+    let key=bundle.fingerprint(list[0..6])
+    if key==null || input==null {return null}
+    let bytes:[]u8=input
+    let directory=bundle.inspect(bytes,bytes.len,key,16777216)
+    if directory==null {return null}
+    let size=if high {512} else {256}
+    var stack=cook.Stack {source:0,w:size,h:size,slices:2,compressed:false}
+    loop k in 0..4 {
+        let file=directory.find(k as u64+2,bundle.MAPS)
+        if file==null {return null}
+        let data=file.read(bytes)
+        if data==null {return null}
+        let payload:[]u8=data
+        stack.files[k]=payload[0..payload.len]
+        if k==0 {
+            let table=pages.inspect(stack.files[k],payload.len,payload.len)
+            if table==null {return null}
+            stack.source=table.spec.source
+        }
+    }
+    var ready=cook.Ready {stack:stack}
+    let planes=storage.unpack(&ready,a)
+    if planes==null {return null}
+    let loaded=directory.geometry(1,bytes)
+    if loaded==null {return null}
+    var geo:asset.Asset=loaded
+    if !validate(&geo) {geo.destroy();return null}
+    return Sources {geometry:geo,planes:planes}
+}

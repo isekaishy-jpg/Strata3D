@@ -1,0 +1,85 @@
+//! Integrated quality, layer admission and per-view policy checks.
+use kit.strata3d.render.render
+use kit.strata3d.render.features
+use kit.strata3d.render.outdoors
+use kit.strata3d.render.settings
+use kit.strata3d.assets.volume
+use kit.strata3d.core.media
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.gpu.budget
+use kit.strata3d.gpu.timing
+use kit.math.linalg as v
+use std.fmt
+use std.fs
+
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1}
+    defer r.destroy()
+    let config=settings.RenderSettings {mode:settings.RECONSTRUCT,percent:67,particle_kb:1,profile:true,
+        shadows:false,compute_ao:true,multiscatter:true}
+    if !r.resize(331,189) || !r.apply(config) {return 1}
+    let path="settings-lab.bin"
+    defer {_=fs.delete_file(path)}
+    if !settings.save(path,config) {return 2}
+    let disk=settings.load(path)
+    if disk==null || disk.percent!=67 || disk.particle_kb!=1 || !disk.compute_ao {return 3}
+    var options=features.Options {}
+    if features.status(&r,options).reasons!=features.NO_DEVICE || r.panel.content.ready {return 4}
+    if !r.select(render.Backend.Vulkan) {return 5}
+    let g=r.gpu
+    if g==null {return 6}
+    var surface=geometry.sphere(9,14);defer surface.destroy()
+    let b=&g.ledger
+    b.usage[budget.STREAM].limit=1
+    if g.upload(&surface)!=null || b.usage[budget.STREAM].reserved!=0 || !g.trim() {return 7}
+    b.usage[budget.STREAM].limit=0
+    let id=g.upload(&surface)
+    if id==null {return 8}
+    var probes=volume.Volume.new(volume.Grid {nx:3,ny:2,nz:3})
+    defer probes.destroy()
+    var air=outdoors.System {}
+    let effects=settings.VOLUME|settings.CLOUDS|settings.DIFFUSE
+    loop k in 0..7 {
+        let other=k==3
+        if !r.select_view(if other {1 as u64} else {0 as u64},331,189) {return 9}
+        options.overrides=if other {settings.Override {mode:settings.NATIVE,mask:effects}} else {settings.Override {}}
+        if k==4 {options.overrides.mask=settings.CLOUDS}
+        let tight=k==0 || k==2
+        b.usage[budget.GI].limit=if tight {1} else {0}
+        b.usage[budget.VOLUME].limit=if tight {1} else {0}
+        r.begin(render.Camera {eye:v.vec3(0.0,0.0,-4.0)},0)
+        g.medium=media.Settings {enabled:true,clouds:true,history:0.8}
+        if !g.field.bind(19,&probes,null,v.Vec3 {},k,1.0,0) || !features.apply(&r,&air,options) {return 10}
+        var ball=[material.Instance {}]
+        if !g.enqueue(id,ball[0..1]) {return 11}
+        loop j in 0..10 {
+            let submitted=g.translucent.panel(v.vec3(0.0,0.0,1.0),v.vec3(0.1,0.0,0.0),v.vec3(0.0,0.1,0.0),alpha.Paint {},1.0)
+            if submitted!=(j<9) {return 12}
+        }
+        r.finish()
+        if r.failed_gpu {return 13}
+        let s=features.status(&r,options)
+        let info=g.resources()
+        let done=s.executed&effects
+        fmt.println("mode,{},{},{},{},{},{},{},{},{}",k,s.mode,s.percent,s.authored,s.allowed,done,s.reasons,
+            info.usage[budget.GI].reserved,info.usage[budget.VOLUME].reserved)
+        if s.cost==null || s.dropped!=1 || !g.medium.clouds || !g.field.enabled || r.panel.content.ready {return 14}
+        if other {
+            if done!=0 || s.mode!=0 || (s.reasons&features.USER_DISABLED)==0 {return 15}
+        } else if s.mode!=settings.RECONSTRUCT || s.percent!=67 {return 16}
+        if tight {
+            let bits=timing.FIELD_LIMIT|timing.VOLUME_LIMIT
+            if (s.reasons&bits)!=bits || done!=0 || info.usage[budget.GI].active!=0 {return 17}
+        } else if !other {
+            if done!=(if k==4 {effects^settings.CLOUDS} else {effects}) {return 18}
+            if info.usage[budget.GI].reserved!=g.field.bytes() || info.usage[budget.VOLUME].shared==0 {return 19}
+        }
+    }
+    if !g.trim() {return 20}
+    loop i in budget.GI..10 {if b.usage[i].reserved!=0 || b.usage[i].shared!=0 {return 21}}
+    if !r.select(render.Backend.Software) || r.effective.value.mode!=0 || !r.select(render.Backend.Vulkan) {return 22}
+    fmt.println("SETTINGS_OK field volume clouds staging particles views and device")
+    return 0
+}

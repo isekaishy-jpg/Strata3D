@@ -2,98 +2,194 @@
 // final UNORM target, with display-referred canvas batches on either side.
 use kit.vk.api as vk
 use kit.strata3d.gpu.vkprocs
+use kit.strata3d.gpu.pipeline_queue as pq
+use kit.strata3d.gpu.rendering
 use kit.strata3d.gpu.shaders
 use kit.strata3d.gpu.overlay
 use kit.strata3d.core.material
+use kit.strata3d.core.transparent as alpha
 up let FORMAT: i32 = vk.VK_FORMAT_R16G16B16A16_SFLOAT
 up let BYPASS: u32 = 0
 up let REINHARD: u32 = 1
 up let FILMIC: u32 = 2
+// Modern display transforms (shaders/tone.glsl), sRGB encoded. AGX is the default.
+up let AGX: u32 = 3
+up let NEUTRAL: u32 = 4
 
-up type Settings = { exposure: f32, curve: u32 }
+up type Settings = { exposure:f32,curve:u32,inverse:[2]f32=[0.0;2] }
+// Post-process edge anti-aliasing (`edge.frag`), with the film grain it applies after filtering.
+up type Edge = { inverse:[2]f32=[0.0;2],subpixel:f32=0.75,threshold:f32=0.125,grain:f32=0.0,seed:f32=0.0 }
 
 up type Output = {
     pool: vk.VkDescriptorPool = null,
     set: vk.VkDescriptorSet = null,
-    framebuffer: vk.VkFramebuffer = null,
+    // What a pass rendering into this output writes (an empty target for sample-only outputs).
+    target: rendering.Target = rendering.Target {},
 }
 
 up fn Output.destroy(o: *Output, d: *u8, f: *vkprocs.Procs) {
-    if o.framebuffer != null { f.destroyFramebuffer(d,o.framebuffer,null) }
     if o.pool != null { f.destroyDescriptorPool(d,o.pool,null) }
     o.* = Output {}
 }
 
+up type Finishing = {
+    grade:[4]f32=[0.0;4],lens:[4]f32=[0.0;4],limits:[4]f32=[0.0;4],focus:[4]f32=[0.0;4],
+    size:[4]f32=[0.0;4],flags:[4]u32=[0;4],
+}
 up type Pass = {
-    pass: vk.VkRenderPass = null,
+    resolve_display:vk.VkPipeline=null,stable:vk.VkPipeline=null,
+    finishing:vk.VkPipelineLayout=null, grade:vk.VkPipeline=null, post:vk.VkPipeline=null,
+    // Last frame's diffuse bounce moved to this frame (the forward GI source, C4 stage 2).
+    reproject:vk.VkPipeline=null,
+    alpha_layout:vk.VkPipelineLayout=null,
+    alpha_pipes:[6]vk.VkPipeline=[null;6], composite:vk.VkPipeline=null,
+    pass: rendering.Layout = rendering.Layout {},
     sets: vk.VkDescriptorSetLayout = null,
     layout: vk.VkPipelineLayout = null,
     sampler: vk.VkSampler = null,
     smooth: vk.VkSampler = null,
+    temporal: vk.VkPipeline = null, indirect:vk.VkPipeline=null,
+    history_layout: vk.VkPipelineLayout = null,
     tone: vk.VkPipeline = null,
     sign: vk.VkPipeline = null,
     outline: vk.VkPipeline = null,
     outline_layout: vk.VkPipelineLayout = null,
     ui: vk.VkPipeline = null,
     canvas: vk.VkPipeline = null,
+    // Post-process AA: the scene is tone mapped into an intermediate (`edge_pass`), and `edge`
+    // draws it, anti-aliased, where the tone mapper would have.
+    edge: vk.VkPipeline = null,
+    edge_pass: rendering.Layout = rendering.Layout {},
 }
 
 up fn Pass.destroy(p: *Pass, d: *u8, f: *vkprocs.Procs) {
+    if p.grade!=null {f.destroyPipeline(d,p.grade,null)}
+    if p.edge!=null {f.destroyPipeline(d,p.edge,null)}
+    if p.post!=null {f.destroyPipeline(d,p.post,null)}
+    if p.reproject!=null {f.destroyPipeline(d,p.reproject,null)}
+    if p.finishing!=null {f.destroyPipelineLayout(d,p.finishing,null)}
+    loop i in 0..6 { if p.alpha_pipes[i]!=null {f.destroyPipeline(d,p.alpha_pipes[i],null)} }
+    if p.composite!=null {f.destroyPipeline(d,p.composite,null)}
+    if p.alpha_layout!=null {f.destroyPipelineLayout(d,p.alpha_layout,null)}
     if p.sign != null { f.destroyPipeline(d,p.sign,null) }
     if p.outline != null { f.destroyPipeline(d,p.outline,null) }
     if p.outline_layout != null { f.destroyPipelineLayout(d,p.outline_layout,null) }
     if p.ui != null { f.destroyPipeline(d,p.ui,null) }
     if p.canvas != null { f.destroyPipeline(d,p.canvas,null) }
+    if p.indirect!=null { f.destroyPipeline(d,p.indirect,null) }
+    if p.stable!=null {f.destroyPipeline(d,p.stable,null)}
+    if p.resolve_display!=null {f.destroyPipeline(d,p.resolve_display,null)}
+    if p.temporal != null { f.destroyPipeline(d,p.temporal,null) }
+    if p.history_layout != null { f.destroyPipelineLayout(d,p.history_layout,null) }
     if p.tone != null { f.destroyPipeline(d,p.tone,null) }
     if p.layout != null { f.destroyPipelineLayout(d,p.layout,null) }
     if p.smooth != null { f.destroySampler(d,p.smooth,null) }
     if p.sampler != null { f.destroySampler(d,p.sampler,null) }
     if p.sets != null { f.destroyDescriptorSetLayout(d,p.sets,null) }
-    if p.pass != null { f.destroyRenderPass(d,p.pass,null) }
     p.* = Pass {}
 }
 
+// The display target: cleared, written once, then presented (window) or copied (offscreen).
 fn Pass.render_pass(p: *Pass, d: *u8, f: *vkprocs.Procs, format: i32, window: bool) -> bool {
-    var color = vk.VkAttachmentDescription { format: format, samples: 1,
-        loadOp: vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
-        stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
-        finalLayout: if window { vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR } else { vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL } }
-    var dst = vk.VkAttachmentReference { attachment: 0, layout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
-    var subpass = vk.VkSubpassDescription { colorAttachmentCount: 1, pColorAttachments: &dst }
-    let output = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-    let write = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-    var deps: [2]vk.VkSubpassDependency = [
-        vk.VkSubpassDependency { srcSubpass: vk.VK_SUBPASS_EXTERNAL, dstSubpass: 0,
-            srcStageMask: output, dstStageMask: output, dstAccessMask: write },
-        vk.VkSubpassDependency { srcSubpass: 0, dstSubpass: vk.VK_SUBPASS_EXTERNAL,
-            srcStageMask: output, srcAccessMask: write,
-            dstStageMask: vk.VK_PIPELINE_STAGE_TRANSFER_BIT, dstAccessMask: vk.VK_ACCESS_TRANSFER_READ_BIT },
-    ]
-    var info = vk.VkRenderPassCreateInfo { attachmentCount: 1, pAttachments: &color,
-        subpassCount: 1, pSubpasses: &subpass, dependencyCount: if window { 1 } else { 2 }, pDependencies: &deps[0] }
-    return f.createRenderPass(d,&info,null,&p.pass) == 0
+    let output = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT as u64
+    p.pass = rendering.Layout { formats: [format,0,0,0,0], colors: 1,
+        color_final: if window { vk.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR } else { vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL },
+        before_stage: output,
+        after_stage: if window { 0 as u64 } else { vk.VK_PIPELINE_STAGE_TRANSFER_BIT as u64 },
+        after_access: if window { 0 as u64 } else { vk.VK_ACCESS_TRANSFER_READ_BIT as u64 } }
+    p.pass.prepare()
+    return true
 }
 
-fn pipeline(d: *u8,f: *vkprocs.Procs,base: vk.VkGraphicsPipelineCreateInfo,
-            v: []u32,s: []u32,out: *vk.VkPipeline) -> bool {
+fn pipeline(d: *u8,f: *vkprocs.Procs,q: *pq.Queue,base: vk.VkGraphicsPipelineCreateInfo,
+            v: []u32,s: []u32,out: *vk.VkPipeline,required: bool) -> bool {
     var info = base
     var vs = vk.VkShaderModuleCreateInfo { codeSize:v.len as u64*4,pCode:v.ptr }
     var fs = vk.VkShaderModuleCreateInfo { codeSize:s.len as u64*4,pCode:s.ptr }
     var vertex: vk.VkShaderModule = null
     var fragment: vk.VkShaderModule = null
-    if f.createShaderModule(d,&vs,null,&vertex) != 0 { return false }
-    defer f.destroyShaderModule(d,vertex,null)
-    if f.createShaderModule(d,&fs,null,&fragment) != 0 { return false }
-    defer f.destroyShaderModule(d,fragment,null)
+    if q.make(&vs,&vertex) != 0 { return false }
+    defer q.keep(vertex)
+    if q.make(&fs,&fragment) != 0 { return false }
+    defer q.keep(fragment)
     var stages: [2]vk.VkPipelineShaderStageCreateInfo = [
         vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_VERTEX_BIT, module: vertex, pName: "main\0".ptr },
         vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_FRAGMENT_BIT, module: fragment, pName: "main\0".ptr },
     ]
     info.pStages = &stages[0]
-    return f.createGraphicsPipelines(d,null,1,&info,null,out) == 0
+    return q.graphics(&info,out,required)
 }
 
-up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, format: i32, window: bool, base: vk.VkGraphicsPipelineCreateInfo) -> bool {
+up type Transparent = { camera:material.Camera,depth:u32=0,atlas:u32=0,mode:u32=0,reserved:u32=0,raster:[4]f32=[1.0,1.0,0.0,0.0] }
+up let BOTH:u32=vk.VK_SHADER_STAGE_VERTEX_BIT | vk.VK_SHADER_STAGE_FRAGMENT_BIT
+fn Pass.transparency(p:*Pass,d:*u8,f:*vkprocs.Procs,q:*pq.Queue,base:vk.VkGraphicsPipelineCreateInfo,grid:vk.VkDescriptorSetLayout) -> bool {
+    var layouts=[p.sets,p.sets,p.sets,grid]
+    var range=vk.VkPushConstantRange {stageFlags:BOTH,size:sizeof(Transparent) as u32}
+    var layout=vk.VkPipelineLayoutCreateInfo {pushConstantRangeCount:1,pPushConstantRanges:&range,
+        setLayoutCount:4,pSetLayouts:&layouts[0]}
+    if f.createPipelineLayout(d,&layout,null,&p.alpha_layout)!=0 {return false}
+    var info=base
+    info.layout=p.alpha_layout
+    if !pipeline(d,f,q,info,shaders.display_vert[0..shaders.display_vert.len],shaders.composite_frag[0..shaders.composite_frag.len],&p.composite,true) {return false}
+    var binding=vk.VkVertexInputBindingDescription {stride:sizeof(alpha.Quad) as u32,inputRate:vk.VK_VERTEX_INPUT_RATE_INSTANCE}
+    var attrs=[vk.VkVertexInputAttributeDescription {};7]
+    loop i in 0..7 {attrs[i]=vk.VkVertexInputAttributeDescription {location:i as u32,format:vk.VK_FORMAT_R32G32B32A32_SFLOAT,offset:(i*16) as u32}}
+    var input=vk.VkPipelineVertexInputStateCreateInfo {vertexBindingDescriptionCount:1,pVertexBindingDescriptions:&binding,
+        vertexAttributeDescriptionCount:7,pVertexAttributeDescriptions:&attrs[0]}
+    info.pVertexInputState=&input
+    var mask=vk.VkPipelineColorBlendAttachmentState {colorWriteMask:15,blendEnable:1,
+        srcColorBlendFactor:vk.VK_BLEND_FACTOR_ONE,dstColorBlendFactor:vk.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        srcAlphaBlendFactor:vk.VK_BLEND_FACTOR_ONE,dstAlphaBlendFactor:vk.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA}
+    var blend=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:1,pAttachments:&mask}
+    info.pColorBlendState=&blend
+    loop i in 0..3 {
+        if i==1 { mask.dstColorBlendFactor=vk.VK_BLEND_FACTOR_ONE; mask.dstAlphaBlendFactor=vk.VK_BLEND_FACTOR_ONE }
+        if i==2 { mask.srcColorBlendFactor=vk.VK_BLEND_FACTOR_ZERO; mask.dstColorBlendFactor=vk.VK_BLEND_FACTOR_SRC_COLOR }
+        if !pipeline(d,f,q,info,shaders.transparent_vert[0..shaders.transparent_vert.len],shaders.transparent_frag[0..shaders.transparent_frag.len],&p.alpha_pipes[i],true) {return false}
+        if !pipeline(d,f,q,info,shaders.transparent_vert[0..shaders.transparent_vert.len],shaders.mist_frag[0..shaders.mist_frag.len],&p.alpha_pipes[i+3],true) {return false}
+    }
+    return true
+}
+
+up fn Pass.history(p: *Pass,d: *u8,f: *vkprocs.Procs,q: *pq.Queue,pass: *rendering.Layout,base: vk.VkGraphicsPipelineCreateInfo,grid:vk.VkDescriptorSetLayout) -> bool {
+    var layouts = [p.sets,p.sets,p.sets,p.sets]
+    var constants = vk.VkPushConstantRange { stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT,size:32 }
+    var layout = vk.VkPipelineLayoutCreateInfo { pushConstantRangeCount:1,pPushConstantRanges:&constants,
+        setLayoutCount:4,pSetLayouts:&layouts[0] }
+    if f.createPipelineLayout(d,&layout,null,&p.history_layout)!=0 { return false }
+    var input = vk.VkPipelineVertexInputStateCreateInfo {}
+    var depth = vk.VkPipelineDepthStencilStateCreateInfo {}
+    var samples = vk.VkPipelineMultisampleStateCreateInfo { rasterizationSamples:1 }
+    var mask = vk.VkPipelineColorBlendAttachmentState { colorWriteMask:15 }
+    var blend = vk.VkPipelineColorBlendStateCreateInfo { attachmentCount:1,pAttachments:&mask }
+    var info = base
+    pass.pipeline(&info)
+    info.layout=p.history_layout
+    info.pVertexInputState=&input
+    info.pDepthStencilState=&depth
+    info.pMultisampleState=&samples
+    info.pColorBlendState=&blend
+    constants.size=sizeof(Finishing) as u32
+    if f.createPipelineLayout(d,&layout,null,&p.finishing)!=0 {return false}
+    var fx=info
+    fx.layout=p.finishing
+    if !pipeline(d,f,q,fx,shaders.display_vert[0..shaders.display_vert.len],shaders.finish_frag[0..shaders.finish_frag.len],&p.post,true) {return false}
+    _=pipeline(d,f,q,fx,shaders.display_vert[0..shaders.display_vert.len],shaders.reproject_frag[0..shaders.reproject_frag.len],&p.reproject,false)
+    p.pass.pipeline(&fx); fx.pDepthStencilState=null
+    var output=vk.VkPipelineColorBlendAttachmentState {colorWriteMask:15,blendEnable:1,
+        srcColorBlendFactor:vk.VK_BLEND_FACTOR_SRC_ALPHA,dstColorBlendFactor:vk.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        srcAlphaBlendFactor:vk.VK_BLEND_FACTOR_ONE,dstAlphaBlendFactor:vk.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA}
+    var grading=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:1,pAttachments:&output}
+    fx.pColorBlendState=&grading
+    if !pipeline(d,f,q,fx,shaders.display_vert[0..shaders.display_vert.len],shaders.grade_frag[0..shaders.grade_frag.len],&p.grade,true) {return false}
+    if !p.transparency(d,f,q,info,grid) {return false}
+    if !pipeline(d,f,q,info,shaders.display_vert[0..shaders.display_vert.len],shaders.indirect_frag[0..shaders.indirect_frag.len],&p.indirect,true) { return false }
+    if !pipeline(d,f,q,info,shaders.display_vert[0..shaders.display_vert.len],shaders.stable_frag[0..shaders.stable_frag.len],&p.stable,true) {return false}
+    _=pipeline(d,f,q,info,shaders.display_vert[0..shaders.display_vert.len],shaders.reconstruct_frag[0..shaders.reconstruct_frag.len],&p.resolve_display,false)
+    return pipeline(d,f,q,info,shaders.display_vert[0..shaders.display_vert.len],shaders.temporal_frag[0..shaders.temporal_frag.len],&p.temporal,true)
+}
+
+up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, q: *pq.Queue, format: i32, window: bool, base: vk.VkGraphicsPipelineCreateInfo) -> bool {
     if !p.render_pass(d,f,format,window) { return false }
     let edge = vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
     var sampler = vk.VkSamplerCreateInfo { addressModeU:edge,addressModeV:edge,addressModeW:edge }
@@ -105,7 +201,7 @@ up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, format: i32, window: bool, 
         descriptorCount: 1, stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT }
     var sets = vk.VkDescriptorSetLayoutCreateInfo { bindingCount: 1, pBindings: &binding }
     if f.createDescriptorSetLayout(d,&sets,null,&p.sets) != 0 { return false }
-    var constants = vk.VkPushConstantRange { stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT, size: sizeof(Settings) as u32 }
+    var constants = vk.VkPushConstantRange { stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT, size: (if sizeof(Edge)>sizeof(Settings) {sizeof(Edge)} else {sizeof(Settings)}) as u32 }
     var layout = vk.VkPipelineLayoutCreateInfo { pushConstantRangeCount: 1, pPushConstantRanges: &constants,
         setLayoutCount: 1, pSetLayouts: &p.sets }
     if f.createPipelineLayout(d,&layout,null,&p.layout) != 0 { return false }
@@ -118,11 +214,11 @@ up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, format: i32, window: bool, 
         srcAlphaBlendFactor: vk.VK_BLEND_FACTOR_ONE, dstAlphaBlendFactor: vk.VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA }
     var blend = vk.VkPipelineColorBlendStateCreateInfo { attachmentCount: 1, pAttachments: &mask }
     var info = base
-    info.renderPass = p.pass
+    p.pass.pipeline(&info)
     info.pDepthStencilState = null
     info.pMultisampleState = &samples
     info.pColorBlendState = &blend
-    if f.createGraphicsPipelines(d,null,1,&info,null,&p.canvas) != 0 { return false }
+    if !q.graphics(&info,&p.canvas,true) { return false }
 
     var stream = vk.VkVertexInputBindingDescription { stride:sizeof(overlay.Vertex) as u32 }
     var attrs = [
@@ -136,7 +232,7 @@ up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, format: i32, window: bool, 
         pVertexBindingDescriptions:&stream,vertexAttributeDescriptionCount:3,pVertexAttributeDescriptions:&attrs[0] }
     info.pVertexInputState = &ui_input
     info.layout = p.layout
-    if !pipeline(d,f,info,shaders.ui_vert[0..shaders.ui_vert.len],shaders.ui_frag[0..shaders.ui_frag.len],&p.ui) { return false }
+    if !pipeline(d,f,q,info,shaders.ui_vert[0..shaders.ui_vert.len],shaders.ui_frag[0..shaders.ui_frag.len],&p.ui,true) { return false }
     // Two independent, nearest-sampled sets for RGBA32F curves and RG32UI bands.
     var pair = [p.sets,p.sets]
     var camera = vk.VkPushConstantRange { stageFlags:vk.VK_SHADER_STAGE_VERTEX_BIT,size:sizeof(material.Camera) as u32 }
@@ -144,22 +240,41 @@ up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, format: i32, window: bool, 
     if f.createPipelineLayout(d,&outlines,null,&p.outline_layout) != 0 { return false }
     ui_input.vertexAttributeDescriptionCount = 4
     info.layout = p.outline_layout
-    if !pipeline(d,f,info,shaders.slug_vert[0..shaders.slug_vert.len],shaders.slug_frag[0..shaders.slug_frag.len],&p.outline) { return false }
+    if !pipeline(d,f,q,info,shaders.slug_vert[0..shaders.slug_vert.len],shaders.slug_frag[0..shaders.slug_frag.len],&p.outline,true) { return false }
     // World lettering shares the Slug fragment program. It blends into
     // the HDR scene with reversed depth testing and no depth writes.
     var sign = base
     var test = vk.VkPipelineDepthStencilStateCreateInfo { depthTestEnable:1,depthCompareOp:vk.VK_COMPARE_OP_GREATER }
     sign.pDepthStencilState = &test
-    sign.pColorBlendState = &blend
+    // The scene pass has a second (bounce) attachment that lettering does not write.
+    var sign_masks = [mask,vk.VkPipelineColorBlendAttachmentState {}]
+    var scene_colors: u32 = 1
+    let scene_blend = base.pColorBlendState
+    if scene_blend != null { let b = scene_blend; scene_colors = b.attachmentCount }
+    var sign_blend = vk.VkPipelineColorBlendStateCreateInfo { attachmentCount: scene_colors, pAttachments: &sign_masks[0] }
+    sign.pColorBlendState = &sign_blend
     sign.layout = p.outline_layout
     stream.stride = sizeof(overlay.WorldVertex) as u32
     ui_input.vertexAttributeDescriptionCount = 5
     sign.pVertexInputState = &ui_input
-    if !pipeline(d,f,sign,shaders.sign_vert[0..shaders.sign_vert.len],shaders.slug_frag[0..shaders.slug_frag.len],&p.sign) { return false }
+    if !pipeline(d,f,q,sign,shaders.sign_vert[0..shaders.sign_vert.len],shaders.slug_frag[0..shaders.slug_frag.len],&p.sign,true) { return false }
     info.layout = p.layout
     var input = vk.VkPipelineVertexInputStateCreateInfo {}
     info.pVertexInputState = &input
-    return pipeline(d,f,info,shaders.display_vert[0..shaders.display_vert.len],shaders.display_frag[0..shaders.display_frag.len],&p.tone)
+    if !pipeline(d,f,q,info,shaders.display_vert[0..shaders.display_vert.len],shaders.display_frag[0..shaders.display_frag.len],&p.tone,true) { return false }
+    // The intermediate holds the tone mapper's blend over transparent black (colour premultiplied
+    // by coverage), so the anti-aliased result is blended premultiplied.
+    let fragment = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT as u64
+    p.edge_pass = rendering.Layout { formats: [format,0,0,0,0], colors: 1,
+        before_stage: fragment | vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT as u64,
+        after_stage: fragment, after_access: vk.VK_ACCESS_SHADER_READ_BIT as u64 }
+    p.edge_pass.prepare()
+    var over = mask
+    over.srcColorBlendFactor = vk.VK_BLEND_FACTOR_ONE
+    var premultiplied = vk.VkPipelineColorBlendStateCreateInfo { attachmentCount: 1, pAttachments: &over }
+    info.pColorBlendState = &premultiplied
+    _ = pipeline(d,f,q,info,shaders.display_vert[0..shaders.display_vert.len],shaders.edge_frag[0..shaders.edge_frag.len],&p.edge,false)
+    return true
 }
 
 up fn Pass.sample_set(p: *Pass,d: *u8,f: *vkprocs.Procs,o: *Output,scene: vk.VkImageView,smooth: bool) -> bool {
@@ -176,12 +291,18 @@ up fn Pass.sample_set(p: *Pass,d: *u8,f: *vkprocs.Procs,o: *Output,scene: vk.VkI
 }
 
 up fn Pass.attach(p: *Pass, d: *u8, f: *vkprocs.Procs, o: *Output, scene: vk.VkImageView,
-                  target: vk.VkImageView, w: u32, h: u32) -> bool {
-    var view = target
-    var fb = vk.VkFramebufferCreateInfo { renderPass: p.pass, attachmentCount: 1,
-        pAttachments: &view, width: w, height: h, layers: 1 }
-    if f.createFramebuffer(d,&fb,null,&o.framebuffer) != 0 { return false }
-    return p.sample_set(d,f,o,scene,false)
+                  target: vk.VkImageView, image: vk.VkImage) -> bool {
+    o.target = rendering.Target {}
+    o.target.colors[0] = target; o.target.images[0] = image
+    return p.sample_set(d,f,o,scene,true)
+}
+
+up fn Pass.smooth(p: *Pass, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, o: *Output, edge: Edge) {
+    var params = edge
+    f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,p.edge)
+    f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,p.layout,0,1,&o.set,0,null)
+    f.cmdPushConstants(cmd,p.layout,vk.VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(Edge) as u32,&params as *u8)
+    f.cmdDraw(cmd,3,1,0,0)
 }
 
 up fn Pass.map(p: *Pass, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, o: *Output, settings: Settings) {

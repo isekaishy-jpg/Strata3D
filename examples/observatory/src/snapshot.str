@@ -1,0 +1,21 @@
+use kit.strata3d.render.render
+use kit.media.png
+use std.fs
+use std.mem
+
+up fn save_renderer_png(r: *render.Renderer, path: str) -> bool {
+    var arena = mem.Arena.pages(16777216); defer arena.destroy()
+    let w = r.color.pixels.width as i64
+    let h = r.color.pixels.height as i64
+    let count = w * h
+    let rgb = mem.alloc_array[u8](&arena, count * 3)
+    let pixels = r.color.pixels.data_of()
+    loop i in 0..count {
+        rgb[3 * i] = (pixels[i] >> 16) as u8
+        rgb[3 * i + 1] = (pixels[i] >> 8) as u8
+        rgb[3 * i + 2] = pixels[i] as u8
+    }
+    let bytes = png.encode_rgb(w, h, rgb[0..(count * 3)], &arena) catch { return false }
+    fs.write_file(path, bytes) catch { return false }
+    return true
+}

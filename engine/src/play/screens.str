@@ -1,0 +1,18 @@
+//! One active screen with a bounded selection and a transition clock.
+up type Screens = {
+    id: i64 = 0, selected: i64 = 0, count: i64 = 1,
+    age: f64 = 0.0, elapsed: f64 = 0.0,
+}
+up fn Screens.show(s: *Screens, id: i64, count: i64, selected: i64) {
+    s.id = id
+    s.count = if count>0 { count } else { 1 }
+    s.selected = if selected>=0 && selected<s.count { selected } else { 0 }
+    s.age = 0.0
+}
+up fn Screens.move(s: *Screens, delta: i64) {
+    s.selected = (s.selected+delta%s.count+s.count)%s.count
+}
+up fn Screens.tick(s: *Screens, dt: f64) {
+    s.age += dt
+    s.elapsed += dt
+}

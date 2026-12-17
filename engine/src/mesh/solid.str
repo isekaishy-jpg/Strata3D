@@ -90,8 +90,6 @@ up fn cone(p: v.Vec3, radius: f64, height: f64, slot: i64) -> Sample {
     let qx = math.sqrt(p.x * p.x + p.z * p.z)
     let qy = p.y - height
     let h2 = 2.0 * height
-    let k1x = 0.0
-    let k1y = 0.0
     let k2x = radius
     let k2y = -h2
     let ca_x = qx - min(qx, if qy < 0.0 { radius } else { 0.0 })

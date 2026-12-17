@@ -1,0 +1,346 @@
+//! Linear HDR receiver tests. Odd resolution puts a sample at the optical
+//! axis. The reference integrates area in world space rather than fitting
+//! the transformed-cosine lobe or sampling its lookup tables.
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.render.render
+use kit.openpbr.color as c
+use kit.openpbr.energy
+use kit.math.linalg as v
+use kit.openpbr.surface as op
+use kit.openpbr.bsdf
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.strata3d.core.transparent as alpha
+use std.mem
+use kit.strata3d.core.photometry as ies
+use std.math as m
+use std.fmt
+
+fn radiance(x: u16) -> f64 {
+    let b = x as u32
+    let e = b >> 10
+    if e >= 31 { return 1.0e12 }
+    if e == 0 { return b as f64 / 16777216.0 }
+    return m.f32_from_bits(((e+112)<<23) | ((b&1023)<<13)) as f64
+}
+
+type Panel={p:v.Vec3,x:v.Vec3,y:v.Vec3}
+fn panel(i:i64) -> Panel {
+    let y=v.vec3(0.0,0.55,0.0)
+    if i==0 {return Panel {p:v.vec3(0.0,0.0,-1.0),x:v.vec3(1.0,0.0,0.0),y:y}}
+    if i==1 {return Panel {p:v.vec3(0.0,0.0,-0.21),x:v.vec3(1.0,0.0,0.0),y:y}}
+    if i==2 {return Panel {p:v.vec3(1.0,0.12,-0.55),x:v.vec3(0.0,0.0,0.42),y:y}}
+    if i==3 {return Panel {p:v.vec3(0.77,0.0,0.05),x:v.vec3(0.0,0.0,0.6),y:y}}
+    return Panel {p:v.vec3(0.0,0.0,-1.0),x:v.vec3(-1.0,0.0,0.0),y:y}
+}
+
+fn quadrature(source:Panel,wo:v.Vec3,r:f64,n:i64) -> [2]f64 {
+    let area=source.x.cross(source.y).scale(4.0/(n*n) as f64)
+    let a=r*r*r*r
+    let nv= -wo.z
+    let gv=m.sqrt(a+(1.0-a)*nv*nv)
+    var diffuse=0.0;var spec=0.0
+    loop i in 0..n {loop j in 0..n {
+        let d=source.p.add(source.x.scale((2.0*i as f64+1.0)/n as f64-1.0)).add(source.y.scale((2.0*j as f64+1.0)/n as f64-1.0))
+        let l=d.normalize()
+        let nl= -l.z
+        let omega= -area.dot(l)/d.dot(d)
+        if nl<=0.0 || omega<=0.0 {continue}
+        let h=wo.add(l).normalize()
+        let den=1.0+h.z*h.z*(a-1.0)
+        let gl=m.sqrt(a+(1.0-a)*nl*nl)
+        diffuse+=omega*nl/m.PI
+        spec+=a*omega*nl/(2.0*m.PI*den*den*(nv*gl+nl*gv))
+    }}
+    return [diffuse,spec]
+}
+
+fn rectangle_test(r:*render.Renderer,id:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var peak_d=0.0;var peak_s=0.0;var total=0.0;var convergence=0.0
+    let angles=[1.0,0.6,0.16];let rough=[0.25,0.45,0.68,0.94]
+    loop k in 0..5 {loop j in 0..3 {loop i in 0..4 {
+        let source=panel(k)
+        let mu=angles[j];let width=rough[i]
+        let eye=v.vec3(-m.sqrt(1.0-mu*mu),0.0,-mu)
+        let ref=quadrature(source,eye,width,256)
+        let half=quadrature(source,eye,width,128)
+        convergence=m.max_f64(convergence,m.abs_f64(ref[1]-half[1]))
+        var result=[0.0;2]
+        loop channel in 0..2 {
+            r.begin(render.look_at(eye,v.Vec3 {},0.8),0)
+            g.scene.clear();g.scene.ambient=0.0
+            if !g.scene.rectangle(source.p,source.x,source.y,200.0,v.vec3(1.0,1.0,1.0)) {return false}
+            var item=[material.Instance {surface:material.Surface {base_color:[1.0;3],specular_roughness:width as f32,
+                base_metalness:channel as f32,specular_weight:channel as f32}}]
+            if !g.enqueue(id,item[0..1]) {return false}
+            r.finish()
+            let raw=g.linear_pixels()
+            if raw==null || r.failed_gpu || !g.lighting.optics_ready {return false}
+            result[channel]=radiance(raw[4*(64*129+64)])
+        }
+        let de=m.abs_f64(result[0]-ref[0]);let se=m.abs_f64(result[1]-ref[1])
+        peak_d=m.max_f64(peak_d,de);peak_s=m.max_f64(peak_s,se);total+=se
+        fmt.println("rect,{},{},{},{},{},{},{},{},{}",k,mu,width,ref[0],result[0],de,ref[1],result[1],se)
+    }}}
+    fmt.println("summary,{},{},{},{}",peak_d,peak_s,total/60.0,convergence)
+    return peak_d<0.001 && peak_s<0.1 && total/60.0<0.02 && convergence<0.003
+}
+fn furnace(r:*render.Renderer,id:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var pixels=[[1.0 as f32;4];1536]
+    if !g.probe.bake(pixels[0..1536],v.Vec3 {},v.vec3(12.0,12.0,12.0)) {return false}
+    var peak=0.0
+    let angles=[1.0,0.58,0.12]
+    loop i in 0..6 {loop j in 0..3 {
+        let width=i as f64*0.17+0.15
+        let mu=angles[j];let eye=v.vec3(-m.sqrt(1.0-mu*mu),0.0,-mu)
+        let f0=c.rgb(1.0,0.5,0.08)
+        let env=energy.lookup(mu,width).environment(f0)
+        let extra=energy.multiple(f0,mu,0.8,width).scale(0.8)
+        var values=[0.0;3];var base=[0.0;3]
+        loop pass in 0..5 {
+            g.indirect=pass==4
+            r.begin(render.look_at(eye,v.Vec3 {},0.8),0)
+            g.scene.clear();g.scene.ambient=if pass>=2 {1.0} else {0.0}
+            g.multiscatter=pass!=0
+            if pass!=2 {g.scene.directional(v.vec3(0.0,0.6,-0.8),v.vec3(1.0,1.0,1.0))}
+            var item=[material.Instance {surface:material.Surface {base_color:[1.0,0.5,0.08],specular_roughness:width as f32,base_metalness:1.0}}]
+            if !g.enqueue(id,item[0..1]) {return false}
+            r.finish()
+            let raw=g.linear_pixels()
+            if raw==null || r.failed_gpu {return false}
+            let expected=[env.r,env.g,env.b];let addition=[extra.r,extra.g,extra.b]
+            loop k in 0..3 {
+                let actual=radiance(raw[4*(64*129+64)+k])
+                if pass==0 {base[k]=actual;continue}
+                let target=if pass==1 {base[k]+addition[k]} else if pass==2 {expected[k]} else {values[k]+expected[k]}
+                if pass==1 {values[k]=actual}
+                peak=m.max_f64(peak,m.abs_f64(actual-target))
+                if m.abs_f64(actual-target)>0.003 {fmt.println("energy,{},{},{},{},{},{}",mu,width,k,pass,actual,target)}
+            }
+        }
+    }}
+    fmt.println("furnace,{}",peak)
+    g.indirect=false;g.multiscatter=false
+    return peak<0.003
+}
+
+fn photometry(r:*render.Renderer,id:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var source=ies.parse("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 3 2 1 2 0 0 0 1 1 5\n0 30 90 0 90 1 3 5 1 1 1",&mem.heap) catch {return false}
+    defer source.destroy()
+    var page=ies.Page {}
+    var mask=[1.0 as f32;4096]
+    loop i in 0..4096 {if i%64<32 {mask[i]=0.0}}
+    if !source.bake(&page) || !g.photometric.set(0,&page) {return false}
+    let X=v.vec3(1.0,0.0,0.0);let Y=v.vec3(0.0,1.0,0.0)
+    let light=v.vec3(-0.5,0.0,-1.0);let Z=v.vec3(0.0,0.0,1.0)
+    var worst=0.0;var base=0.0
+    loop k in 0..8 {
+        r.begin(render.look_at(v.vec3(0.0,0.0,-1.0),v.Vec3 {},0.8),0)
+        g.scene.clear();g.scene.ambient=0.0
+        let intensity=v.vec3(1.0,1.0,1.0)
+        if k==4 || k==6 {
+            if !page.project(mask[0..4096],if k==4 {1.0} else {0.25}) || !g.photometric.set(0,&page) {return false}
+        }
+        if k==0 {if !g.scene.point(light,50.0,intensity) {return false}} else if !g.scene.photometric(light,Z,if k==2 {Y} else if k==5 {X.scale(-1.0)} else {X},50.0,
+                intensity.scale(4.0*m.PI),if k==3 || k==7 {1} else {0}) {return false}
+        var row=[material.Instance {}]
+        if !g.enqueue(id,row[0..1]) {return false}
+        r.finish()
+        let raw=g.linear_pixels()
+        if raw==null || r.failed_gpu {return false}
+        let value=radiance(raw[4*(129*64+64)])
+        if k==0 {base=value;if base<0.05 {return false};continue}
+        let missing=k==3 || k==7
+        let expected=if missing {1.0} else if k==5 || k==6 {0.0} else {
+            4.0*m.PI*source.intensity(26.565051,if k==2 {270.0} else {0.0})/source.lumens}
+        fmt.println("profile,{},{},{},{}",k,value/base,expected,g.missing_profiles)
+        if missing!=(g.missing_profiles==1) {return false}
+        worst=m.max_f64(worst,m.abs_f64(value/base-expected))
+    }
+    return worst<0.006
+}
+
+fn slab_test(r:*render.Renderer,id:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let white=c.gray(1.0)
+    // Distinct from both the neutral product rig and the preceding white
+    // furnace. Glass must use the currently bound probe even without fog.
+    let sky=c.rgb(0.25,0.625,0.875)
+    var cube=[[0.25 as f32,0.625,0.875,1.0];1536]
+    if !g.probe.bake(cube[0..1536],v.Vec3 {},v.vec3(12.0,12.0,12.0)) {return false}
+    var peak=0.0
+    var glass=op.Surface {specular_roughness:0.0,transmission_weight:1.0,
+        transmission_color:c.rgb(0.08,0.42,0.87),transmission_depth:0.25}
+    loop k in 0..9 {
+        let mu=if k<3 {1.0} else if k==3 {0.8} else {0.5}
+        let thick=if k==0 || k==4 {0.0} else if k==2 {0.9} else {0.14}
+        let exit=k==4
+        let base=if k==7 {0.35} else {1.0}
+        glass.geometry_opacity=base
+        let paint=adapter.slab(&glass,thick,exit)
+        if paint==null {return false}
+        r.begin(render.Camera {eye:v.vec3(0.0,0.0,-1.0),focal:0.8},0)
+        g.scene.clear()
+        var item=[material.Instance {surface:material.Surface {flags:material.UNLIT,base_color:[1.0;3]}}]
+        if !g.enqueue(id,item[0..1]) {return false}
+        let x=v.vec3(mu,0.0,m.sqrt(1.0-mu*mu))
+        let y=v.vec3(0.0,1.0,0.0)
+        if k==6 || k==7 {
+            if !g.translucent.panel(v.vec3(0.0,0.0,-0.25),x,y,
+              alpha.Paint {colour:v.vec3(0.0,0.0,0.0)},0.75) {return false}
+        }
+        if !g.translucent.panel(v.vec3(0.0,0.0,if k==8 {0.5} else { -0.5}),x,y,paint,if k==8 {1.5} else {0.5}) {return false}
+        r.finish()
+        let raw=g.linear_pixels()
+        if raw==null || r.failed_gpu {return false}
+        let value=bsdf.eval_slab_transport(&glass,mu,thick)
+        let behind=if k==7 {c.gray(0.0)} else {white}
+        let target=if k==8 {white} else if exit {sky} else {
+            value.transmitted.add(value.reflected.mul(sky)).scale(base).add(behind.scale(1.0-base))}
+        let expected=[target.r,target.g,target.b]
+        loop i in 0..3 {
+            let x=radiance(raw[4*(64*129+64)+i])
+            peak=m.max_f64(peak,m.abs_f64(x-expected[i]))
+            if m.abs_f64(x-expected[i])>0.002 {fmt.println("slab_error,{},{},{},{}",k,i,x,expected[i])}
+        }
+    }
+    glass.transmission_dispersion_scale=1.0
+    fmt.println("slab,{}",peak)
+    return peak<0.002 && adapter.slab(&glass,0.1,false)==null
+}
+fn scatter_test(r:*render.Renderer,id:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let n=v.vec3(0.0,0.0,-1.0)
+    let point=c.ShadingPoint.make(v.Vec3 {},n,n,v.vec3(1.0,0.0,0.0),1.0,n)
+    var peak=0.0;var tail=1.0
+    loop k in 0..6 {
+        var s=op.Surface {geometry_thin_walled:k==0,subsurface_weight:0.83,subsurface_radius:0.015,
+            subsurface_color:c.rgb(0.7,0.38,0.22),subsurface_scatter_anisotropy:0.32,specular_roughness:0.68}
+        if k==5 {s.subsurface_weight=0.0;s.fuzz_weight=0.9;s.fuzz_color=c.rgb(0.3,0.7,0.86)}
+        let thick=0.005*k as f64*k as f64
+        let prep=bsdf.prepare(&s,point)
+        loop j in 0..2 {
+            let L=v.vec3(0.8,0.0,if j==0 { -0.6} else {0.6})
+            r.begin(render.Camera {eye:n,focal:0.8},0)
+            g.scene.clear();g.scene.ambient=0.0;g.scene.directional(L,v.vec3(1.0,1.0,1.0))
+            let bound=if k==5 {adapter.bind_opaque(g,&s,false)} else {adapter.bind_diffusion(g,&s,thick)}
+            if bound==null {return false}
+            if !g.enqueue_bound(id,material.Instance {surface:bound.surface},bound.key) {return false}
+            r.finish()
+            let raw=g.linear_pixels()
+            if raw==null || r.failed_gpu {return false}
+            let at=4*(64*129+64)
+            let actual=c.rgb(radiance(raw[at]),radiance(raw[at+1]),radiance(raw[at+2]))
+            if k==0 || k==5 {
+                let delta=actual.sub(bsdf.evaluate(&prep,L).f_cos)
+                peak=m.max_f64(peak,m.max_f64(delta.max_comp(),-delta.min_comp()))
+            } else if j==1 {
+                if !(actual.r<tail && actual.r>0.0) {return false}
+                tail=actual.r
+            }
+        }
+    }
+    fmt.println("scatter,{},{}",peak,tail)
+    return peak<0.001
+}
+fn glints(r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var mesh=geometry.sphere(96,192);defer mesh.destroy()
+    let id=g.upload(&mesh)
+    if id==null {return false}
+    loop filter in 0..2 {
+        g.specular_filter=filter==1
+        var sum=0.0;var square=0.0;var peak=0.0
+        loop k in 0..48 {
+            r.begin(render.Camera {eye:v.vec3(0.0,0.0,-3.0),focal:0.9},0)
+            g.scene.clear();g.scene.ambient=0.0
+            g.scene.directional(v.vec3(0.004*k as f64,0.01,-1.0),v.vec3(1.0,1.0,1.0))
+            var item=[material.Instance {surface:material.Surface {base_color:[1.0;3],base_metalness:1.0,specular_roughness:0.065}}]
+            if !g.enqueue(id,item[0..1]) {return false}
+            r.finish()
+            let raw=g.linear_pixels()
+            if raw==null || r.failed_gpu {return false}
+            var total=0.0
+            loop j in 48..81 {loop i in 48..81 {
+                let value=radiance(raw[4*(129*j+i)])
+                peak=m.max_f64(peak,value);total+=value
+            }}
+            sum+=total;square+=total*total
+        }
+        if sum<=0.0 {return false}
+        // Independent 16x16 pixel-area integration in material_report.py.
+        // The sum alone would allow a bright but violently aliased highlight.
+        if filter==1 && (m.abs_f64(sum/48.0-538.93)>32.0 || 48.0*square/(sum*sum)>1.04) {return false}
+        fmt.println("glints,{},{},{},{}",filter,peak,sum/48.0,m.sqrt(m.max_f64(0.0,48.0*square/(sum*sum)-1.0)))
+    }
+    g.specular_filter=false;return true
+}
+
+// A polished black-room conductor with zero weight must remain dark
+// in both the standard and general shaders, including grazing reflections.
+fn conductors(r:*render.Renderer,id:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let angles=[1.0,0.24]
+    var previous=0.0
+    loop i in 0..2 {
+        let mu=angles[i];let eye=v.vec3(-m.sqrt(1.0-mu*mu),0.0,-mu)
+        loop j in 0..3 {
+            loop pass in 0..3 {
+                r.begin(render.look_at(eye,v.Vec3 {},0.8),0)
+                g.scene.clear();g.scene.ambient=1.0
+                g.scene.directional(eye,v.vec3(1.0,1.0,1.0))
+                g.indirect=pass>0;g.occlusion=true;g.ssgi=true
+                g.general_hybrid=pass==2
+                var item=[material.Instance {surface:material.Surface {base_color:[0.67,0.42,0.18],base_metalness:1.0,
+                    specular_roughness:0.32,specular_weight:j as f32*0.5}}]
+                if !g.enqueue(id,item[0..1]) {return false}
+                r.finish()
+                let data=g.linear_pixels()
+                if data==null || r.failed_gpu {return false}
+                let value=radiance(data[4*(64*129+64)])
+                if j==0 && value>0.0002 {return false}
+                if pass==0 {previous=value} else if m.abs_f64(value-previous)>0.003*(1.0+previous) {return false}
+            }
+        }
+    }
+    g.general_hybrid=false;g.indirect=false
+    fmt.println("conductor_weight_ok")
+    return true
+}
+
+up fn main() -> i64 {
+    var r=render.Renderer { samples:1 }
+    defer r.destroy()
+    if !r.resize(129,129) || !r.select(render.Backend.Vulkan) { return 1 }
+    let g=r.gpu
+    if g==null { return 1 }
+    var patch=geometry.Mesh.new()
+    defer patch.destroy()
+    let n=v.vec3(0.0,0.0,-1.0)
+    let t=v.vec3(1.0,0.0,0.0)
+    patch.add(v.vec3(-4.0,-4.0,0.0),n,t,0.0,0.0)
+    patch.add(v.vec3(4.0,-4.0,0.0),n,t,1.0,0.0)
+    patch.add(v.vec3(0.0,4.0,0.0),n,t,0.5,1.0)
+    patch.face(0,2,1)
+    let id=g.upload(&patch)
+    if id==null { return 1 }
+    g.capture_hdr=true
+    g.indirect=false;g.shadows=false;g.taa=false
+    let a=rectangle_test(&r,id)
+    let b=furnace(&r,id)
+    if !conductors(&r,id) {return 13}
+    let profiles=photometry(&r,id)
+    let slabs=slab_test(&r,id);let scatter=scatter_test(&r,id);let motion=glints(&r)
+    if !slabs || !scatter || !motion || !profiles || !a || !b {return 2}
+    return 0
+}

@@ -1,0 +1,173 @@
+//! Per-view, owned copy of the two irradiance cascades. The caller can
+//! stream or destroy its source after bind. Revisions advance at bind,
+//! GPU upload cursors only advance after successful queue submission.
+use kit.strata3d.core.irradiance as ir
+use kit.strata3d.gpu.resources.Lighting
+use kit.math.linalg as v
+use kit.vk.api as vk
+use std.mem
+use std.vec
+use std.math as m
+
+// Keep a complete probe's lighting data within 128 bytes. The final two
+// SH vectors occupy the six unused w lanes. No coefficient quantization.
+up type Hot={position:[4]f32,sh:[7][4]f32}
+up type Cold={metadata:[4]f32,moments:[48][4]f32}
+fn pack(src:*ir.Probe) -> Hot {
+    var h=Hot {position:src.position,sh:[[0.0 as f32;4];7]}
+    loop j in 0..7 {h.sh[j]=src.sh[j]}
+    loop j in 0..6 {h.sh[j][3]=src.sh[7+j/3][j%3]}
+    return h
+}
+// The automatic field's texture (F2 stage B): 16×8×16 probes per level, two levels, four RGBA16F
+// texels per probe stacked along z (constant term with validity in alpha, then x, y and z terms),
+// premultiplied by validity so hardware trilinear filtering normalises over valid probes.
+up let VOLUME:[3]i64=[16,8,128]
+up type Field={
+    enabled:bool=false,owner:u64=0,revision:u64=0,uploaded:u64=0,
+    volume:bool=false,texel_revision:u64=0,packed:[4]u64=[0;4],texels:vec.Vec[u16],
+    header:[6][4]f32=[[0.0;4];6],
+    scrolls:[2]i64=[0;2],edits:[2]u64=[0;2],
+    probes:vec.Vec[Hot],cold:vec.Vec[Cold],changed:vec.Vec[u64],
+}
+up fn Field.new() -> Field {
+    return Field {probes:vec.Vec.new[Hot](&mem.heap),cold:vec.Vec.new[Cold](&mem.heap),changed:vec.Vec.new[u64](&mem.heap),
+        texels:vec.Vec.new[u16](&mem.heap)}
+}
+up fn Field.free(f:*Field) {f.probes.free();f.cold.free();f.changed.free();f.texels.free()}
+up fn Field.bytes(f:*Field) -> u64 {return (96+f.probes.len*(sizeof(Hot)+sizeof(Cold))) as u64}
+fn Field.update[Volume](f:*Field,a:*Volume,c:i64,start:i64,replace:bool) {
+    let g=a.grid
+    let all=replace || f.scrolls[c]!=a.scrolls || f.edits[c]>a.edits
+    if !all && f.edits[c]==a.edits {return}
+    f.header[c*2]=ir.row(g.origin,g.pitch)
+    f.header[c*2+1]=[g.nx as f32,g.ny as f32,g.nz as f32,start as f32]
+    loop i in 0..a.cells.len {
+        let cell=&a.cells.ptr[i]
+        if all || cell.stamp>f.edits[c] {
+            f.probes.ptr[start+i]=pack(&cell.probe)
+            f.cold.ptr[start+i]=Cold {metadata:cell.probe.metadata,moments:cell.probe.moments}
+            f.changed.ptr[start+i]=f.revision
+        }
+    }
+    f.scrolls[c]=a.scrolls;f.edits[c]=a.edits
+}
+// Supply a new owner when replacing the source, even for an identical lattice.
+up fn Field.bind[Volume](f:*Field,owner:u64,near:*Volume,outer:?*Volume,sky:v.Vec3,tick:i64,share:f32,debug:i64) -> bool {
+    if owner==0 || tick<0 || !(share>=0.0 && share<=1.0) || debug<0 || debug>5 ||
+        !near.grid.valid() || near.cells.len!=near.grid.count() || sizeof(Hot)!=128 || sizeof(Cold)!=784 {return false}
+    var total=near.cells.len
+    if outer!=null {
+        if !outer.grid.valid() || outer.cells.len!=outer.grid.count() || outer.grid.pitch<=near.grid.pitch {return false}
+        total+=outer.cells.len
+    }
+    f.volume=false;f.header[5][3]=0.0
+    let replace=owner!=f.owner || f.probes.len!=total || f.header[3][3]!=near.cells.len as f32
+    f.revision+=1;f.owner=owner
+    if replace {
+        f.probes.reserve(total);f.cold.reserve(total);f.cold.len=total;f.changed.reserve(total)
+        f.probes.len=total;f.changed.len=total
+        f.header[2]=[0.0 as f32;4];f.header[3]=[0.0 as f32;4]
+        f.header[3][3]=near.cells.len as f32
+    }
+    f.update(near,0,0,replace)
+    if outer!=null {f.update(outer,1,near.cells.len,replace)}
+    f.header[4]=[tick as f32,share,debug as f32,total as f32]
+    f.header[5]=ir.row(sky,0.0)
+    f.enabled=true
+    return true
+}
+// Size the texel store once, zero-filled. Returns true when it was just created.
+up fn Field.ensure_texels(f:*Field) -> bool {
+    let n=VOLUME[0]*VOLUME[1]*VOLUME[2]*4
+    if f.texels.len==n {return false}
+    f.texels.reserve(n);f.texels.len=n
+    mem.zero_bytes(f.texels.ptr as *u8,n*2)
+    return true
+}
+// IEEE half, round to nearest even; overflow saturates to the largest finite value.
+up fn half(x:f32) -> u16 {
+    let b=m.f32_to_bits(x)
+    let sign=((b>>16)&32768) as u16
+    let e=((b>>23)&255) as i64-127+15
+    var mant=b&8388607
+    if e>=31 {return sign|31743}
+    if e<=0 {
+        if e< -10 {return sign}
+        mant=mant|8388608
+        let shift=(14-e) as u32
+        var v=mant>>shift
+        let one:u32=1
+        let rest=mant&((one<<shift)-one);let mid=one<<(shift-one)
+        if rest>mid || (rest==mid && (v&1)!=0) {v+=1}
+        return sign|(v as u16)
+    }
+    var v=((e as u32)<<10)|(mant>>13)
+    let rest=mant&8191
+    if rest>4096 || (rest==4096 && (v&1)!=0) {v+=1}
+    if v>=31744 {return sign|31743}
+    return sign|(v as u16)
+}
+fn Field.pack[Volume](f:*Field,a:*Volume,level:i64) {
+    let g=a.grid
+    loop z in 0..g.nz {loop y in 0..g.ny {loop x in 0..g.nx {
+        let p=&a.cells.ptr[g.index(x,y,z)].probe
+        let w:f32=if p.position[3]>0.0 {1.0} else {0.0}
+        loop band in 0..4 {
+            let t=(x+VOLUME[0]*(y+VOLUME[1]*((level*4+band)*g.nz+z)))*4
+            loop c in 0..3 {f.texels.ptr[t+c]=half(p.sh[band][c]*w)}
+            f.texels.ptr[t+3]=half(if band==0 {w} else {0.0})
+        }
+    }}}
+}
+// As bind, and also packs the two levels into the volume texture sampled by the fast path. Both
+// levels must be 16×8×16; otherwise the field is bound for the precise path only.
+up fn Field.bind_volume[Volume](f:*Field,owner:u64,near:*Volume,outer:*Volume,sky:v.Vec3,tick:i64,share:f32) -> bool {
+    if !f.bind(owner,near,outer,sky,tick,share,0) {return false}
+    let n=near.grid;let o=outer.grid
+    if n.nx!=VOLUME[0] || n.ny!=VOLUME[1] || n.nz*8!=VOLUME[2] || o.nx!=n.nx || o.ny!=n.ny || o.nz!=n.nz {return true}
+    let state=[near.edits,near.scrolls as u64,outer.edits,outer.scrolls as u64]
+    if f.ensure_texels() {f.packed[0]= ~(0 as u64)}
+    var same=true
+    loop i in 0..4 {if f.packed[i]!=state[i] {same=false}}
+    if !same {
+        f.pack(near,0);f.pack(outer,1)
+        f.packed=state;f.texel_revision+=1
+    }
+    f.volume=true;f.header[5][3]=1.0
+    return true
+}
+up fn record[Device](g:*Device,t:*Lighting,cmd:vk.VkCommandBuffer,start:u64) {
+    let f=&g.field
+    g.update(cmd,t.grid.handle,start,96,&f.header[0] as *u8)
+    f.uploaded=96
+    if t.field_revision==f.revision {return}
+    var i=0
+    loop i<f.probes.len {
+        if f.changed.ptr[i]<=t.field_revision {i+=1;continue}
+        let first=i
+        // vkCmdUpdateBuffer accepts a maximum of 65536 bytes.
+        loop i<f.probes.len && i-first<69 && f.changed.ptr[i]>t.field_revision {i+=1}
+        let count=(i-first) as u64
+        let cold=start+96+f.probes.len as u64*128
+        g.update(cmd,t.grid.handle,start+96+first as u64*128,count*128,&f.probes.ptr[first] as *u8)
+        g.update(cmd,t.grid.handle,cold+first as u64*784,count*784,&f.cold.ptr[first] as *u8)
+        f.uploaded+=count*912
+    }
+    t.field_pending=f.revision
+}
+
+test "half floats round, saturate and flush like IEEE binary16" {
+    assert(half(0.0)==0 && half(1.0)==15360 && half(-2.0)==49152 && half(0.5)==14336)
+    assert(half(65504.0)==31743 && half(1.0e9)==31743)
+    assert(half(5.9604645e-8)==1 && half(1.0e-9)==0)
+    assert(half(1.0+1.0/2048.0)==15360 && half(1.0+3.0/2048.0)==15362)
+}
+test "hot irradiance rows preserve all nine RGB vectors" {
+    assert(sizeof(Hot)==128 && sizeof(Cold)==784)
+    var p=ir.Probe {}
+    loop i in 0..9 {loop j in 0..3 {p.sh[i][j]=(3*i+j+1) as f32}}
+    let h=pack(&p)
+    loop i in 0..7 {loop j in 0..3 {assert(h.sh[i][j]==p.sh[i][j])}}
+    loop j in 0..6 {assert(h.sh[j][3]==p.sh[7+j/3][j%3])}
+}

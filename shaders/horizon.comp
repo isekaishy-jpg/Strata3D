@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lights.glsl"
+const float PI=3.141592653589793;
+#ifdef TILE_TRIAL
+// Reuse samples in a 24x24 footprint, including the edge-normal taps.
+// Outside this footprint use the exact same global mip and texel.
+shared vec4 tile[24*24];
+ivec2 tileOrigin;
+vec4 localTap(ivec2 q);
+#define INCIDENT_AT(q) localTap(q)
+#endif
+#include "visibility.glsl"
+#include "lighting/horizon.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0,binding=6,rgba16f) uniform writeonly image2D outputLight;
+#ifdef TILE_TRIAL
+vec4 localTap(ivec2 q) {
+    ivec2 p=q-tileOrigin;
+    if(all(lessThan(uvec2(p),uvec2(24)))) return tile[p.y*24+p.x];
+    return texelFetch(incident,q,0);
+}
+#endif
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    int stepSize=(grid.flags&512u)!=0u?2:1;
+#ifdef TILE_TRIAL
+    tileOrigin=ivec2(gl_WorkGroupID.xy)*(8*stepSize)-ivec2(12-4*stepSize);
+    for(int k=int(gl_LocalInvocationIndex);k<576;k+=64) {
+        ivec2 q=tileOrigin+ivec2(k%24,k/24);
+        tile[k]=texelFetch(incident,clamp(q,ivec2(0),textureSize(incident,0)-1),0);
+    }
+    barrier();
+#endif
+    if(any(greaterThanEqual(p*stepSize,textureSize(incident,0)))) return;
+    imageStore(outputLight,p,estimate(p));
+}

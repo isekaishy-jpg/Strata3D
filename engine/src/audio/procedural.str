@@ -53,10 +53,15 @@ up fn ImpactVoice.command(i: *ImpactVoice, c: live.Command) {
     if c.kind == STEAM { i.voice.trigger_steam(c.x, c.y, 0.0, i.rate as f64, i.seed) }
 }
 
-/// A pool of impact voices, each sounding from where its impact happened.
-up type Impacts = { cue: i64 = -1, voices: [32]system.Voice = [system.Voice {}; 32], count: i64 = 0, next: i64 = 0 }
+/// A pool of impact voices, each sounding from where its impact happened. A voice plays only while
+/// its sound lasts: it starts on a strike and is stopped once quiet (see `rest`), so idle voices cost
+/// nothing to mix, spatialize or occlude.
+up type Impacts = {
+    cue: i64 = -1, voices: [32]system.Voice = [system.Voice {}; 32], count: i64 = 0, next: i64 = 0,
+    until: [32]i64 = [0; 32],    // the engine frame each voice's sound is over by
+}
 
-/// Makes `count` (up to 32) impact voices with falloff `f`, and starts them idling.
+/// Makes `count` (up to 32) impact voices with falloff `f`, ready to strike.
 up fn impacts(s: *system.AudioSystem, count: i64, f: falloff.Falloff, seed: u64) -> Impacts {
     var im = Impacts {}
     var c = system.impact()
@@ -67,30 +72,39 @@ up fn impacts(s: *system.AudioSystem, count: i64, f: falloff.Falloff, seed: u64)
     im.cue = s.cue(c)
     loop k in 0..c.instances {
         if system.host_live(s, im.cue, ImpactVoice { rate: s.sample_rate(), seed: seed +% (k as u64) *% 7919 }) == null { break }
-        im.voices[im.count] = s.play_variation(im.cue, im.count, v.Vec3 {})
         im.count += 1
     }
     return im
 }
 
-fn Impacts.strike(im: *Impacts, s: *system.AudioSystem, c: live.Command, at: v.Vec3) -> bool {
+/// Stops the voices whose sounds are over. Cheap; call once a tick (the play layer's sound does).
+up fn Impacts.rest(im: *Impacts, s: *system.AudioSystem) {
+    let now = s.now()
+    loop k in 0..im.count {
+        if im.until[k] < now && s.playing(im.voices[k]) { s.stop(im.voices[k], 0.0) }
+    }
+}
+
+fn Impacts.strike(im: *Impacts, s: *system.AudioSystem, c: live.Command, at: v.Vec3, seconds: f64) -> bool {
     if im.count == 0 { return false }
     let k = im.next % im.count
     im.next += 1
     if !s.playing(im.voices[k]) { im.voices[k] = s.play_variation(im.cue, k, at) }
     s.move(im.voices[k], at, v.Vec3 {})
+    // Over by the end of the sound, with half a second to spare.
+    im.until[k] = s.now() + ((seconds + 0.5)*s.sample_rate() as f64) as i64
     return s.send(im.voices[k], c)
 }
 
 /// An impact on `kind` (metal, pipe, wood, stone, glass, gravel) at `at`: `impulse` 0 to 1 sets how
 /// hard, `size` (around 0.2 to 2) how big the struck object is.
 up fn Impacts.play(im: *Impacts, s: *system.AudioSystem, kind: sfx.SurfaceKind, impulse: f64, size: f64, at: v.Vec3) -> bool {
-    return im.strike(s, live.Command { kind: IMPACT, a: surface_index(kind), x: impulse, y: size }, at)
+    return im.strike(s, live.Command { kind: IMPACT, a: surface_index(kind), x: impulse, y: size }, at, 1.8)
 }
 
 /// A hiss of steam at `at` for `seconds`.
 up fn Impacts.steam(im: *Impacts, s: *system.AudioSystem, seconds: f64, intensity: f64, at: v.Vec3) -> bool {
-    return im.strike(s, live.Command { kind: STEAM, x: seconds, y: intensity }, at)
+    return im.strike(s, live.Command { kind: STEAM, x: seconds, y: intensity }, at, math.min_f64(math.max_f64(seconds, 0.1), 4.0))
 }
 
 // ---- instruments --------------------------------------------------------------------------------
@@ -285,7 +299,7 @@ up fn Emitter.command(q:*Emitter,c:live.Command){
  if c.kind==74{
   q.player.skip(c.a)
   q.player.source_frame+=c.a
-  if q.player.released && q.player.release_ms>=q.player.event.tail{q.active=false}
+  if q.player.finished(){q.active=false}
  }
  if c.kind==71{q.player.trigger(c.a);q.active=true}
  if c.kind==72{q.player.stop()}
@@ -298,7 +312,7 @@ up fn Emitter.render_frames(q:*Emitter,out:?*f32,n:i64,first:i64){
  if q.active{
  let y=q.player.tick()
  x=(y.l+y.r)*0.5
- if q.player.released && q.player.release_ms>=q.player.event.tail{q.active=false}
+ if q.player.finished(){q.active=false}
  }
  if out!=null{out[i]=x as f32}
  }

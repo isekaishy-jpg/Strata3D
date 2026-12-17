@@ -1,47 +1,48 @@
-// Finite-thickness screen-space visibility, inspired by Therrien et al.
-// One mask per half-slice. Visit near samples first so each angular sector
-// contributes at most once. camera.eye.w holds world units per pixel at z=1.
+// GTAO (Jimenez et al. 2016) with paired horizons, and finite-thickness
+// sector visibility (Therrien et al. 2023). Both use the same depth taps.
+// Only one estimator supplies visibility. GI counts newly covered sectors.
 layout(set=0,binding=0) uniform sampler2D incident;
+#ifndef INCIDENT_AT
+#define INCIDENT_AT(q) texelFetch(incident,q,0)
+#endif
+const uint BITMASK_AO=8u, NO_GI=16u;
 
-vec4 gatherLight(vec3 N, vec3 V) {
-    ivec2 size = textureSize(incident,0);
-    ivec2 pos = ivec2(gl_FragCoord.xy);
-    float z = 1./gl_FragCoord.w;
-    float radius = 0.85;
-    float reach = min(radius/(z*camera.eye.w),float(size.y)*.28);
-    float blocked = 0.;
-    vec3 bounce = vec3(0.);
-    const int rays = 8;
-    const int steps = 7;
-    for (int i=0; i<rays; ++i) {
-        float angle = 2.*PI*(float(i)+.125)/float(rays);
-        vec2 axis = vec2(cos(angle),sin(angle));
-        uint mask = 0u;
-        for (int j=1; j<=steps; ++j) {
-            float t = float(j)/float(steps);
-            ivec2 offset = ivec2(round(axis*(1.5+reach*t*t)));
-            ivec2 q = pos+offset;
-            if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,size))) break;
-            vec4 s = texelFetch(incident,q,0);
-            if (s.a <= 0.) continue;
-            vec3 delta = (camera.right.xyz*float(offset.x)-camera.vertical.xyz*float(offset.y))*camera.eye.w*s.a
-                       + view*(1.-s.a/z);
-            float d = length(delta);
-            if (d < .002 || d > radius) continue;
-            float cosine = dot(N,delta)/d;
-            if (cosine < .055) continue;
-            // Project the front and back of a thin slab onto the view slice.
-            float h = dot(delta,V);
-            float w = sqrt(max(1e-8,d*d-h*h));
-            int lo = int(clamp(32.*(.5+atan(h-.12,w)/PI),0.,31.));
-            int hi = int(clamp(32.*(.5+atan(h,w)/PI),0.,31.));
-            uint interval = (0xffffffffu << lo) & (0xffffffffu >> (31-hi));
-            float weight = float(bitCount(interval & ~mask))*cosine*(1.-smoothstep(.35*radius,radius,d));
-            mask |= interval;
-            blocked += weight;
-            bounce += weight*s.rgb;
-        }
-    }
-    float scale = 2./(32.*float(rays));
-    return vec4(bounce*scale,clamp(1.-blocked*scale,.08,1.));
+// Integral of cos(theta-n) * |sin(theta)| from the view to one horizon.
+float arc(float h,float a) {
+    return .25*(cos(a)+2.*h*sin(a)-cos(2.*h-a));
+}
+
+layout(set=0,binding=4) uniform sampler2D halfDepth;
+layout(set=0,binding=5) uniform sampler2D quarterDepth;
+// Toroidal void-and-cluster blue noise, 8x8, Gaussian sigma 1.4.
+// A rank permutation keeps each phase uniform, including at tile edges.
+float phaseNoise(ivec2 p) {
+    const uint ranks[16]=uint[16](0x30052a38u,0x07260334u,0x1c16230cu,0x2f182b0au,0x273a0135u,0x1f3d0e36u,0x06112d1au,0x12042414u,0x333e2108u,0x293b311eu,0x280d1737u,0x220b1900u,0x09252e02u,0x320f2c39u,0x1b3c101du,0x153f2013u);
+    uint rank=(ranks[(p.y&7)*2+((p.x&7)>>2)]>>uint((p.x&3)*8))&63u;
+    return fract((float(rank)+.5)/64.+float((grid.flags>>16)&7u)*.375);
+}
+// Quantize the elevation in signed sectors. The ratio is in [0,1]
+// after folding across the diagonal. Re-evaluate near sector boundaries.
+int sector(float h,float w) {
+    float v=abs(h);
+    float x=min(v,w)/max(v,w);
+    float q=x*x;
+    float a=x*(.999866+q*(-.3302995+q*(.180141+q*(-.085133+q*.0208351))));
+    a=v>w?PI*.5-a:a;
+    float z=16.+sign(h)*(32./PI)*a;
+    if(abs(z-round(z))<.0003) z=32.*(.5+atan(h,w)/PI);
+    return int(clamp(z,0.,31.));
+}
+// Compile a constant-trip-count loop for the standard quality tier.
+#define GATHER_NAME gatherDefault
+#define GATHER_SLICES 5
+#define GATHER_STEPS 7
+#include "lighting/gather.glsl"
+#define GATHER_NAME gatherVariable
+#define GATHER_SLICES (reference?8:3)
+#define GATHER_STEPS (reference?12:(reach<24.?5:7))
+#include "lighting/gather.glsl"
+vec4 gatherLight(vec3 N,vec3 V,ivec2 pos,float z,vec3 view) {
+    if ((grid.flags&12288u)==0u) return gatherDefault(N,V,pos,z,view);
+    return gatherVariable(N,V,pos,z,view);
 }

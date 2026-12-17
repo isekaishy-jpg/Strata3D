@@ -2,9 +2,9 @@
 
 **A 3D game engine for Windows x64, written entirely in Strata.**
 
-Strata3D renders through a software rasterizer or Vulkan, models geometry from signed distance fields, simulates rigid bodies and characters, and streams editable procedural terrain. Games describe their worlds in code: meshes, textures, light maps and sounds are generated at run time, so the executables ship without asset folders. It has no third-party native dependencies beyond the Windows system libraries and the Vulkan driver.
+Strata3D renders through a software rasterizer or Vulkan, models geometry from signed distance fields, simulates rigid bodies and characters, and streams editable procedural terrain. Games can generate meshes, textures, light maps and sound in code. Skytrail streams separate title and race tracks. It has no third-party native dependencies beyond the Windows system libraries and the Vulkan driver.
 
-Two example games show the engine at work: **[Skytrail](games/skytrail)**, a sunset flight through eight mountain gates, and **[Tidebreak](games/tidebreak)**, a first-person puzzle level on a coastal relay.
+Two example games show the engine at work: **[Skytrail](games/skytrail)**, a 64-gate coastal air race, and **[Tidebreak](games/tidebreak)**, a first-person puzzle level on a coastal relay.
 
 > Strata3D is under active development alongside the Strata language and toolchain. Expect APIs to change.
 
@@ -12,11 +12,14 @@ Two example games show the engine at work: **[Skytrail](games/skytrail)**, a sun
 
 **Rendering**
 - A software rasterizer (reciprocal depth, near-plane clipping) and a Vulkan backend, switchable at run time
-- Physically based forward shading modelled on the opaque base of OpenPBR: GGX specular, metalness, dielectric IOR, emission and alpha cutoff
+- [Layered opaque OpenPBR](engine/RENDERING.md) with energy-preserving rough diffuse, anisotropic GGX, metallic edge tint, independent clear coat, fuzz, RGB thin film, emission and alpha cutouts
 - Textured materials (base color, normal, ORM and emission maps) with full mip chains and anisotropic filtering
 - Forward+ clustered lighting: up to 128 point, spot and directional lights, with a heatmap to see per-tile light counts
 - HDR rendering to RGBA16F, with exposure and Reinhard or filmic tone mapping, plus MSAA
-- Screen-space ambient occlusion and one-bounce indirect light
+- GTAO or finite-thickness bitmask occlusion, with optional one-bounce screen-space indirect light
+- Directional, spot and point shadow maps, HDR probe lighting, atmospheric scattering, procedural clouds and water reflections
+- Optional temporal AA with camera and rigid object motion vectors on indexed draws
+- [Renderer benchmarks and validation](engine/benchmarks/README.md) with GPU timestamps, per-pass costs, image comparisons and gameplay tests
 - GPU timestamp profiling
 
 **UI and text**
@@ -64,7 +67,7 @@ Two example games show the engine at work: **[Skytrail](games/skytrail)**, a sun
 
 ### Skytrail
 
-Fly a plane through eight gold rings over a sunset landscape. It is the smallest complete game on the engine: six modules that use the host, both renderers, the HUD and the settings panel. It starts on Vulkan and falls back to the software renderer.
+Fly a twin-engine racer through four coastal districts to Black Relay’s *Afterimage*. Aim for the centre of each gold gate or take the tighter cyan line to chase a higher score. Skytrail starts on Vulkan and falls back to the software renderer.
 
 ```powershell
 .\build.ps1 run
@@ -87,7 +90,7 @@ Walkthrough and controls: [games/tidebreak](games/tidebreak).
 **Requirements**
 - **Windows x64.**
 - **A Strata 1.7 checkout:** the compiler plus its matching `std` and `kit`. The engine and toolchain evolve together, so use them from the same checkout.
-- **A Vulkan driver.** Optional for Skytrail (it falls back to software); required for Tidebreak and the GPU checks.
+- **Vulkan 1.3** with `shaderDemoteToHelperInvocation`. Tidebreak, Observatory and the GPU checks require it. Skytrail can fall back to software.
 - **The Vulkan SDK's `glslc`.** Only needed to edit shaders; the compiled SPIR-V ships as Strata source.
 
 Set `STRATA_HOME` to the Strata checkout (the folder containing `target/release/strata.exe`), or put `strata.exe` on your `PATH`. Then, from PowerShell in this folder:
@@ -150,13 +153,17 @@ The repository root is the engine's Strata workspace (`engine` and `tools`). Eac
 .\build.ps1 test                # engine, tools and game tests
 .\build.ps1 test -DebugBuild    # the same in debug builds, with runtime checks
 .\build.ps1 gpu                 # Vulkan readback, presentation and window checks
+.\openpbr.ps1 -Mode all         # live material comparisons, window checks and gallery
+.\openpbr.ps1 -Mode lab         # interactive vertex and texture painting, decals and material study
+.\openpbr.ps1 -Mode profile     # presented Vulkan sweep, no readback
+.\openpbr.ps1 -Mode stroke      # continuous paint benchmarks
 .\terrain.ps1                   # terrain suites, routes, Terrain Lab and a real-window smoke run
 .\jobs.ps1                      # the job runtime and asynchronous terrain streaming
 ```
 
-The test suites run without a GPU. `gpu` needs a Vulkan device, and checks each renderer path against the software rasterizer.
+The core test suites run without a GPU. The Vulkan checks and [OpenPBR study](examples/openpbr/src/openpbr_study.str) require a Vulkan device and the matching Strata checkout with `kit.openpbr` and `kit.texture`. See the [material lab controls](engine/RENDERING.md) and [renderer benchmarks](engine/benchmarks/FINISH.md).
 
 ## Roadmap
 
-- **Shadows:** directional first, then spot lights, with the cost of shadow-map updates measured.
-- **Temporal rendering:** motion vectors and history, then temporally stable AO and indirect light, and temporal AA compared against MSAA.
+- Profile shadow updates, cache static casters and expand atlas coverage.
+- Compare temporal AA with MSAA during camera motion and add dedicated temporal filtering for AO and indirect light.

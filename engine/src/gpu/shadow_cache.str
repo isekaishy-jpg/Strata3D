@@ -1,0 +1,150 @@
+//! Static texels survive between submissions. Only the swept footprint of
+//! changed casters must be cleared and re-populated, including any static
+//! caster behind an object that moved away.
+use kit.math.linalg as v
+use kit.strata3d.core.material
+use std.vec
+use std.mem
+use std.math
+
+up type Bound = { center:v.Vec3, extent:v.Vec3, visible:bool=false }
+// `changed`: the frame the caster last changed; `dynamic`: its class in the static cache (F1).
+type Previous = { hash:u64, box:Bound, changed:u64=0, dynamic:bool=false }
+up type Region = { x:i64=0, y:i64=0, right:i64=0, bottom:i64=0 }
+up fn Region.empty(r:Region) -> bool { return r.right<=r.x || r.bottom<=r.y }
+up fn Region.area(r:Region) -> i64 { return if r.empty() {0} else {(r.right-r.x)*(r.bottom-r.y)} }
+up fn Region.overlaps(r:Region,b:Region) -> bool {
+    return r.x<b.right && r.right>b.x && r.y<b.bottom && r.bottom>b.y && !b.empty()
+}
+up fn full(res:i64) -> Region { return Region {right:res,bottom:res} }
+up fn Region.include(r:*Region,b:Region) {
+    if b.empty() { return }
+    if r.right<=r.x || r.bottom<=r.y { r.*=b; return }
+    r.x=math.min_i64(r.x,b.x); r.y=math.min_i64(r.y,b.y)
+    r.right=math.max_i64(r.right,b.right); r.bottom=math.max_i64(r.bottom,b.bottom)
+}
+fn axis(a:[4]f32) -> v.Vec3 { return v.vec3(a[0] as f64,a[1] as f64,a[2] as f64) }
+fn radius(a:v.Vec3,b:v.Vec3) -> f64 {
+    return math.abs_f64(a.x)*b.x+math.abs_f64(a.y)*b.y+math.abs_f64(a.z)*b.z
+}
+fn edge(x:f64,size:i64,pad:i64) -> i64 {
+    let v=math.clamp_f64(x,-2.0,2.0)
+    return math.max_i64(0,math.min_i64(size,math.floor((v+1.0)*0.5*size as f64) as i64+pad))
+}
+up fn project(cam:*material.Camera,b:*Bound,size:i64) -> Region {
+    let d=b.center.sub(axis(cam.eye))
+    let z=axis(cam.forward); let center=z.dot(d); let ext=radius(z,b.extent)
+    var near=center-ext; var far=center+ext
+    if cam.forward[3]<0.0 {
+        if far< -0.0001 || near>0.0001-1.0/cam.forward[3] as f64 { return Region {} }
+        near=1.0; far=1.0
+    } else {
+        if far<cam.forward[3] as f64-0.0001 { return Region {} }
+        near=math.max_f64(cam.forward[3] as f64,near)
+        far=math.max_f64(near,far)
+    }
+    let x=axis(cam.right).scale(cam.right[3] as f64)
+    let y=axis(cam.vertical).scale(cam.vertical[3] as f64)
+    let a=x.dot(d); let u=radius(x,b.extent)
+    let c=y.dot(d); let w=radius(y,b.extent)
+    return Region {
+        x:edge((a-u)/(if a<u {near} else {far}),size,-2),
+        right:edge((a+u)/(if a+u>0.0 {near} else {far}),size,3),
+        y:edge((c-w)/(if c<w {near} else {far}),size,-2),
+        bottom:edge((c+w)/(if c+w>0.0 {near} else {far}),size,3)}
+}
+
+// A caster that changed within `window` frames is dynamic: the static shadow cache leaves it out
+// and it is redrawn over the cache each frame. `reclassified` holds the footprints where the
+// static cache itself must be redrawn because a caster joined or left it.
+up type Tracker = {
+    prefix:i64=0, static_dirty:bool=true, old:vec.Vec[Previous], moved:vec.Vec[Bound], force:bool=true, error:f64=0.0,
+    reclassified:vec.Vec[Bound], frame:u64=64, window:u64=30,
+}
+up fn Tracker.new(a:mem.Allocator) -> Tracker {
+    return Tracker {old:vec.Vec.new[Previous](a),moved:vec.Vec.new[Bound](a),reclassified:vec.Vec.new[Bound](a)}
+}
+up fn Tracker.free(t:*Tracker) { t.old.free(); t.moved.free(); t.reclassified.free() }
+up fn Tracker.begin(t:*Tracker,n:i64,error:f64,active:bool) {
+    t.moved.len=0
+    t.reclassified.len=0
+    t.frame+=1
+    t.force=!active || error!=t.error || t.old.len!=n
+    t.error=error
+    if !active { t.old.len=0; return }
+    if n>t.old.len { t.old.reserve(n-t.old.len) }
+    t.old.len=n
+}
+up fn Tracker.record(t:*Tracker,i:i64,key:u64,b:*Bound) {
+    let prev=&t.old.ptr[i]
+    if t.force {
+        // No history: every caster starts static.
+        prev.*=Previous {hash:key,box:b.*}
+        return
+    }
+    if prev.hash!=key {
+        if i<t.prefix { t.static_dirty=true }
+        t.moved.push(prev.box); t.moved.push(b.*)
+        prev.changed=t.frame
+    }
+    let dynamic=t.frame-prev.changed<t.window
+    if dynamic!=prev.dynamic {
+        // Leaving the cache clears its old footprint there; joining draws its current one.
+        t.reclassified.push(if dynamic {prev.box} else {b.*})
+        prev.dynamic=dynamic
+    }
+    prev.hash=key; prev.box=b.*
+}
+up fn Tracker.dynamic(t:*Tracker,i:i64) -> bool { return i<t.old.len && t.old.ptr[i].dynamic }
+// Where the static cache must be redrawn in one projection.
+up fn Tracker.static_region(t:*Tracker,cam:*material.Camera,res:i64) -> Region {
+    if t.force { return full(res) }
+    var r=Region {}
+    loop i in 0..t.reclassified.len {
+        r.include(project(cam,&t.reclassified.ptr[i],res))
+        if r.area()==res*res { break }
+    }
+    return r
+}
+up fn Tracker.region(t:*Tracker,cam:*material.Camera,res:i64) -> Region {
+    if t.force { return full(res) }
+    var r=Region {}
+    loop i in 0..t.moved.len {
+        r.include(project(cam,&t.moved.ptr[i],res))
+        if r.area()==res*res { break }
+    }
+    return r
+}
+
+test "a departing caster dirties both its old and new footprint" {
+    var t=Tracker.new(&mem.heap); defer t.free()
+    let cam=material.Camera {right:[1.0,0.0,0.0,1.0],vertical:[0.0,1.0,0.0,-1.0],forward:[0.0,0.0,1.0,0.1]}
+    var b=Bound {center:v.vec3(-1.0,0.0,2.0),extent:v.vec3(0.1,0.1,0.1)}
+    t.begin(1,0.5,true); t.record(0,1,&b)
+    assert(t.region(&cam,512).area()==512*512)
+    t.begin(1,0.5,true); t.record(0,1,&b)
+    assert(t.region(&cam,512).empty())
+    b.center.x=1.0
+    t.begin(1,0.5,true); t.record(0,2,&b)
+    let r=t.region(&cam,512)
+    assert(r.x<128 && r.right>384 && r.area()<512*128)
+}
+
+test "a caster that keeps changing leaves the static cache and rejoins once it settles" {
+    var t=Tracker.new(&mem.heap); defer t.free()
+    t.window=3
+    let cam=material.Camera {right:[1.0,0.0,0.0,1.0],vertical:[0.0,1.0,0.0,-1.0],forward:[0.0,0.0,1.0,0.1]}
+    var b=Bound {center:v.vec3(0.0,0.0,2.0),extent:v.vec3(0.1,0.1,0.1)}
+    t.begin(1,0.5,true); t.record(0,1,&b)
+    assert(!t.dynamic(0) && t.static_region(&cam,512).area()==512*512)
+    // It changes: it becomes dynamic and its old footprint is redrawn in the static cache.
+    t.begin(1,0.5,true); t.record(0,2,&b)
+    assert(t.dynamic(0) && !t.static_region(&cam,512).empty() && !t.region(&cam,512).empty())
+    // Still within the window: dynamic, the static cache is untouched.
+    t.begin(1,0.5,true); t.record(0,2,&b)
+    assert(t.dynamic(0) && t.static_region(&cam,512).empty() && t.region(&cam,512).empty())
+    t.begin(1,0.5,true); t.record(0,2,&b)
+    // Quiet for the whole window: it joins the static cache again.
+    t.begin(1,0.5,true); t.record(0,2,&b)
+    assert(!t.dynamic(0) && !t.static_region(&cam,512).empty())
+}

@@ -1,0 +1,133 @@
+//! Direct-to-diffuse transport for static bakes and bounded CPU updates.
+//! BVH and distance-field modes share the same linear source lighting.
+//! No lookup of the field being updated, so feedback is impossible.
+use kit.strata3d.core.irradiance as ir
+use kit.strata3d.assets.spatial as spatial
+use kit.math.linalg as v
+use std.vec
+use std.mem
+use std.math as m
+
+up type Paint={albedo:v.Vec3=v.vec3(0.65,0.65,0.65),emission:v.Vec3=v.Vec3 {}}
+up type Box={center:v.Vec3,half:v.Vec3,paint:Paint=Paint {}}
+up type Sun={dir:v.Vec3=v.vec3(0.0,1.0,0.0),energy:v.Vec3=v.Vec3 {}}
+up type Scene={
+    boxes:vec.Vec[Box],bounds:vec.Vec[spatial.BvhItem],tree:spatial.Bvh,hits:vec.Vec[i32],
+    sky:v.Vec3=v.Vec3 {},sun:Sun=Sun {},limit:f64=64.0,
+}
+up fn Scene.new() -> Scene {
+    return Scene {boxes:vec.Vec.new[Box](&mem.heap),bounds:vec.Vec.new[spatial.BvhItem](&mem.heap),
+        tree:spatial.Bvh.new(),hits:vec.Vec.new[i32](&mem.heap)}
+}
+up fn Scene.destroy(s:*Scene) {s.hits.free();s.bounds.free();s.boxes.free();s.tree.destroy()}
+up fn Scene.add(s:*Scene,p:v.Vec3,half:v.Vec3,paint:Paint) -> i64 {
+    if !(half.x>0.0 && half.y>0.0 && half.z>0.0) {return -1}
+    s.boxes.push(Box {center:p,half:half,paint:paint})
+    return s.boxes.len-1
+}
+up fn Scene.build(s:*Scene) {
+    s.bounds.len=0
+    loop i in 0..s.boxes.len {
+        let b=&s.boxes.ptr[i]
+        s.bounds.push(spatial.BvhItem {entity_idx:i as i32,lo:b.center.sub(b.half),hi:b.center.add(b.half)})
+    }
+    s.tree.build(s.bounds.ptr[0..s.bounds.len])
+    s.sun.dir=s.sun.dir.normalize()
+}
+fn distance_axes(b:*Box,p:v.Vec3) -> v.Vec3 {
+    let q=p.sub(b.center)
+    return v.vec3(m.abs_f64(q.x),m.abs_f64(q.y),m.abs_f64(q.z)).sub(b.half)
+}
+fn normal(b:*Box,p:v.Vec3) -> v.Vec3 {
+    let a=distance_axes(b,p)
+    if a.x>=a.y && a.x>=a.z {return v.vec3(if p.x>b.center.x {1.0} else { -1.0},0.0,0.0)}
+    if a.y>=a.z {return v.vec3(0.0,if p.y>b.center.y {1.0} else { -1.0},0.0)}
+    return v.vec3(0.0,0.0,if p.z>b.center.z {1.0} else { -1.0})
+}
+type Intersection={index:i64= -1,t:f64}
+fn Scene.closest(s:*Scene,p:v.Vec3) -> Intersection {
+    var hit=Intersection {t:s.limit}
+    loop i in 0..s.boxes.len {
+        let a=distance_axes(&s.boxes.ptr[i],p)
+        let outside=m.max_f64(a.x,m.max_f64(a.y,a.z))
+        if outside>=hit.t {continue}
+        let dist=if outside<=0.0 {outside} else {ir.positive(a).length()}
+        if dist<hit.t {hit=Intersection {index:i,t:dist}}
+    }
+    return hit
+}
+up fn Scene.distance(s:*Scene,p:v.Vec3) -> f64 {return s.closest(p).t}
+// A deep or trapped sample stays invalid. Never walk around a corner to
+// find light or relocate outside the cell.
+up fn Scene.place(s:*Scene,p:v.Vec3,step:f64) -> ?v.Vec3 {
+    var q=p
+    let bias=m.min_f64(0.08*step,0.075)
+    loop i in 0..6 {
+        let hit=s.closest(q)
+        if hit.index<0 || hit.t>=bias*0.99 {return q}
+        let n=normal(&s.boxes.ptr[hit.index],q)
+        q=q.add(n.scale(bias-hit.t))
+        if q.sub(p).length()>step*0.42 {return null}
+    }
+    return null
+}
+fn Scene.cast(s:*Scene,p:v.Vec3,d:v.Vec3,sdf:bool) -> Intersection {
+    var best=Intersection {t:s.limit}
+    if sdf {
+        var t=0.0
+        loop i in 0..160 {
+            let hit=s.closest(p.add(d.scale(t)))
+            if hit.index<0 {break}
+            if hit.t<=0.0001 {return Intersection {index:hit.index,t:t}}
+            t+=hit.t
+            if t>=s.limit {break}
+        }
+        return best
+    }
+    let ray=spatial.Ray.new(p,d)
+    s.tree.query_ray(ray,s.limit,&s.hits)
+    loop j in 0..s.hits.len {
+        let i=s.hits.ptr[j] as i64
+        let b=&s.bounds.ptr[i]
+        let t=spatial.ray_aabb(ray,b.lo,b.hi,best.t)
+        if t!=null && t<best.t {best=Intersection {index:i,t:t}}
+    }
+    return best
+}
+up fn Scene.trace(s:*Scene,origin:v.Vec3,d:v.Vec3,sdf:bool) -> ir.Hit {
+    let hit=s.cast(origin,d,sdf)
+    if hit.index<0 {return ir.Hit {radiance:s.sky,distance:s.limit}}
+    let b=&s.boxes.ptr[hit.index]
+    var outgoing=b.paint.emission
+    let sun=s.sun
+    if sun.energy.dot(sun.energy)>0.0 {
+        let p=origin.add(d.scale(hit.t))
+        let n=normal(b,p);let cosine=n.dot(sun.dir)
+        if cosine>0.0 && s.cast(p.add(n.scale(0.0005)),sun.dir,sdf).index<0 {
+            let k=b.paint.albedo
+            outgoing=outgoing.add(v.vec3(k.x*sun.energy.x,k.y*sun.energy.y,k.z*sun.energy.z).scale(cosine/m.PI))
+        }
+    }
+    return ir.Hit {radiance:outgoing,distance:hit.t}
+}
+up fn Scene.integrate(s:*Scene,p:v.Vec3,n:i64,sdf:bool) -> ir.Filter {
+    var f=ir.Filter {}
+    loop i in 0..(6*n*n) {
+        let d=ir.ray(i,n).normalize()
+        f.push(i,n,s.trace(p,d,sdf))
+    }
+    return f
+}
+// Independent equal-area spherical spiral with a cosine kernel. Used
+// only for offline point and image references, no probe interpolation.
+up fn Scene.reference(s:*Scene,p:v.Vec3,normal:v.Vec3,samples:i64) -> v.Vec3 {
+    var sum=v.Vec3 {};var total=0.0
+    loop i in 0..samples {
+        let h=1.0-(2.0*i as f64+1.0)/samples as f64
+        let r=m.sqrt(1.0-h*h);let phi=i as f64*2.399963229728653
+        let d=v.vec3(r*m.cos(phi),h,r*m.sin(phi))
+        let c=normal.dot(d)
+        if c>0.0 {sum=sum.add(s.trace(p,d,false).radiance.scale(c));total+=c}
+    }
+    return sum.scale(1.0/m.max_f64(0.00001,total))
+}

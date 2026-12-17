@@ -1,0 +1,99 @@
+//! One cancellable Low task per stream. Shared owner ledger charges
+//! result storage, scratch and page tables until the task is released.
+use kit.strata3d.assets.storage
+use kit.strata3d.assets.cook
+use kit.jobs.runtime as rt
+use std.mem
+use std.time
+
+up type Budget={runtime:*rt.Runtime,limit:i64,used:i64=0,peak:i64=0}
+type Fetch={
+    index:*storage.Index,task:rt.Task=rt.Task {},arena:mem.Arena,level:i64,device:u64,
+    cost:i64,charge:i64,done:bool=false,discard:bool=false,success:bool=false,
+    data:?cook.Ready=null,elapsed:i64=0,
+}
+up type Stream={
+    index:*storage.Index,budget:*Budget,active:?*Fetch=null,issued:i64=0,failed:i64=0,
+    cancelled:i64=0,completed:i64=0,read_bytes:i64=0,worker_us:i64=0,
+}
+fn load(ptr:*u8,e:*rt.Exec) -> i64 {
+    let f=ptr as *Fetch
+    let start=time.now_ns()
+    f.data=f.index.load(f.level,f.cost,&f.arena,e)
+    f.elapsed=((time.now_ns()-start)/1000) as i64
+    if e.cancelled() {return rt.CANCELLED}
+    if f.data==null {return 1}
+    return 0
+}
+fn deliver(ptr:*u8,d:*rt.Delivery) {
+    let f=ptr as *Fetch
+    f.done=true;f.success=d.status==rt.Status.Succeeded
+}
+up fn Stream.start(s:*Stream,level:i64,device:u64,urgent:bool) -> bool {
+    let c=s.index.cost(level)
+    if s.active!=null || c==null {return false}
+    let q=s.budget
+    // Arena backing for the four payloads. Headers are written one at a time.
+    let charge=c.output+sizeof(Fetch)+65536
+    if q.limit<charge || q.used>q.limit-charge {return false}
+    let f=mem.alloc_array[Fetch](&mem.heap,1)
+    f.*=Fetch {index:s.index,arena:mem.Arena.pages(c.output+4096),level:level,device:device,cost:c.output,charge:charge}
+    f.task=q.runtime.try_spawn(rt.Class.Low,rt.Desc {ctx:f as *u8,run:load,
+        deliver:deliver,deliver_ctx:f as *u8,result_bytes:c.output,
+        urgency:if urgent {rt.Urgency.Urgent} else {rt.Urgency.Background}}) catch {
+        f.arena.destroy();mem.free_array[Fetch](&mem.heap,f,1)
+        return false
+    }
+    q.used+=charge
+    if q.used>q.peak {q.peak=q.used}
+    s.issued+=1;s.read_bytes+=c.io;s.active=f
+    return true
+}
+up fn Stream.cancel(s:*Stream) {
+    let f=s.active
+    if f==null || f.discard {return}
+    f.discard=true;s.cancelled+=1
+    if !f.done {_=s.budget.runtime.cancel(f.task)}
+}
+up fn Stream.release(s:*Stream) -> bool {
+    let f=s.active
+    if f==null {return true}
+    if !f.done || !s.budget.runtime.release(f.task) {return false}
+    if !f.discard {
+        if f.success {s.completed+=1} else {s.failed+=1}
+    }
+    s.budget.used-=f.charge;s.worker_us+=f.elapsed
+    f.arena.destroy();mem.free_array[Fetch](&mem.heap,f,1)
+    s.active=null
+    return true
+}
+// Owner pump. Never waits for worker completion here. A delivered lease
+// may survive an upload refusal and be retried without another read.
+up fn Stream.poll(s:*Stream,level:i64,device:u64) -> bool {
+    let f=s.active
+    if f==null {return true}
+    if f.level!=level || f.device!=device {s.cancel()}
+    _=s.budget.runtime.pump(8,100000) catch {return false}
+    if f.done && (f.discard || !f.success) {return s.release()}
+    return true
+}
+up fn Stream.ready(s:*Stream,level:i64,device:u64) -> ?cook.Ready {
+    let f=s.active
+    if f==null || f.discard || !f.done || !f.success || f.device!=device || level!=f.level {return null}
+    return f.data
+}
+up fn Stream.level(s:*Stream) -> i64 {
+    let f=s.active
+    if f==null || f.discard {return -1}
+    return f.level
+}
+up fn Stream.destroy(s:*Stream) -> bool {
+    let f=s.active
+    if f==null {return true}
+    s.cancel()
+    loop !f.done {
+        _=s.budget.runtime.wait_owner_work(10)
+        _=s.budget.runtime.pump(64,0) catch {return false}
+    }
+    return s.release()
+}

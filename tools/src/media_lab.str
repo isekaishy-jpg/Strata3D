@@ -1,0 +1,214 @@
+//! Finite path and source tests in scene-linear RGBA16F.
+use kit.strata3d.core.media
+use kit.strata3d.render.render
+use kit.strata3d.render.outdoors
+use kit.strata3d.render.capture
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.core.photometry as ies
+use kit.strata3d.core.emitters
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.model
+use kit.math.linalg as v
+use std.fmt
+use std.mem
+use std.math as m
+use std.fs
+use std.env
+use std.str as strings
+
+fn read(raw:*u16,i:i64) -> v.Vec3 {
+    return v.vec3(capture.linear(raw[4*i]) as f64,capture.linear(raw[4*i+1]) as f64,capture.linear(raw[4*i+2]) as f64)
+}
+fn cases(r:*render.Renderer,id:i64) -> i64 {
+    let g=r.gpu
+    if g==null {return 1}
+    let fog=media.Medium {scattering:v.vec3(0.04,0.065,0.1),absorption:v.vec3(0.08,0.04,0.005),
+        emission:v.vec3(0.025,0.008,0.011),g:0.32}
+    let wall=v.vec3(0.625,0.25,0.5)
+    let key=v.vec3(1.0,0.4,0.1)
+    let paint=v.vec3(0.125,0.375,0.75)
+    g.medium=media.Settings {enabled:true,near:0.5,far:16.0,fog:fog,history:0.0,tile_x:8,tile_y:8,slices:32}
+    var worst=0.0
+    loop j in 0..7 {
+        let d=[0.3,0.5,0.71,2.0,6.0,16.0,28.0][j]
+        let base=media.slab(fog,m.min_f64(d,16.0)-0.5,1.0,key).apply(wall)
+        loop k in 0..6 {
+            r.begin(render.Camera {focal:1.0,near:0.1},0)
+            g.scene.clear()
+            if !emitters.sun(&g.scene,v.vec3(0.0,0.0,1.0),emitters.Power {rgb:key}) {return 10}
+            var boxes=[material.Instance {}]
+            let box=&boxes[0]
+            box.x[0]=20.0;box.y[1]=20.0;box.z[2]=0.05;box.z[3]=(d+0.05) as f32
+            box.surface.base_color=[0.625,0.25,0.5];box.surface.flags=material.UNLIT|material.TWO_SIDED
+            if !g.enqueue(id,boxes[0..1]) {return 11}
+            var expected=base
+            if k!=0 {
+                let z=if k==4 {d+0.25} else {d*0.5}
+                let mode=if k==2 {alpha.ADD} else if k==3 {alpha.DISTORT} else {alpha.OVER}
+                let p=alpha.Paint {mode:mode,colour:paint,opacity:0.5,thickness:0.0,roughness:0.0}
+                g.translucent.weighted=k==5
+                if !g.translucent.panel(v.vec3(0.0,0.0,z),v.vec3(0.2,0.0,0.0),v.vec3(0.0,0.2,0.0),p,z) {return 12}
+                let s=media.slab(fog,z-0.5,1.0,key)
+                if k==1 || k==5 {expected=base.lerp(s.apply(paint),0.5)}
+                if k==2 {expected=base.add(s.apply(paint).sub(s.inscatter).scale(0.5))}
+            }
+            r.finish()
+            let raw=g.linear_pixels()
+            if r.failed_gpu || raw==null || (g.scene.optics[1]&64)==0 {return 13}
+            let got=read(raw,64*129+64)
+            let error=got.sub(expected).length()
+            fmt.println("slab,{},{},{},{},{},{},{},{},{}",d,k,expected.x,expected.y,expected.z,got.x,got.y,got.z,error)
+            worst=m.max_f64(worst,error)
+        }
+    }
+    fmt.println("peak,{}",worst)
+    if !g.timeline.export_csv("media-times.csv") {return 14}
+    return if worst<0.003 {0} else {15}
+}
+fn cookie(r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var source=ies.parse("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 3 2 1 2 0 0 0 1 1 5\n0 30 90 0 90 1 3 5 1 1 1",&mem.heap) catch {return false}
+    defer source.destroy()
+    var page=ies.Page {}
+    var mask=[1.0 as f32;4096]
+    loop i in 0..4096 {if i%64<32 {mask[i]=0.0}}
+    if !source.bake(&page) || !page.project(mask[0..4096],0.72) || !g.photometric.set(0,&page) {return false}
+    return true
+}
+fn fixture(r:*render.Renderer,id:i64,i:i64,quality:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let t=i as f64/60.0
+    let pan=if i<24 {m.sin(t*4.5)*0.5} else {0.0}
+    let eye=v.vec3(pan,1.5,0.0)
+    let cam=render.look_at(eye,v.vec3(0.0,1.4,8.0),0.9)
+    r.begin(cam,0)
+    g.scene.clear();g.scene.seconds=t as f32
+    let lit=i<12 || i>=20
+    if !emitters.sun(&g.scene,v.vec3(0.37,0.61,0.63),emitters.Power {rgb:v.vec3(2.5,2.2,2.0)}) {return false}
+    if lit && !g.scene.photometric(v.vec3(0.0,3.5,2.0),v.vec3(0.0,-0.4,1.0),v.vec3(1.0,0.0,0.0),
+        18.0,v.vec3(160.0,45.0,8.0),0) {return false}
+    let tiles=[20,12,8,4,12]
+    let slices=[24,40,64,128,40]
+    var cfg=media.Settings {enabled:true,tile_x:tiles[quality],tile_y:tiles[quality],slices:slices[quality],
+        history:if quality>=3 {0.0} else {0.84},far:22.0,curve:1.6,falloff:0.14,wind:v.vec3(0.8,0.0,0.12),
+        ambient:v.vec3(0.11,0.12,0.17),period:12.0,noise:0.45,
+        fog:media.Medium {scattering:v.vec3(0.037,0.048,0.056),absorption:v.vec3(0.015,0.014,0.011),g:0.38}}
+    if !cfg.add(media.Local {center:v.vec3(if i<16 { -1.2} else {1.45},1.7,6.4),
+        half:v.vec3(2.2,2.1,2.5),ellipsoid:true,noise:0.6,scale:9.0,edge:0.32,
+        material:media.Medium {scattering:v.vec3(0.26,0.24,0.21),g:0.24}}) {return false}
+    if !cfg.add(media.Local {center:v.vec3(-2.0,1.4,8.8),half:v.vec3(1.8,0.8,1.1),
+        material:media.Medium {emission:v.vec3(0.04,0.06,0.12)}}) {return false}
+    if i>=32 {cfg.debug=i-31}
+    if i==24 {g.cut_history()}
+    g.medium=cfg
+    var blocks=[material.Instance {};7]
+    loop j in 0..7 {
+        let b=&blocks[j]
+        b.surface.flags=material.TWO_SIDED
+        b.surface.base_color=[0.42,0.39,0.34]
+        b.x[3]=(j-4) as f32*1.7;b.x[0]=0.35
+        b.y[1]=2.3;b.y[3]=2.2;b.z[3]=10.0;b.z[2]=0.45
+    }
+    blocks[0].x=[21.0,0.0,0.0,0.0];blocks[0].y[1]=0.2;blocks[0].y[3]= -0.2;blocks[0].z[2]=16.0
+    blocks[1].x=[21.0,0.0,0.0,0.0];blocks[1].z[3]=18.0;blocks[1].y[1]=12.0
+    return g.enqueue(id,blocks[0..7])
+}
+fn route(r:*render.Renderer,id:i64,measure:bool) -> i64 {
+    let g=r.gpu
+    if g==null || !cookie(r) {return 21}
+    let w=if measure {960} else {320}
+    let h=if measure {540} else {180}
+    if !r.resize(w as i32,h as i32) {return 22}
+    g.capture_hdr= !measure;g.shadow_resolution=512;g.shadows=true
+    g.shadow_center=v.vec3(0.0,1.5,8.0);g.shadow_radius=15.0
+    let n=if measure {144} else {37}
+    let order=[0,1,2,4,3]
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let bytes=w*h*8
+    let data=mem.alloc_array[u8](&a,if measure {1} else {n*bytes})
+    let paths=["low.f16","balanced.f16","fine.f16","reference.f16","current.f16"]
+    if !g.timeline.record(2800) {return 23}
+    loop run in 0..(if measure {3} else {1}) {
+        loop j in 0..(if measure {4} else {5}) {
+            let quality=order[if measure {(j+run)%4} else {j}]
+            g.cut_history()
+            loop k in 0..n {
+                if !fixture(r,id,if measure {k%12} else {k},quality) {return 24}
+                if measure {
+                    if !g.measure_meshes() {return 25}
+                } else {
+                    r.finish()
+                    let pixels=g.linear_pixels()
+                    if pixels==null || r.failed_gpu {return 26}
+                    mem.copy_bytes(&data[k*bytes],pixels as *u8,bytes)
+                    let reset=k==0 || k==12 || k==16 || k==20 || k==24
+                    if g.lighting.air.history!=(quality<3 && !reset) {fmt.println("bad_history,{},{}",quality,k);return 27}
+                }
+                let row=g.timeline.recent(0)
+                if row==null || row.volume_bytes==0 {return 28}
+                fmt.println("grid,{},{},{},{},{},{},{},{},{}",run,quality,k,row.gpu_us,row.inject_us,row.march_us,row.volume_bytes,
+                    g.lighting.air.history,g.shadow_slots)
+            }
+            if !measure {
+                let count=fs.write_file(paths[quality],data[0..(n*bytes)]) catch {return 29}
+                if count!=n*bytes {return 30}
+            }
+        }
+    }
+    return 0
+}
+// A translated observer must see depth-dependent cloud motion. Returning
+// to the same pose or switching back from another view must be reproducible.
+fn cloud_checks(r:*render.Renderer) -> i64 {
+    let g=r.gpu
+    if g==null {return 40}
+    var air=outdoors.System {}
+    air.sky.elevation=0.36;air.sky.coverage=0.57;air.sky.wind=v.vec3(10.0,0.0,0.0)
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let count=320*180;let size=count*8
+    let frames=mem.alloc_array[u8](&arena,12*size)
+    loop i in 0..12 {
+        let view=if i==3 {1 as u64} else {0 as u64}
+        if !r.select_view(view,320,180) {return 41}
+        if i==3 && g.medium.enabled {return 42}
+        let x=if i==1 {180.0} else if i==2 {440.0} else if i==3 {760.0} else {0.0}
+        air.sky.elevation=if i==7 {0.035} else if i==8 { -0.25} else {0.36}
+        air.sky.coverage=if i==9 {0.0} else if i==10 {0.9} else {0.57}
+        let eye=v.vec3(x,5.0,0.0)
+        let dir=v.vec3(0.0,0.65,1.0)
+        air.time=if i==5 {2.0} else if i==6 {4.0} else {0.0}
+        g.medium=outdoors.marine(&air.sky,false)
+        g.medium.history=0.8
+        r.begin(render.look_at(eye,eye.add(dir),0.78),0)
+        if !air.apply(r,false) {return 43}
+        r.finish()
+        let raw=g.linear_pixels()
+        if raw==null || r.failed_gpu || (g.scene.optics[1]&64)==0 {return 44}
+        mem.copy_bytes(&frames[i*size],raw as *u8,size)
+        let row=g.timeline.recent(0)
+        if row==null || row.volume_bytes==0 {return 45}
+        fmt.println("cloud,{},{},{},{},{},{},{},{},{},{}",i,view,x,air.time,air.sky.elevation,air.sky.coverage,
+            air.projection.tile.generation,row.inject_us,row.march_us,row.cloud_us)
+    }
+    let written=fs.write_file("cloud.f16",frames[0..(12*size)]) catch {return 46}
+    if written!=12*size {return 47}
+    return 0
+}
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(129,129) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.profile.enabled=true;g.taa=false;g.indirect=false;g.shadows=false;g.capture_hdr=true
+    var box=geometry.Mesh.new();defer box.destroy()
+    model.block(&box,v.Vec3 {},v.vec3(1.0,1.0,1.0),0.0)
+    let id=g.upload(&box)
+    if id==null {return 3}
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    if args.len>1 && strings.eq(args.ptr[1],"--cloud") {return cloud_checks(&r)}
+    if args.len>1 {return route(&r,id,strings.eq(args.ptr[1],"--measure"))}
+    return cases(&r,id)
+}

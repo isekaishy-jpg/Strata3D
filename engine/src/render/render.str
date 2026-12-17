@@ -1,11 +1,22 @@
 // Camera space: +x right, +y up, +z forward.
 use kit.math.linalg as v
 use kit.pixelbuffer.buffer
+use kit.strata3d.ui.options
+use kit.strata3d.ui.gpu as sgpu
+use kit.jobs.pool as jobs
+use kit.window.run
 use std.mem
+use kit.strata3d.render.settings
+use kit.strata3d.gpu.budget
+use kit.strata3d.gpu.timing
 use kit.strata3d.gpu.vulkan
+use kit.strata3d.gpu.pacing
 use kit.strata3d.core.material
+use kit.strata3d.core.geometry
 use kit.strata3d.core.lighting
 use kit.strata3d.render.canvas
+use kit.strata3d.render.sun
+use kit.strata3d.render.auto_field
 use kit.strata3d.core.camera as view_motion
 up use kit.strata3d.core.camera.Camera
 up use kit.strata3d.core.camera.look_at
@@ -13,9 +24,20 @@ up use kit.strata3d.core.camera.look_at
 
 up type Backend = | Software | Vulkan
 
-type Triangle = { a: v.Vec3, b: v.Vec3, c: v.Vec3, ink: u32 }
+type Triangle = { a: v.Vec3, b: v.Vec3, c: v.Vec3, ink: u32, second: u32, third: u32 }
 
 up type Renderer = {
+    // Optional borrowed pool for pipeline creation and scene preparation.
+    workers:?*jobs.Pool=null,
+    panel:options.Panel=options.Panel {},
+    configured:bool=false, requested:settings.RenderSettings=settings.RenderSettings {},
+    defaults:settings.RenderSettings=settings.RenderSettings {},
+    known_good:?settings.RenderSettings=null, recovering:bool=false,
+
+    effective:settings.Effective=settings.Effective {},
+    cpu:timing.FrameStats=timing.FrameStats {},
+    software_frames:timing.Timeline=timing.Timeline.new(),
+    shadows: sun.Maps = sun.Maps {},
     client_width: i32 = 0, client_height: i32 = 0,
     hwnd: ?*u8 = null,
     canvas: canvas.Canvas = canvas.Canvas {},
@@ -24,16 +46,139 @@ up type Renderer = {
     gpu: ?*vulkan.Gpu = null,
     batch: ?*Triangle = null,
     capacity: i64 = 0,
+    // Scratch for `mesh` and the software `indexed` path: each vertex's world and view position.
+    points: ?*v.Vec3 = null,
+    point_capacity: i64 = 0,
     count: i64 = 0,
     failed_gpu: bool = false,
     color: buffer.PixelBuffer = buffer.PixelBuffer.new(&mem.heap),
     depth: ?*f64 = null,
     camera: Camera = Camera {},
     view_frame: view_motion.Frame = view_motion.Frame {},
+    // Engine-filled irradiance probes for views whose app binds no field (F2 stage B).
+    probes: auto_field.Auto = auto_field.Auto {},
 }
 
 up fn Renderer.backend(r: *Renderer) -> Backend {
     return if r.gpu == null { Backend.Software } else { Backend.Vulkan }
+}
+
+up fn Renderer.latest(r:*Renderer) -> ?timing.FrameStats {
+    let g=r.gpu
+    if g==null {
+        if r.cpu.frame==0 { return null }
+        return r.cpu
+    }
+    if !g.profile.enabled { return null }
+    loop i in 0..g.timeline.frames.len {
+        let entry=g.timeline.recent(i)
+        if entry!=null && entry.view==g.active_view {return entry}
+    }
+    return null
+}
+up fn Renderer.gpu_percentile(r:*Renderer,percent:i64) -> ?i64 {
+    let g=r.gpu
+    if g==null { return null }
+    return g.timeline.percentile(percent)
+}
+up fn Renderer.export_csv(r:*Renderer,path:str) -> bool {
+    let g=r.gpu
+    if g==null { return r.software_frames.export_csv(path) }
+    return g.timeline.export_csv(path)
+}
+
+up fn Renderer.capabilities(r:*Renderer) -> settings.Capabilities {
+    let g=r.gpu
+    if g==null { return settings.Capabilities {} }
+    return settings.Capabilities {post_aa:g.compositor.edge!=null,reconstruct:g.compositor.resolve_display!=null,compute_ao:g.light.gather!=null,gpu:true,windowed:g.surface_handle!=null,samples:g.samples,
+        shadow:g.light.shadow!=null,indirect:g.light.horizon!=null,clusters:g.light.cluster!=null,
+        taa:g.compositor.temporal!=null,denoise:g.compositor.indirect!=null,
+        timestamps:g.profile.period_ns>0.0,anisotropy:g.texture_anisotropy as u32,
+        immediate:g.uncapped_supported(),hdr_working:true}
+}
+
+// Apply after selecting a view. An adaptive controller keeps its own
+// feedback and is reset only for a policy or revision change.
+up fn Renderer.view_quality(r:*Renderer,o:settings.Override) -> bool {
+    if o.mask>settings.ALL || o.value>settings.ALL {return false}
+    let q=o.quality(r.requested)
+    if !settings.valid(q) {return false}
+    let g=r.gpu
+    if g==null {return true}
+    g.allow_field=(q.effects&settings.DIFFUSE)!=0
+    g.allow_volume=(q.effects&settings.VOLUME)!=0
+    g.allow_clouds=(q.effects&settings.CLOUDS)!=0
+    g.allow_occlusion=(q.effects&settings.OCCLUSION)!=0
+    if !r.configured && o.mode==null {return true}
+    let s=settings.resolve(q,if r.configured {r.effective.caps} else {r.capabilities()}).value
+    let a=&g.raster
+    let adaptive=s.mode==settings.AUTOMATIC
+    if !adaptive || !a.automatic || a.initial!=s.percent || a.feedback.policy.target_us!=s.target_us as i64 {
+        a.feedback.reset();a.feedback.scale=s.percent as i64
+        a.feedback.policy.target_us=s.target_us as i64
+        a.initial=s.percent
+    }
+    a.enabled=s.mode!=settings.NATIVE;a.automatic=adaptive
+    if r.configured {
+        g.multiscatter=s.multiscatter;g.compute_horizon=s.compute_ao
+        g.profile.enabled=s.profile || r.panel.stats || r.panel.active || adaptive
+    } else if adaptive {g.profile.enabled=true}
+    return true
+}
+
+fn Renderer.install(r:*Renderer) {
+    let serial=r.effective.revision+1
+    r.effective=settings.resolve(r.requested,r.capabilities())
+    r.effective.revision=serial
+    let s=r.effective.value
+    r.vsync=s.vsync
+    let g=r.gpu
+    if g==null { return }
+    if g.scale!=s.scale || g.sync!=s.vsync { g.stale=true }
+    g.scale=s.scale; g.sync=s.vsync; g.timeline.settings=serial
+    g.shadows=s.shadows; g.shadow_resolution=s.resolution as i64; g.shadow_cascades=s.cascades as i64
+    // Room for eight tiles at the chosen resolution (2048 × 1024 holds eight of 512).
+    g.shadow_order.width=if s.resolution>512 {4*s.resolution as i64} else {2048}
+    g.shadow_order.height=if s.resolution>512 {2*s.resolution as i64} else {1024}
+    g.adaptive_pcf=s.adaptive; g.occlusion=s.ao; g.ssgi=s.gi; g.indirect=s.ao || s.gi
+    g.half_indirect=s.half; g.taa=s.taa; g.temporal_indirect=s.denoise; g.normal_aware=s.denoise
+    g.hybrid=s.hybrid; g.bitmask_ao=s.sectors; g.clustered=s.clustered; g.post_aa=s.post_aa
+    g.sampling_layout.anisotropy=s.anisotropy as f32
+    g.camera_error=s.lod_pixels as f64; g.texture_limit=s.texture_mb as u64*1048576
+    g.trim_limit=s.trim_mb as u64*1048576
+    g.ledger.usage[budget.TARGET].limit=s.targets_mb as u64*1048576
+    g.ledger.usage[budget.HISTORY].limit=s.history_mb as u64*1048576
+    g.ledger.usage[budget.PROBE].limit=s.probe_mb as u64*1048576
+    g.ledger.usage[budget.PARTICLE].limit=s.particle_kb as u64*1024
+    g.ledger.usage[budget.PALETTE].limit=s.palette_mb as u64*1048576
+    g.ledger.usage[budget.GI].limit=s.field_mb as u64*1048576
+    g.ledger.usage[budget.VOLUME].limit=s.volume_mb as u64*1048576
+    g.ledger.usage[budget.STREAM].limit=s.stream_mb as u64*1048576
+    g.ledger.upload_limit=s.upload_mb as u64*1048576
+    _=r.view_quality(settings.Override {})
+}
+
+// Apply between frames. A candidate device must open successfully before
+// retiring the old one. Device keys invalidate app-owned resident handles.
+up fn Renderer.apply(r:*Renderer,want:settings.RenderSettings) -> bool {
+    if !settings.valid(want) { return false }
+    let g=r.gpu
+    if g!=null {
+        let kind=settings.change(r.requested,want)
+        if (r.configured && kind==settings.Change.Recreate) || (!r.configured && (want.samples!=g.samples || want.anisotropy!=g.sampling_layout.anisotropy as u32)) {
+            let candidate=vulkan.open_prepared(r.color.pixels.width as u32,r.color.pixels.height as u32,r.hwnd,want.samples,want.anisotropy,r.workers)
+            if candidate==null { return false }
+            r.gpu=candidate
+            g.destroy()
+        } else if kind!=settings.Change.Immediate { g.cut_history() }
+    }
+    r.configured=true; r.requested=want; r.samples=want.samples
+    r.install()
+    return true
+}
+up fn Renderer.trim(r:*Renderer) -> bool {
+    let g=r.gpu
+    return g==null || g.trim()
 }
 
 // Change backends between frames. A failed switch leaves the CPU path usable.
@@ -44,12 +189,14 @@ up fn Renderer.select(r: *Renderer, backend: Backend) -> bool {
         if g != null { g.destroy() }
         r.gpu = null
         r.count = 0
+        if r.configured { r.install() }
         return true
     }
     if g != null { return true }
     if !r.color.pixels.valid() { return false }
-    r.gpu = vulkan.open(r.color.pixels.width as u32, r.color.pixels.height as u32, r.hwnd, r.samples)
+    r.gpu = vulkan.open_prepared(r.color.pixels.width as u32, r.color.pixels.height as u32, r.hwnd, r.samples,r.requested.anisotropy,r.workers)
     r.failed_gpu = r.gpu == null
+    if r.configured { r.install() }
     return !r.failed_gpu
 }
 
@@ -57,8 +204,9 @@ up fn Renderer.resize(r: *Renderer, w: i32, h: i32) -> bool {
     if w <= 0 || h <= 0 || w > 8192 || h > 8192 { return false }
     if w == r.color.pixels.width && h == r.color.pixels.height { return true }
     if !r.color.resize(w, h) { return false }
+    // The software depth buffer follows on the first CPU-rasterized frame (see `clear_depth`).
     mem.heap_free(r.depth as ?*u8)
-    r.depth = mem.heap_alloc(w as u64 * h as u64 * 8) as *f64
+    r.depth = null
     let g = r.gpu
     if g != null && !g.resize(w as u32, h as u32) {
         r.select(Backend.Software)
@@ -68,14 +216,38 @@ up fn Renderer.resize(r: *Renderer, w: i32, h: i32) -> bool {
 }
 
 up fn Renderer.destroy(r: *Renderer) {
+    r.panel.content.free()
+    r.panel.inspector.book.free()
+    r.software_frames.free()
+    r.shadows.free()
+    r.probes.destroy()
     r.select(Backend.Software)
     mem.heap_free(r.batch as ?*u8)
     r.batch = null
     r.capacity = 0
+    mem.heap_free(r.points as ?*u8)
+    r.points = null
+    r.point_capacity = 0
     r.canvas.destroy()
     r.color.free()
     mem.heap_free(r.depth as ?*u8)
     r.depth = null
+}
+
+// Automatic irradiance probes: the engine fills a camera-following field from the frame's own
+// opaque geometry whenever the app binds none. Off by default (it changes indirect light).
+up fn Renderer.automatic_probes(r:*Renderer,on:bool) {
+    r.probes.enabled=on
+    let g=r.gpu
+    if !on && g!=null && g.field.owner==auto_field.OWNER {g.field.enabled=false;g.trace_field=false}
+}
+
+// Fill the automatic probes for the geometry submitted so far, waiting for the tracer. For stills,
+// tests and loading screens; a game loop relies on the per-frame background fill instead.
+up fn Renderer.settle_probes(r:*Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    return r.probes.settle(g,r.camera.eye)
 }
 
 fn camera_row(axis: v.Vec3, scale: f64) -> [4]f32 {
@@ -83,33 +255,87 @@ fn camera_row(axis: v.Vec3, scale: f64) -> [4]f32 {
 }
 
 // Frame-local scene. begin() restores the default studio lighting.
-up fn Renderer.lights(r: *Renderer) -> ?*lighting.Scene {
+up fn Renderer.lights(r: *Renderer) -> ?*lighting.Rig {
     let g = r.gpu
     if g == null { return null }
     return &g.scene
 }
 
-up fn Renderer.begin(r: *Renderer, cam: Camera, clear: u32) {
+// Select before begin. Offscreen views may have different target sizes.
+// A native view shares the swapchain extent with the other cameras.
+up fn Renderer.select_view(r:*Renderer,id:u64,width:i32,height:i32) -> bool {
+    let g=r.gpu
+    if g==null || width<1 || height<1 || width>8192 || height>8192 {return false}
+    if r.hwnd!=null && (width!=r.color.pixels.width || height!=r.color.pixels.height) {return false}
+    let prior=g.active_view
+    if !g.select_view(id) {return false}
+    if r.hwnd==null && !g.resize(width as u32,height as u32) {
+        _=g.select_view(prior)
+        return false
+    }
+    if !r.resize(width,height) { _=g.select_view(prior); return false }
+    return true
+}
+
+// The software rasterizer's depth buffer, made on first use at the current size, cleared.
+fn Renderer.clear_depth(r: *Renderer) {
+    let count = r.color.pixels.width as i64 * r.color.pixels.height as i64
+    if count <= 0 { panic("resize renderer before drawing") }
+    if r.depth == null { r.depth = mem.heap_alloc((count * 8) as u64) as *f64 }
     let z = r.depth
-    if z == null { panic("resize renderer before drawing") }
+    if z == null { return }
+    loop i in 0..count { z[i] = 0.0 }
+}
+
+fn Renderer.start_frame(r: *Renderer, cam: Camera, clear: u32, meshes:bool) {
+    r.shadows.casting = false
+    r.shadows.receiving = false
     r.camera = cam
     let g = r.gpu
     if g != null {
+        if !g.live.recording {g.pixels_ready=false;g.hdr_ready=false;g.motion_ready=false}
+        g.translucent.reset()
+        if !g.live.recording && r.configured {
+            let cap=g.ledger.usage[budget.PARTICLE].limit
+            g.translucent.limit=if cap>0 && cap<65536*112 {(cap/112) as i64} else {65536}
+        }
         g.signs.len = 0
         g.clear_ui()
         g.draws.len = 0
         g.instances.len = 0
+        g.ids.len = 0
+        g.decals.len = 0
+        g.layers.len = 0
+        g.epoch = g.epoch +% 1
+        g.layer_ids.len = 0
+        g.outdoors=false
+        g.has_flex=false;g.wind=material.Wind {}
+        g.water = false; g.sky_visible=false
         let sx = 2.0 * cam.focal * r.color.pixels.height as f64 / r.color.pixels.width as f64
         g.scene.studio()
+        g.scene.exposure=g.view_exposure
         g.camera = material.Camera { right: camera_row(cam.right,sx), vertical: camera_row(cam.vertical,-2.0*cam.focal),
             forward: camera_row(cam.forward,cam.near), eye: camera_row(cam.eye,0.0) }
     }
     r.count = 0
+    if meshes && g!=null && r.hwnd==null {
+        // A standalone mesh pass writes the whole GPU image. Neither
+        // the CPU overlay nor its software depth participates.
+        r.canvas.pixels=r.color.pixels;r.canvas.native=false
+        r.canvas.width=r.color.pixels.width;r.canvas.height=r.color.pixels.height
+        r.canvas.count=0;r.canvas.background=0
+        return
+    }
     r.canvas.begin(r.color.pixels, r.hwnd != null && r.gpu != null, clear)
     if r.canvas.native { return }
-    let count = r.color.pixels.width as i64 * r.color.pixels.height as i64
-    loop i in 0..count { z[i] = 0.0 }
+    // Only the software rasterizer reads it.
+    if r.gpu == null { r.clear_depth() }
 }
+
+up fn Renderer.begin(r:*Renderer,cam:Camera,clear:u32) {r.start_frame(cam,clear,false)}
+// For full-target offscreen GPU meshes only. Use begin for mixed
+// software overlays, partial targets and CPU fallback content.
+up fn Renderer.begin_mesh(r:*Renderer,cam:Camera) {r.start_frame(cam,0,true)}
 
 // Screen x/y plus reciprocal depth, which interpolates linearly in screen space.
 fn project(r: *Renderer, p: v.Vec3) -> v.Vec3 {
@@ -150,6 +376,12 @@ fn raster(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, ink: u32) {
     let vx = -by / area
     let vy = bx / area
     let pixels = r.color.pixels.data_of()
+    let receive = r.gpu == null && r.shadows.receiving
+    let plane = q.sub(p).cross(s.sub(p)).normalize()
+    let cam = r.camera
+    let l = r.shadows.light
+    let cosine = plane.dot(v.vec3(l.dot(cam.right),l.dot(cam.vertical),l.dot(cam.forward)))
+    let bias = (1.0-max(cosine,-cosine))*2.0
     let z = r.depth
     if z == null { return }
     loop y in y0..y1 {
@@ -162,7 +394,11 @@ fn raster(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, ink: u32) {
             if u >= -0.00000001 && w >= -0.00000001 && u + w <= 1.00000001 {
                 let depth = a.z + u * (b.z - a.z) + w * (c.z - a.z)
                 if depth > z[i] {
-                    pixels[i] = ink
+                    if receive {
+                        let pos = p.scale((1.0-u-w)*a.z).add(q.scale(u*b.z)).add(s.scale(w*c.z)).scale(1.0/depth)
+                        let world = cam.eye.add(cam.right.scale(pos.x)).add(cam.vertical.scale(pos.y)).add(cam.forward.scale(pos.z))
+                        pixels[i] = sun.tint(ink,r.shadows.visibility(world,bias))
+                    } else { pixels[i] = ink }
                     z[i] = depth
                 }
             }
@@ -199,10 +435,20 @@ fn software(r: *Renderer, a: v.Vec3, b: v.Vec3, c: v.Vec3, ink: u32) {
     }
 }
 
-up fn Renderer.triangle(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, ink: u32) {
-    let a = r.camera.view(p)
-    let b = r.camera.view(q)
-    let c = r.camera.view(s)
+// `triangle` with the corners' view positions already worked out (`a`, `b`, `c` of `p`, `q`, `s`).
+fn Renderer.triangle_viewed(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, a: v.Vec3, b: v.Vec3, c: v.Vec3, color: u32) {
+    if r.shadows.casting { r.shadows.cast(p,q,s) }
+    var ink = color
+    var second = color
+    var third = color
+    if r.shadows.receiving && r.gpu != null {
+        let plane = q.sub(p).cross(s.sub(p)).normalize()
+        let cosine = plane.dot(r.shadows.light)
+        let bias = (1.0-max(cosine,-cosine))*2.0
+        ink = sun.tint(color,r.shadows.visibility(p,bias))
+        second = sun.tint(color,r.shadows.visibility(q,bias))
+        third = sun.tint(color,r.shadows.visibility(s,bias))
+    }
     if r.gpu == null { software(r, a, b, c, ink) return }
     if r.count == r.capacity {
         r.capacity = if r.capacity == 0 { 2048 } else { r.capacity * 2 }
@@ -210,8 +456,74 @@ up fn Renderer.triangle(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, ink: u32)
     }
     let batch = r.batch
     if batch == null { panic("missing triangle storage") }
-    batch[r.count] = Triangle { a: a, b: b, c: c, ink: ink }
+    batch[r.count] = Triangle { a: a, b: b, c: c, ink: ink, second: second, third: third }
     r.count += 1
+}
+
+up fn Renderer.triangle(r: *Renderer, p: v.Vec3, q: v.Vec3, s: v.Vec3, color: u32) {
+    r.triangle_viewed(p, q, s, r.camera.view(p), r.camera.view(q), r.camera.view(s), color)
+}
+
+// Room for `n` world positions followed by `n` view positions.
+fn Renderer.point_scratch(r: *Renderer, n: i64) -> *v.Vec3 {
+    if r.point_capacity < 2 * n {
+        r.point_capacity = 2 * n
+        r.points = mem.heap_realloc(r.points as ?*u8, r.point_capacity as u64 * sizeof(v.Vec3) as u64) as *v.Vec3
+    }
+    let p = r.points
+    if p == null { panic("missing vertex storage") }
+    return p
+}
+
+up fn world_point(item: *material.Instance,p: v.Vec3) -> v.Vec3 {
+    return v.vec3(
+        item.x[0] as f64*p.x+item.x[1] as f64*p.y+item.x[2] as f64*p.z+item.x[3] as f64,
+        item.y[0] as f64*p.x+item.y[1] as f64*p.y+item.y[2] as f64*p.z+item.y[3] as f64,
+        item.z[0] as f64*p.x+item.z[1] as f64*p.y+item.z[2] as f64*p.z+item.z[3] as f64)
+}
+
+// The caller owns the CPU mesh and the device-specific upload ID. The software
+// path accepts solid stylized materials and rejects device-only maps and layers.
+up fn Renderer.indexed(r: *Renderer, mesh: *geometry.Mesh, resident: i64, items: []material.Instance) -> bool {
+    let g = r.gpu
+    if g != null { return g.enqueue(resident,items) }
+    if !mesh.valid() || items.len==0 { return false }
+    loop i in 0..items.len {
+        if items[i].surface.maps!=0 { return false }
+    }
+    let nv = mesh.vertices.len
+    loop i in 0..items.len {
+        let item = &items[i]
+        let mat = item.surface
+        if mat.geometry_opacity<mat.alpha_cutoff { continue }
+        // Each vertex once, then every triangle reads its corners.
+        let pts = r.point_scratch(nv)
+        loop k in 0..nv {
+            let wp = world_point(item,mesh.vertices.ptr[k].point())
+            pts[k] = wp
+            pts[nv+k] = r.camera.view(wp)
+        }
+        loop j in 0..(mesh.indices.len/3) {
+            let ia = mesh.indices.ptr[j*3] as i64
+            let ib = mesh.indices.ptr[j*3+1] as i64
+            let ic = mesh.indices.ptr[j*3+2] as i64
+            let a = pts[ia]
+            let b = pts[ib]
+            let c = pts[ic]
+            var shade = 1.0
+            if (mat.flags & material.UNLIT)==0 {
+                let n = b.sub(a).cross(c.sub(a)).normalize()
+                shade = 0.22+0.78*max(0.0,n.dot(v.vec3(-0.4,0.8,-0.447214)))
+            }
+            var ink: u32 = 0
+            loop k in 0..3 {
+                let f = mat.base_color[k] as f64*mat.base_weight as f64*shade + mat.emission_color[k] as f64*mat.emission_luminance as f64
+                ink = (ink<<8) | (min(1.0,max(0.0,f))*255.0+0.5) as u32
+            }
+            r.triangle_viewed(a,b,c,pts[nv+ia],pts[nv+ib],pts[nv+ic],ink)
+        }
+    }
+    return true
 }
 
 fn vertex(p: v.Vec3, sx: f64, sy: f64, near: f64, ink: u32) -> vulkan.Vertex {
@@ -220,10 +532,155 @@ fn vertex(p: v.Vec3, sx: f64, sy: f64, near: f64, ink: u32) -> vulkan.Vertex {
         z: near as f32, w: p.z as f32, ink: ink | 0xff000000 }
 }
 
-// Windowed Vulkan puts the world between the background and overlay batches.
+// Call before opening a device. Preferences are committed only after presentation.
+up fn Renderer.preferences(r:*Renderer,path:str,defaults:settings.RenderSettings) {
+    r.panel.path=path; r.defaults=defaults
+    let saved=settings.load(path)
+    if saved!=null && r.apply(saved) { return }
+    _=r.apply(defaults)
+}
+// One retry per failure. The previous configuration stays on disk until
+// a frame is presented successfully. Application resources follow device_key.
+up fn Renderer.recover(r:*Renderer) -> bool {
+    if r.panel.path.len==0 || r.recovering { return false }
+    r.recovering=true;r.panel.pending_save=false
+    r.panel.active=false;r.panel.preview=false;r.panel.pressed= -1
+    let previous=r.known_good
+    var retry=r.defaults
+    if previous!=null { retry=previous }
+    if !r.select(Backend.Software) || !r.apply(retry) || !r.select(Backend.Vulkan) { return false }
+    r.panel.message="Recovered previous graphics settings"
+    r.panel.stats=true
+    return true
+}
+fn Renderer.profile_panel(r:*Renderer) {
+    let g=r.gpu
+    if g!=null {g.profile.enabled=r.panel.active || r.panel.stats || r.requested.profile || g.raster.automatic}
+}
+fn Renderer.close_panel(r:*Renderer,save:bool) {
+    let p=&r.panel
+    if save {
+        if !r.apply(p.draft) {p.message="Could not apply settings";return}
+        p.pending_save=true
+    } else if p.preview && !r.apply(p.original) {p.message="Could not restore settings";return}
+    p.active=false;p.preview=false;p.pressed= -1
+    r.profile_panel()
+}
+fn Renderer.preview_panel(r:*Renderer) {
+    let p=&r.panel
+    var value=p.draft
+    // Keep the current device while navigating presets.
+    let later=settings.change(value,p.original)==settings.Change.Recreate
+    value.samples=p.original.samples;value.anisotropy=p.original.anisotropy
+    if !r.apply(value) {p.message="Preview unavailable";return}
+    p.preview=true
+    p.message=if later {"Preview    Sample and filter changes on save"} else {"Live preview    Tab switches sections"}
+}
+up fn Renderer.graphics_input(r:*Renderer,ev:run.Event) -> bool {
+    let p=&r.panel
+    if p.path.len==0 {return false}
+    let d=&p.inspector
+    match ev.kind {
+        run.EventKind.ScaleFactorChanged(k) => {if k>=0.5 && k<=8.0 {d.dpi=k};p.pressed= -1}
+        run.EventKind.Resized(w,h) => {p.pressed= -1}
+        run.EventKind.Focused(on) => {if !on {p.pressed= -1}}
+        run.EventKind.MouseCaptureLost => {p.pressed= -1}
+        run.EventKind.MouseMoved(x,y) => {return p.active}
+        run.EventKind.RawMouseMotion(x,y) => {return p.active}
+        run.EventKind.MouseDown(button,x,y) => {
+            if !p.active {return false}
+            if button==run.MouseButton.Left {p.pressed=p.hit(r.client_width,r.client_height,x,y)}
+            return true
+        }
+        run.EventKind.MouseUp(button,x,y) => {
+            if !p.active {return false}
+            let hit=p.hit(r.client_width,r.client_height,x,y)
+            let down=p.pressed;p.pressed= -1
+            if button!=run.MouseButton.Left || down!=hit || hit<0 {return true}
+            if hit>=12 {r.close_panel(hit==13)} else if hit>=9 {p.tab=hit-9;p.row=0} else {p.row=hit;p.step(x>=r.client_width as i64/2);r.preview_panel()}
+            return true
+        }
+        run.EventKind.Wheel(dx,dy) => {
+            if p.active {
+                if dy!=0.0 {p.row=(p.row+(if dy>0.0 {8} else {1}))%9}
+                return true
+            }
+            if p.stats && d.page==1 {d.rows.scroll_by(-dy*36.0);return true}
+        }
+        run.EventKind.KeyDown(k,scan,repeated) => {
+            if k==run.F6 || k==run.F8 || k==run.F9 || k==run.F10 {
+                if repeated {return true}
+                p.message=""
+                if k==run.F10 {
+                    p.message=if r.export_csv("renderer-frames.csv") {"Saved renderer-frames.csv"} else {"Enable timings first"}
+                    return true
+                }
+                if k==run.F8 {
+                    if p.active {r.close_panel(false);return true}
+                    p.active=true;p.draft=r.requested;p.original=r.requested;p.preview=false;p.preset=4
+                } else if k==run.F9 {
+                    if !p.stats {p.stats=true;d.page=0} else if d.page>=3 {p.stats=false} else {d.page+=1}
+                } else {
+                    d.debug=(d.debug+1)%4
+                    let g=r.gpu
+                    if g!=null {
+                        if d.debug>=2 && (!g.taa || g.scale!=100 || g.compositor.resolve_display==null) {
+                            d.debug=0;p.message="Motion views need temporal AA and 100% target";p.stats=true
+                        }
+                        g.heatmap=d.debug==1
+                        g.raster.debug=if d.debug==2 {2} else if d.debug==3 {1} else {0}
+                    }
+                }
+                r.profile_panel()
+                return true
+            }
+            if !p.active {
+                if p.stats && d.page==1 && (k==run.ARROW_UP || k==run.ARROW_DOWN) {
+                    d.rows.scroll_by(if k==run.ARROW_UP {-18.0} else {18.0});return true
+                }
+                return false
+            }
+            if k==run.TAB {p.tab=(p.tab+(if (ev.mods&run.MOD_SHIFT)!=0 {2} else {1}))%3;p.row=0}
+            if k==run.ARROW_UP {p.row=(p.row+8)%9}
+            if k==run.ARROW_DOWN {p.row=(p.row+1)%9}
+            if k==run.ARROW_LEFT || k==run.ARROW_RIGHT {p.step(k==run.ARROW_RIGHT);r.preview_panel()}
+            if k==run.R && !repeated {p.draft=r.defaults;p.preset=4;r.preview_panel()}
+            if k==run.ENTER && !repeated {r.close_panel(true)}
+            if k==run.ESCAPE {r.close_panel(false)}
+            return true
+        }
+        _ => {}
+    }
+    return false
+}
+up fn Renderer.draw_options(r:*Renderer,g:*vulkan.Gpu) -> bool {
+    let p=&r.panel
+    if (!p.active && !p.stats) || g.overlay_pending() {return true}
+    let l=&p.content
+    let w=r.client_width;let h=r.client_height
+    if w<=0 || h<=0 {return true}
+    if !l.begin(w,h,p.inspector.scale(w,h),options.SLOTS) {return false}
+    defer l.pages.end_frame()
+    if !p.active {
+        return p.inspector.paint(l,&g.timeline,&g.execution.dag,g.resources(),r.latest(),p.message) &&
+            sgpu.overlay_shapes(g,&l.list,&l.pages,&p.inspector.book)
+    }
+    return p.paint(l,0,r.effective,r.latest(),g.width,g.height,g.display_w,g.display_h,r.canvas.width,r.canvas.height) &&
+        sgpu.overlay_list(g,&l.list,&l.pages)
+}
+/// With display pacing available (`gpu/pacing.str`), waits until the frame before last is on
+/// screen. The host calls it before the game samples time for a new frame.
+up fn Renderer.pace(r: *Renderer) {
+    let g = r.gpu
+    if g == null || r.hwnd == null { return }
+    pacing.wait(g)
+}
+
 up fn Renderer.present(r: *Renderer) -> i32 {
     let g = r.gpu
     if g == null || r.hwnd == null { return -1 }
+    if !r.draw_options(g) { r.panel.stats=false; r.panel.active=false }
+    _=r.probes.step(g,r.camera.eye)
     if g.sync != r.vsync { g.sync = r.vsync g.stale = true }
     let count = r.canvas.count * 6 + r.count * 3
     let dst = g.window_stream(count)
@@ -238,12 +695,21 @@ up fn Renderer.present(r: *Renderer) -> i32 {
         loop i in 0..r.count {
             let tri = batch[i]
             dst[start+3*i] = vertex(tri.a, sx, sy, near, tri.ink)
-            dst[start+3*i+1] = vertex(tri.b, sx, sy, near, tri.ink)
-            dst[start+3*i+2] = vertex(tri.c, sx, sy, near, tri.ink)
+            dst[start+3*i+1] = vertex(tri.b, sx, sy, near, tri.second)
+            dst[start+3*i+2] = vertex(tri.c, sx, sy, near, tri.third)
         }
     }
     r.canvas.write(dst, true, start + 3*r.count)
-    return g.present(count as u32, start as u32, (start+3*r.count) as u32, r.canvas.width as u32, r.canvas.height as u32)
+    let result=g.present(count as u32, start as u32, (start+3*r.count) as u32, r.canvas.width as u32, r.canvas.height as u32)
+    if result>0 && r.configured && !r.panel.active {
+        r.known_good=r.requested
+        r.recovering=false
+    }
+    if result>0 && r.panel.pending_save {
+        r.panel.pending_save=false
+        if !settings.save(r.panel.path,r.requested) { r.panel.message="Could not save settings"; r.panel.stats=true }
+    }
+    return result
 }
 
 // Finish geometry. Only explicit headless rendering reads pixels back.
@@ -252,10 +718,13 @@ up fn Renderer.finish(r: *Renderer) {
     let g = r.gpu
     let batch = r.batch
     if g == null { return }
-    if r.count == 0 && (g.draws.len > 0 || g.signs.len > 0 || g.overlay_pending()) {
+    // Headless and offscreen frames submit here; native views submit in present.
+    _=r.probes.step(g,r.camera.eye)
+    if r.count == 0 && (g.draws.len > 0 || g.translucent.items.len>0 || g.signs.len > 0 || g.overlay_pending()) {
         if g.stream(0) == null || !g.submit(0,r.color.pixels.data_of()) { r.failed_gpu = true }
         return
     }
+    if r.count==0 { g.cut_history() }
     if batch == null || r.count == 0 { return }
     let sy = -2.0 * r.camera.focal
     let sx = -sy * r.color.pixels.height as f64 / r.color.pixels.width as f64
@@ -265,14 +734,15 @@ up fn Renderer.finish(r: *Renderer) {
         loop i in 0..r.count {
             let tri = batch[i]
             dst[3*i] = vertex(tri.a, sx, sy, near, tri.ink)
-            dst[3*i+1] = vertex(tri.b, sx, sy, near, tri.ink)
-            dst[3*i+2] = vertex(tri.c, sx, sy, near, tri.ink)
+            dst[3*i+1] = vertex(tri.b, sx, sy, near, tri.second)
+            dst[3*i+2] = vertex(tri.c, sx, sy, near, tri.third)
         }
         if g.submit((r.count * 3) as u32, r.color.pixels.data_of()) { r.count = 0 return }
     }
     let count = r.count
     r.select(Backend.Software)
     r.failed_gpu = true
+    r.clear_depth()
     loop i in 0..count {
         let tri = batch[i]
         software(r, tri.a, tri.b, tri.c, tri.ink)
@@ -280,8 +750,11 @@ up fn Renderer.finish(r: *Renderer) {
 }
 
 up fn Renderer.quad(r: *Renderer, a: v.Vec3, b: v.Vec3, c: v.Vec3, d: v.Vec3, ink: u32) {
-    r.triangle(a, b, c, ink)
-    r.triangle(a, c, d, ink)
+    // The shared corners are viewed once.
+    let va = r.camera.view(a)
+    let vc = r.camera.view(c)
+    r.triangle_viewed(a, b, c, va, r.camera.view(b), vc, ink)
+    r.triangle_viewed(a, c, d, va, vc, r.camera.view(d), ink)
 }
 
 up type Transform = {
@@ -298,7 +771,16 @@ up fn Transform.point(t: *Transform, p: v.Vec3) -> v.Vec3 {
 up type Face = { a: i64, b: i64, c: i64, color: u32 }
 
 up fn Renderer.mesh(r: *Renderer, t: *Transform, vertices: []v.Vec3, faces: []Face) {
+    // Each vertex is placed and viewed once, then every face reads its corners.
+    let n = vertices.len
+    let pts = r.point_scratch(n)
+    loop k in 0..n {
+        let wp = t.point(vertices[k])
+        pts[k] = wp
+        pts[n+k] = r.camera.view(wp)
+    }
     loop f in faces {
-        r.triangle(t.point(vertices[f.a]), t.point(vertices[f.b]), t.point(vertices[f.c]), f.color)
+        if f.a < 0 || f.a >= n || f.b < 0 || f.b >= n || f.c < 0 || f.c >= n { panic("Renderer.mesh: a face names a missing vertex") }
+        r.triangle_viewed(pts[f.a], pts[f.b], pts[f.c], pts[n+f.a], pts[n+f.b], pts[n+f.c], f.color)
     }
 }

@@ -490,3 +490,52 @@ test "event budgets preserve deadlines, generation and bus contracts" {
     let next=s.play_asset(id,v.Vec3{})
     assert(next.valid() && !s.playing(ids[0]))
 }
+
+test "bypassing a prepared game bus insert preserves its accepted delay" {
+    var s=started()
+    defer s.free()
+    var recipe=chain.Recipe{}
+    assert(recipe.add(chain.Spec{kind:15,a:-1.0,b:0.1,wet:1.0,lookahead:31,revision:2}))
+    let buses=s.buses()
+    if buses==null {assert(false);return}
+    let node=buses.fx(bus.Bus.World)
+    if node==null {assert(false);return}
+    let slot=node.count
+    assert(s.insert(bus.Bus.World,recipe,30)<0)
+    assert(s.insert(bus.Bus.World,recipe,31)==31)
+    let processor=node.effects[slot]
+    if processor==null {assert(false);return}
+    var data=[0.0 as f32;128]
+    data[0]=0.5
+    processor.process(&data[0],12,2)
+    node.set_bypass(slot,true)
+    processor.process(&data[24],52,2)
+    loop i in 0..128 {assert(data[i]==(if i==62{0.5 as f32}else{0.0 as f32}))}
+}
+
+test "recycled spatial source starts with fresh gains and resampling history" {
+    var s=started()
+    defer s.free()
+    let id=s.cue(system.Cue{instances:1,occlusion:true,pitch_jitter:0.0})
+    assert(system.host_live(&s,id,Level{value:0.32})!=null)
+    let at=v.Vec3{x:2.0}
+    var first=[0.0 as f32;960]
+    var second=[0.0 as f32;960]
+    let a=s.play_variation(id,0,at)
+    assert(a.valid() && s.render(&first[0],480)==480)
+    s.move(a,v.Vec3{x: -2.0},v.Vec3{x:6.0})
+    s.set_volume(a,0.18)
+    s.set_pitch(a,0.65)
+    s.occlude(a,1.0)
+    _ = listen_for(&s,4800)
+    s.stop(a,0.0)
+    let b=s.play_variation(id,0,at)
+    assert(b.valid() && s.render(&second[0],480)==480)
+    var diff=0.0
+    var peak=0.0
+    loop i in 0..960 {
+        diff=math.max_f64(diff,math.abs_f64((second[i]-first[i]) as f64))
+        peak=math.max_f64(peak,math.abs_f64(first[i] as f64))
+    }
+    assert(peak>0.01 && diff<0.000001)
+}

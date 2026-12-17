@@ -15,6 +15,9 @@ use kit.strata3d.play.director
 use kit.strata3d.play.shot
 use kit.strata3d.core.clock
 use flight
+use menu
+use sound_port
+use soundscape
 use settings
 use scene
 use course_hud
@@ -42,6 +45,8 @@ fn chase_camera() -> vcam.VirtualCamera {
 }
 
 up type Skytrail = {
+    desk: menu.Desk = menu.Desk {},
+    front: bool = false,
     win: controls.Window = controls.Window {},
     motion_x: f64 = 0.0,
     motion_y: f64 = 0.0,
@@ -59,9 +64,16 @@ up type Skytrail = {
     chase: vcam.VirtualCamera = chase_camera(),
     director: director.Director = director.Director {},
     finale: shot.Cinematic = shot.Cinematic {},
+    finale_ticks: i64 = 0,
     finale_shown: bool = false,
     cuts: u64 = 0,
     sound: sky_sound.SkySound = sky_sound.SkySound {},
+}
+
+/// The save directory belongs to the caller and lives for the whole game.
+up fn Skytrail.boot(self: *Skytrail, root: str) {
+    self.front = true
+    self.desk.open(root)
 }
 
 /// Starts sound (`system.game()` on the device; offline for checks). Silent without an endpoint.
@@ -70,7 +82,7 @@ up fn Skytrail.start_audio(self: *Skytrail, cfg: system.Config) -> bool { return
 /// What cameras follow: the plane, cut whenever the course starts over.
 up fn Skytrail.anchor(self: *Skytrail) -> follow.Anchor {
     let g = &self.flight
-    let ahead = if g.active { 18.0 } else { 0.0 }
+    let ahead = if g.active { flight.speed(g.passed) } else { 0.0 }
     return follow.Anchor { position: g.pos, eye: g.pos, velocity: v.vec3(g.vx, g.vy, ahead), cut: self.cuts }
 }
 
@@ -87,6 +99,8 @@ fn Skytrail.restart_view(self: *Skytrail) {
     self.cuts += 1
     self.finale.stop(&self.director)
     self.finale_shown = false
+    self.finale_ticks = 0
+    self.chase.prime()
 }
 
 // On finishing: circle the plane once, then settle back behind it.
@@ -109,7 +123,9 @@ up fn Skytrail.free(self: *Skytrail) { self.panel.free() self.ui.free() self.sou
 
 up fn Skytrail.window(self: *Skytrail) -> *controls.Window { return &self.win }
 
-up fn Skytrail.running(self: *Skytrail) -> bool { return self.flight.active && !self.panel.open }
+up fn Skytrail.running(self: *Skytrail) -> bool {
+    return !self.panel.open && (self.desk.pages.id!=menu.RACE || self.flight.active || (self.flight.finished() && self.finale_ticks<8*flight.BAR))
+}
 
 fn Skytrail.cancel_drag(self: *Skytrail) {
     self.motion_x = 0.0
@@ -120,8 +136,9 @@ fn Skytrail.cancel_drag(self: *Skytrail) {
 
 fn Skytrail.toggle(self: *Skytrail) {
     self.cancel_drag()
-    if self.flight.finished() { self.restart_view() }
+    let replay = self.flight.finished()
     self.flight.toggle()
+    if replay { self.restart_view() }
     self.win.want_grab = self.flight.active && self.panel.grab
 }
 
@@ -191,7 +208,59 @@ fn Skytrail.click(self: *Skytrail, r: *render.Renderer, x: i32, y: i32) {
     }
 }
 
-up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> bool {
+fn Skytrail.home_hit(self: *Skytrail, x: i32, y: i32, height: i32) -> bool {
+    let right: i32 = if self.desk.book.failed { 221 } else { 152 }
+    return self.front && !self.flight.active && !self.panel.open && x>=8 && x<right && y>=height-32 && y<height
+}
+
+fn Skytrail.go_home(self: *Skytrail) {
+    self.win.release()
+    self.cancel_drag()
+    self.flight = flight.Flight {}
+    self.restart_view()
+    self.desk.home()
+    self.sound.sync(&self.flight,false)
+    self.sound.menu_music()
+    self.sound.cue(soundscape.BACK)
+}
+
+fn Skytrail.navigate(self: *Skytrail, ev: run.Event) {
+    let m = &self.desk
+    let old = m.pages.id
+    let row = m.pages.selected
+    let action = m.input(ev)
+    if action==menu.OPTIONS { self.options() }
+    if action==menu.EXIT { self.win.quit_requested = true return }
+    if action==menu.LAUNCH {
+        let p = m.book.current()
+        self.flight = flight.Flight { best:p.records[p.course].score, racer:p.racer, course:p.course }
+        self.restart_view()
+        self.toggle()
+        return
+    }
+    if action==menu.CREATE && m.invalid {
+        self.sound.cue(soundscape.INVALID)
+    } else if action!=0 {
+        self.sound.cue(if action==menu.HOME { soundscape.BACK } else { soundscape.ACCEPT })
+    } else if old!=m.pages.id || row!=m.pages.selected {
+        self.sound.cue(soundscape.SELECT)
+    }
+}
+
+fn Skytrail.input(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> bool {
+    if self.desk.pages.id!=menu.RACE && !self.panel.open {
+        match ev.kind {
+            run.EventKind.KeyDown(key,scan,repeat) => {
+                if !repeat && key==run.F1 { self.options() return true }
+                if !repeat && key==run.F11 { self.win.fullscreen = !self.win.fullscreen return true }
+            }
+            run.EventKind.Focused(on) => { self.sound.audio.focus(on) }
+            run.EventKind.Minimized(on) => { if on { self.sound.place(0.0,0.0,0.0) } }
+            _ => {}
+        }
+        self.navigate(ev)
+        return true
+    }
     match ev.kind {
         run.EventKind.KeyDown(key, scan, repeat) => {
             if repeat { return false }
@@ -203,29 +272,46 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
             if key == run.F11 { self.win.fullscreen = !self.win.fullscreen return true }
             if key == run.F1 || (key == run.ESCAPE && self.panel.open) { self.options() return true }
             if self.panel.open { self.panel_input(r, ev) return true }
+            if self.front && key==run.ESCAPE {
+                if self.flight.active { self.toggle() } else { self.go_home() }
+                return true
+            }
+            if self.front && key==run.R {
+                self.flight.reset()
+                self.sound.sync(&self.flight,false)
+                self.restart_view()
+                self.toggle()
+                return true
+            }
             if key == run.SPACE { self.toggle() return true }
-            if key == run.R { self.win.release() self.cancel_drag() self.flight = flight.Flight {} self.restart_view() return true }
+            if key == run.R { self.win.release() self.cancel_drag() self.flight.reset() self.restart_view() return true }
         }
         run.EventKind.RawMouseMotion(dx,dy) => {
-            if self.win.grabbed && self.win.want_grab && self.running() {
+            if self.win.grabbed && self.win.want_grab && self.flight.active {
                 self.motion_x += dx as f64
                 self.motion_y -= dy as f64
             }
         }
         run.EventKind.MouseMoved(x,y) => {
             if self.win.grabbed { return false }
+            let height = r.color.pixels.height as i32
+            let was_home = self.home_hit(self.mx,self.my,height)
             self.mx = x as i32
             self.my = y as i32
             if self.panel.open { self.panel_input(r, ev) return true }
             if self.dragging { return false }
             let prev = self.panel.hover
             self.panel.hover = self.panel.hit(r.color.pixels.width as i32, r.color.pixels.height as i32, self.mx, self.my, self.flight.active)
-            return prev != self.panel.hover
+            return prev != self.panel.hover || was_home != self.home_hit(self.mx,self.my,height)
         }
         run.EventKind.MouseDown(button,x,y) => {
             if self.win.grabbed { return false }
             if run.button_index(button) == 0 {
                 if self.panel.open { self.panel_input(r, ev) return true }
+                if self.home_hit(x as i32,y as i32,r.color.pixels.height as i32) {
+                    self.go_home()
+                    return true
+                }
                 self.click(r,x as i32,y as i32)
                 return true
             }
@@ -254,6 +340,7 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
             return true
         }
         run.EventKind.MouseLeft => {
+            self.mx = -1; self.my = -1
             self.panel.hover = 0
             if self.panel.open { self.panel_input(r, run.Event { window: ev.window, mods: 0, kind: run.EventKind.MouseMoved(-1,-1) }) }
             return true
@@ -265,6 +352,15 @@ up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> boo
     return false
 }
 
+up fn Skytrail.event(self: *Skytrail, ev: run.Event, r: *render.Renderer) -> bool {
+    let consumed = self.input(ev,r)
+    if consumed {
+        self.sound.sync(&self.flight,self.panel.open)
+        if self.panel.open { self.sound.place(0.0,0.0,0.0) }
+    }
+    return consumed
+}
+
 fn axis(distance: i32, speed: i32) -> f64 {
     let limit = if speed == 0 { 115.0 } else { if speed == 1 { 75.0 } else { 42.0 } }
     let value = distance as f64 / limit
@@ -274,6 +370,16 @@ fn axis(distance: i32, speed: i32) -> f64 {
 }
 
 up fn Skytrail.update(self: *Skytrail, app: *run.App) {
+    let s = &self.desk.pages
+    if s.id!=menu.RACE {
+        let previous = (s.elapsed*20.0) as i64
+        s.tick(clock.STEP)
+        if (s.elapsed*20.0) as i64!=previous || s.age<=clock.STEP {
+            if s.id==menu.RACER { self.sound.place(0.0,1.0,s.elapsed) } else { self.sound.place(1.0,0.0,s.elapsed) }
+        }
+        if self.sound.audio.running() { self.sound.audio.tick(clock.STEP) }
+        return
+    }
     var x = 0.0
     var y = 0.0
     if app.key_down(run.A) || app.key_down(run.ARROW_LEFT) { x -= 1.0 }
@@ -298,10 +404,15 @@ up fn Skytrail.update(self: *Skytrail, app: *run.App) {
         self.motion_x *= 0.91
         self.motion_y *= 0.91
     }
+    if self.flight.finished() { self.finale_ticks += 1 }
     self.flight.tick(x, y)
-    if self.flight.finished() { self.win.release() self.cancel_drag() }
     self.link()
-    if self.flight.finished() && !self.finale_shown { self.start_finale() }
+    if self.flight.finished() && !self.finale_shown {
+        self.win.release()
+        self.cancel_drag()
+        self.desk.book.finish(&self.flight)
+        self.start_finale()
+    }
     self.finale.tick(&self.director)
     self.director.tick(null, intent.Intent {}, clock.STEP)
     self.sound.tick(&self.flight, self.panel.open, clock.STEP)
@@ -330,10 +441,19 @@ fn Skytrail.overlay(self: *Skytrail, r: *render.Renderer) -> bool {
     if self.panel.open {
         if !self.panel.arrange(l, r, &self.win, w, h, scale, v.x, v.y, cw) { return false }
         self.panel.paint(l, cw)
+    } else if self.desk.pages.id!=menu.RACE {
+        if !self.desk.draw(l,v) { return false }
     } else {
-        if !course_hud.draw(l, v, &self.flight, self.panel.hover == settings.PLAY) { return false }
+        if !course_hud.draw(l, v, &self.flight, self.panel.hover == settings.PLAY,self.panel.marker) { return false }
         if !course_hud.options(l, v, self.panel.hover == settings.OPTIONS, r.failed_gpu) { return false }
-        if self.running() && self.panel.grab {
+        if self.front && !self.flight.active {
+            let hint = if self.desk.book.failed { "Save unavailable   /   ESC home" } else { "ESC    /    Main menu" }
+            if self.home_hit(self.mx,self.my,v.height) {
+                course_hud.fill(l,v,17,v.height-6,if self.desk.book.failed { 191 } else { 121 },2,0xffd773)
+                if !course_hud.text(l,v,course_hud.HINT,hint,course_hud.spec(12.0,800),17,v.height-24,0xffd773,true) { return false }
+            } else if !course_hud.hint(l,v,hint) { return false }
+        }
+        if self.flight.active && self.panel.grab {
             let hint = if self.win.grabbed { "Left Alt to release" } else { if self.win.grab_failed { "Drag to steer" } else { "Click to grab" } }
             if !course_hud.hint(l, v, hint) { return false }
         }
@@ -348,6 +468,13 @@ fn Skytrail.overlay(self: *Skytrail, r: *render.Renderer) -> bool {
 }
 
 up fn Skytrail.draw(self: *Skytrail, renderer: *render.Renderer) {
+    let screens = &self.desk.pages
+    if screens.id!=menu.RACE {
+        if screens.id==menu.RACER { sound_port.hangar(renderer,screens.elapsed,screens.selected) } else { sound_port.panorama(renderer,screens.elapsed) }
+        if self.panel.open { renderer.canvas.dim() }
+        self.ui_ok = self.overlay(renderer)
+        return
+    }
     self.link()
     let view = self.director.view(&renderer.view_frame)
     var shown = ecam.Frame { alpha: renderer.view_frame.alpha }

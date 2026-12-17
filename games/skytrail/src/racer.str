@@ -1,0 +1,120 @@
+//! A swept-wing racing jet. All stations are in aircraft-local metres.
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use std.math
+use flight
+
+fn pt(t: *render.Transform, x: f64, y: f64, z: f64) -> v.Vec3 {
+    return t.point(v.vec3(x,y,z))
+}
+
+fn wing(r: *render.Renderer, t: *render.Transform, d: f64, id: i64) {
+    let white: u32 = if d>0.0 { 0xfff7d8 } else { 0xffddbd }
+    let sun = [0xff4a29 as u32,0x05c4c6,0xffae24]
+    let shade = [0xe12537 as u32,0x1679ad,0xee7223]
+    let red = if d>0.0 { sun[id] } else { shade[id] }
+    let x = [0.25,1.52,1.78,2.33,2.46,3.07,3.26]
+    let colors = [red,0xffab32,white,0x242845,red,white]
+    loop j in 0..6 {
+        let a = x[j]
+        let b = x[j+1]
+        let h = 0.05*a
+        let k = 0.05*b
+        let p = pt(t,d*a,h,1.68-0.94*a)
+        let q = pt(t,d*b,k,1.68-0.94*b)
+        let s = pt(t,d*b,k,-1.05-0.24*b)
+        let u = pt(t,d*a,h,-1.05-0.24*a)
+        r.quad(p,q,s,u,colors[j])
+        let v1 = u.sub(t.vertical.scale(0.075))
+        let v2 = s.sub(t.vertical.scale(0.075))
+        r.quad(v1,v2,s,u,0x352139)
+        r.quad(p,q,v2,v1,0x66203a)
+    }
+    let tip = pt(t,d*3.26,0.163,-1.82)
+    r.triangle(tip,pt(t,d*3.26,0.163,-1.38),pt(t,d*3.39,0.46,-1.96),red)
+    // Canted rudders and the small elevators between the jets and the tips.
+    let a = pt(t,d*0.86,0.24,-0.47)
+    let b = pt(t,d*0.86,0.24,-1.76)
+    let c = pt(t,d*1.31,1.17,-2.04)
+    let e = pt(t,d*1.31,1.17,-1.63)
+    r.quad(a,b,b.lerp(c,0.61),a.lerp(e,0.61),red)
+    r.quad(a.lerp(e,0.61),b.lerp(c,0.61),b.lerp(c,0.82),a.lerp(e,0.82),white)
+    r.quad(a.lerp(e,0.82),b.lerp(c,0.82),c,e,0x232642)
+    r.quad(pt(t,d*0.7,0.12,-1.0),pt(t,d*1.82,0.11,-2.06),pt(t,d*1.82,0.11,-2.24),pt(t,d*0.7,0.12,-1.85),white)
+}
+
+fn hull(r: *render.Renderer, t: *render.Transform, d: f64) {
+    let z = [-2.12,-1.36,-0.38,0.62,1.2,2.92]
+    let w = [0.12,0.43,0.59,0.5,0.38,0.03]
+    let h = [0.04,0.39,0.72,0.81,0.64,0.03]
+    let white: u32 = if d>0.0 { 0xfffae1 } else { 0xffcc9d }
+    let glass: u32 = if d>0.0 { 0x1c6890 } else { 0x182242 }
+    loop i in 0..5 {
+        let a = pt(t,0.0,h[i],z[i])
+        let b = pt(t,0.0,h[i+1],z[i+1])
+        let c = pt(t,d*w[i+1]*0.58,h[i+1]*0.82,z[i+1])
+        let e = pt(t,d*w[i]*0.58,h[i]*0.82,z[i])
+        let f = pt(t,d*w[i],0.0,z[i])
+        let j = pt(t,d*w[i+1],0.0,z[i+1])
+        let glazed = i>=1 && i<=3
+        if glazed {
+            let glint = if d>0.0 { 0x7bf1ef as u32 } else { 0x346d98 as u32 }
+            r.quad(a,b,b.lerp(c,0.21),a.lerp(e,0.21),glint)
+            r.quad(a.lerp(e,0.21),b.lerp(c,0.21),c,e,glass)
+            r.quad(c,e,e.lerp(f,0.72),c.lerp(j,0.72),0x1a213a)
+            r.quad(e.lerp(f,0.72),c.lerp(j,0.72),j,f,white)
+        } else {
+            r.quad(a,b,c,e,white)
+            r.quad(c,e,f,j,0xf53d2e)
+        }
+        r.quad(f,j,pt(t,0.0,-w[i+1]*0.67,z[i+1]),pt(t,0.0,-w[i]*0.67,z[i]),0x882337)
+
+    }
+}
+
+fn jet(r: *render.Renderer, t: *render.Transform, d: f64, power: f64) {
+    let rear = pt(t,d*0.8,0.0,-1.89)
+    let z = [2.8,1.93,0.55,0.47,0.0,-0.02,-0.024,-0.028]
+    let rad = [0.13,0.37,0.37,0.33,0.33,0.254,0.213,0.15]
+    let paint = [0xff682a as u32,0xffebc7,0xcb3d33,0x434062,0x14162e,0x129be6,0x60fffb]
+    loop i in 0..10 {
+        let a = i as f64*math.TAU/10.0
+        let b = (i+1) as f64*math.TAU/10.0
+        let u = t.right.scale(math.cos(a)).add(t.vertical.scale(math.sin(a)))
+        let w = t.right.scale(math.cos(b)).add(t.vertical.scale(math.sin(b)))
+        loop k in 0..7 {
+            let x = rear.add(t.forward.scale(z[k]))
+            let y = rear.add(t.forward.scale(z[k+1]))
+            var ink = paint[k]
+            if i>=5 && k<4 { ink = 0x302039 }
+            if i==2 && k==3 { ink = 0x938494 }
+            r.quad(x.add(u.scale(rad[k])),x.add(w.scale(rad[k])),y.add(w.scale(rad[k+1])),y.add(u.scale(rad[k+1])),ink)
+        }
+        let core = rear.sub(t.forward.scale(0.028))
+        r.triangle(core.add(u.scale(0.15)),core.add(w.scale(0.15)),core.sub(t.forward.scale(power)),0xe0ffff)
+    }
+}
+
+up fn draw(r: *render.Renderer, g: *flight.Flight, at: v.Vec3) {
+    let bank = -g.vx*0.049
+    let pitch = g.vy*0.021
+    let forward = v.vec3(0.0,math.sin(pitch),math.cos(pitch))
+    let right = v.vec3(math.cos(bank),math.sin(bank)*forward.z,-math.sin(bank)*forward.y)
+    var t = render.Transform { position:at, right:right, forward:forward, vertical:forward.cross(right) }
+    let span = [1.0,0.87,1.12]
+    let length = [1.0,1.13,0.97]
+    t.right = right.scale(span[g.racer])
+    t.forward = forward.scale(length[g.racer])
+    let power = if g.active { 0.76+(flight.speed(g.passed)-20.0)*0.036+0.1*math.sin(g.ticks as f64*0.69) } else { 0.14 }
+    loop k in 0..2 {
+        let d = if k==0 { -1.0 } else { 1.0 }
+        wing(r,&t,d,g.racer)
+        hull(r,&t,d)
+        jet(r,&t,d,power)
+        if g.active {
+            let tip = pt(&t,d*3.26,0.163,-1.82)
+            let end = tip.add(v.vec3(-g.vx*0.135,-g.vy*0.135,-3.25))
+            r.triangle(tip,tip.add(right.scale(0.046)),end,0xbffbff)
+        }
+    }
+}

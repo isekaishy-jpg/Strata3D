@@ -1,0 +1,263 @@
+//! A device-owned deformation slot has stable topology for the device lifetime.
+//! The source and descriptor are immutable. Only palette + morph words change.
+//! The source sits beyond the second vertex range in device-local memory.
+//! Queue-ordered updates preserve readers from prior frames and other views.
+use kit.vk.api as vk
+use kit.strata3d.gpu.barriers
+use kit.strata3d.gpu.resources.Buffer
+use kit.strata3d.gpu.shaders
+use kit.strata3d.core.geometry
+use kit.anim.skin
+use kit.math.linalg as v
+use std.mem
+use std.vec
+use std.math
+
+up type Job = {
+    slot:i64= -1, offset:u64=0, audit:Buffer=Buffer {},
+    pool:vk.VkDescriptorPool=null, set:vk.VkDescriptorSet=null,
+    count:i64, joints:i64, targets:i64,
+    rest:vec.Vec[skin.Aabb], radius:vec.Vec[v.Vec3], words:vec.Vec[f32],
+    ready:bool=false, dirty:bool=false, scheduled:bool=false,
+}
+up type Bank = {
+    jobs:vec.Vec[Job], sets:vk.VkDescriptorSetLayout=null,
+    layout:vk.VkPipelineLayout=null, pipe:vk.VkPipeline=null,
+    runs:u64=0, bytes:u64=0, vertices:u64=0,
+}
+up fn Bank.new() -> Bank {return Bank {jobs:vec.Vec.new[Job](&mem.heap)}}
+fn drop_job[Device](g:*Device,j:*Job) {
+    if j.pool!=null {g.f.destroyDescriptorPool(g.d,j.pool,null)}
+    g.release_buffer(&j.audit)
+    j.words.free();j.rest.free();j.radius.free()
+}
+up fn destroy[Device](g:*Device) {
+    let b=&g.skins
+    loop i in 0..b.jobs.len {drop_job(g,&b.jobs.ptr[i])}
+    b.jobs.free()
+    if b.pipe!=null {g.f.destroyPipeline(g.d,b.pipe,null)}
+    if b.layout!=null {g.f.destroyPipelineLayout(g.d,b.layout,null)}
+    if b.sets!=null {g.f.destroyDescriptorSetLayout(g.d,b.sets,null)}
+}
+fn ensure[Device](g:*Device) -> bool {
+    let b=&g.skins
+    if b.pipe!=null {return true}
+    let stage=vk.VK_SHADER_STAGE_COMPUTE_BIT
+    if b.sets==null {
+        var bindings=[vk.VkDescriptorSetLayoutBinding {descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount:1,stageFlags:stage};2]
+        bindings[1].binding=1
+        var sets=vk.VkDescriptorSetLayoutCreateInfo {bindingCount:2,pBindings:&bindings[0]}
+        if g.f.createDescriptorSetLayout(g.d,&sets,null,&b.sets)!=0 {return false}
+    }
+    if b.layout==null {
+        var constants=vk.VkPushConstantRange {stageFlags:stage,size:16}
+        var layout=vk.VkPipelineLayoutCreateInfo {pushConstantRangeCount:1,pPushConstantRanges:&constants,
+            setLayoutCount:1,pSetLayouts:&b.sets}
+        if g.f.createPipelineLayout(g.d,&layout,null,&b.layout)!=0 {return false}
+    }
+    var cs=vk.VkShaderModuleCreateInfo {codeSize:shaders.deform_comp.len as u64*4,pCode:&shaders.deform_comp[0]}
+    var module:vk.VkShaderModule=null
+    if g.f.createShaderModule(g.d,&cs,null,&module)!=0 {return false}
+    defer g.f.destroyShaderModule(g.d,module,null)
+    var shader=vk.VkPipelineShaderStageCreateInfo {stage:stage,module:module,pName:"main\0".ptr}
+    var info=vk.VkComputePipelineCreateInfo {stage:shader,layout:b.layout}
+    return g.f.createComputePipelines(g.d,g.f.cache,1,&info,null,&b.pipe)==0
+}
+// CPU animation accepts f64. Reject unrepresentable values before
+// writing any f32 source, palette or target row on the device.
+fn fits(x:f64) -> bool {return x>= -3.4028234663852886e38 && x<=3.4028234663852886e38}
+fn fits3(x:v.Vec3) -> bool {return fits(x.x) && fits(x.y) && fits(x.z)}
+fn put(p:*f32,i:i64,a:v.Vec3) {
+    p[i]=a.x as f32;p[i+1]=a.y as f32;p[i+2]=a.z as f32
+}
+fn magnitude(a:v.Vec3) -> v.Vec3 {
+    return v.vec3(math.abs_f64(a.x),math.abs_f64(a.y),math.abs_f64(a.z))
+}
+up fn create[Device](g:*Device,mesh:*geometry.Mesh,src:[]skin.SkinVertex,delta:[]skin.MorphDelta,
+                    joints:i64,inspect:bool) -> ?i64 {
+    let n=src.len
+    if !g.compute || g.upload_depth!=0 || n<=0 || n!=mesh.vertices.len || joints<=0 || joints>65536 ||
+        delta.len%n!=0 || !skin.validate_skin_vertices(src,joints) || !mesh.valid() {return null}
+    let targets=delta.len/n
+    let poses=2*(12*joints+targets)
+    let bytes=4*(poses+16*n+9*delta.len)
+    let dst=96*n+4*mesh.indices.len
+    if bytes>134217728 || dst>134217728 || !ensure(g) {return null}
+    var j=Job {count:n,joints:joints,targets:targets,words:vec.Vec.new[f32](&mem.heap),
+        rest:vec.Vec.new[skin.Aabb](&mem.heap),radius:vec.Vec.new[v.Vec3](&mem.heap)}
+    var created=false
+    defer {if !created {drop_job(g,&j)}}
+    if inspect && !g.buffer(&j.audit,dst as u64,vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT) {return null}
+    let data=mem.alloc_array[f32](&mem.heap,bytes/4)
+    defer mem.free_array[f32](&mem.heap,data,bytes/4)
+    let raw=data as *u8
+    loop i in 0..poses {data[i]=0.0}
+    let packed=data as *u16
+    j.words.reserve(poses);j.words.len=poses
+    loop k in 0..joints {j.rest.push(skin.Aabb.empty())}
+    loop i in 0..n {
+        let s=&src[i];let at=poses+16*i
+        if !fits3(s.pos) || !fits3(s.normal) || !fits3(s.tangent) {return null}
+        put(data,at,s.pos);put(data,at+3,s.normal);put(data,at+6,s.tangent)
+        data[at+9]=s.tangent_sign as f32
+        data[at+10]=mesh.vertices.ptr[i].uv[0];data[at+11]=mesh.vertices.ptr[i].uv[1]
+        loop k in 0..4 {
+            let q=(math.min_f64(s.weights[k] as f64,1.0)*65535.0+0.5) as u16
+            packed[2*at+24+k]=s.joints[k];packed[2*at+28+k]=q
+            if q>0 {j.rest.ptr[s.joints[k] as i64].expand(s.pos)}
+        }
+    }
+    loop t in 0..targets {
+        var radius=v.Vec3 {}
+        loop i in 0..n {
+            let index=t*n+i;let d=&delta[index];let at=poses+16*n+9*index
+            if !fits3(d.pos) || !fits3(d.normal) || !fits3(d.tangent) {return null}
+            put(data,at,d.pos);put(data,at+3,d.normal);put(data,at+6,d.tangent)
+            let a=magnitude(d.pos)
+            radius=v.vec3(math.max_f64(a.x,radius.x),math.max_f64(a.y,radius.y),math.max_f64(a.z,radius.z))
+        }
+        j.radius.push(radius)
+    }
+    let ssbo=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    var size=vk.VkDescriptorPoolSize {type_:ssbo,descriptorCount:2}
+    var pool=vk.VkDescriptorPoolCreateInfo {maxSets:1,poolSizeCount:1,pPoolSizes:&size}
+    if g.f.createDescriptorPool(g.d,&pool,null,&j.pool)!=0 {return null}
+    var alloc=vk.VkDescriptorSetAllocateInfo {descriptorPool:j.pool,descriptorSetCount:1,pSetLayouts:&g.skins.sets}
+    if g.f.allocateDescriptorSets(g.d,&alloc,&j.set)!=0 {return null}
+    let id=g.upload_dynamic(mesh,raw[0..bytes])
+    if id==null {return null}
+    let entry=&g.meshes.ptr[id]
+    j.offset=entry.storage.size-bytes as u64
+    var buffers=[vk.VkDescriptorBufferInfo {buffer:entry.storage.handle,offset:entry.storage.offset+j.offset,range:bytes as u64},
+        vk.VkDescriptorBufferInfo {buffer:entry.storage.handle,offset:entry.storage.offset,range:dst as u64}]
+    var writes=[vk.VkWriteDescriptorSet {dstSet:j.set,descriptorCount:1,descriptorType:ssbo,pBufferInfo:&buffers[0]},
+        vk.VkWriteDescriptorSet {dstSet:j.set,dstBinding:1,descriptorCount:1,descriptorType:ssbo,pBufferInfo:&buffers[1]}]
+    g.f.updateDescriptorSets(g.d,2,&writes[0],0,null)
+    j.slot=id;entry.skin_id=g.skins.jobs.len
+    g.skins.jobs.push(j);created=true
+    return id
+}
+
+up type Sample = {palette:[]v.Mat4, weights:[]f64}
+fn valid(j:*Job,s:Sample) -> bool {
+    if s.palette.len!=j.joints || s.weights.len!=j.targets {return false}
+    loop k in 0..j.joints {loop i in 0..16 {if !fits(s.palette[k].m[i]) {return false}}}
+    loop k in 0..j.targets {if !fits(s.weights[k]) {return false}}
+    return true
+}
+fn store(j:*Job,at:i64,s:Sample) -> bool {
+    var changed= !j.ready
+    loop k in 0..j.joints {
+        loop i in 0..12 {
+            let p=&j.words.ptr[at+k*12+i];let x=s.palette[k].m[i] as f32
+            if !j.ready || p.*!=x {p.*=x;changed=true}
+        }
+    }
+    loop i in 0..j.targets {
+        let p=&j.words.ptr[at+j.joints*12+i];let x=s.weights[i] as f32
+        if !j.ready || p.*!=x {p.*=x;changed=true}
+    }
+    return changed
+}
+// The hull of every participating joint's transformed rest box encloses
+// every convex blend. Expand before transformation for arbitrary signed morphs.
+fn bound(j:*Job,s:Sample) -> skin.Aabb {
+    var r=v.Vec3 {}
+    loop t in 0..j.targets {r=r.add(j.radius.ptr[t].scale(math.abs_f64(s.weights[t])))}
+    var box=skin.Aabb.empty()
+    loop k in 0..j.joints {
+        let a=&j.rest.ptr[k]
+        if !a.valid {continue}
+        let m=s.palette[k]
+        let c=m.transform_point(a.min.add(a.max).scale(0.5))
+        let h=a.max.sub(a.min).scale(0.5).add(r)
+        let x=magnitude(v.vec3(m.m[0],m.m[4],m.m[8])).scale(h.x)
+        let y=magnitude(v.vec3(m.m[1],m.m[5],m.m[9])).scale(h.y)
+        let z=magnitude(v.vec3(m.m[2],m.m[6],m.m[10])).scale(h.z)
+        let e=x.add(y).add(z)
+        let pad=e.add(e.add(magnitude(c)).add(v.vec3(1.0,1.0,1.0)).scale(1e-5))
+        box.expand(c.sub(pad));box.expand(c.add(pad))
+    }
+    return box
+}
+up fn update[Device](g:*Device,id:i64,now:Sample,previous:Sample) -> bool {
+    if id<0 || id>=g.meshes.len {return false}
+    let mesh=&g.meshes.ptr[id]
+    if mesh.skin_id<0 {return false}
+    let j=&g.skins.jobs.ptr[mesh.skin_id]
+    if !valid(j,now) || !valid(j,previous) {return false}
+    let changed=store(j,0,now)
+    let prior=store(j,j.words.len/2,previous)
+    if changed {
+        let b=bound(j,now)
+        mesh.center=b.max.add(b.min).scale(0.5);mesh.extent=b.max.sub(b.min).scale(0.5)
+        mesh.revision=mesh.revision +% 1
+    }
+    j.ready=true;j.dirty=j.dirty || changed || prior
+    return true
+}
+up fn record[Device](g:*Device,cmd:vk.VkCommandBuffer) -> bool {
+    let b=&g.skins
+    if b.jobs.len==0 {return true}
+    loop i in 0..b.jobs.len {b.jobs.ptr[i].scheduled=false}
+    var any=false
+    loop i in 0..g.draws.len {
+        let id=g.meshes.ptr[g.draws.ptr[i].id].skin_id
+        if id<0 {continue}
+        let j=&b.jobs.ptr[id]
+        if !j.ready {return false}
+        if j.dirty {j.scheduled=true;any=true}
+    }
+    if !any {return true}
+    let transfer=vk.VK_PIPELINE_STAGE_TRANSFER_BIT
+    let compute=vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    let vertex=vk.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
+    let read=vk.VK_ACCESS_SHADER_READ_BIT
+    let write=vk.VK_ACCESS_SHADER_WRITE_BIT
+    let upload=vk.VK_ACCESS_TRANSFER_WRITE_BIT
+    let copy=vk.VK_ACCESS_TRANSFER_READ_BIT
+    let input=vk.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|vk.VK_ACCESS_INDEX_READ_BIT
+    var barrier=vk.VkMemoryBarrier {srcAccessMask:write|upload|input|read|copy,dstAccessMask:upload|write|read}
+    barriers.global(&g.f,cmd,compute|transfer|vertex,compute|transfer,&barrier)
+    loop i in 0..b.jobs.len {
+        let j=&b.jobs.ptr[i]
+        if !j.scheduled {continue}
+        var at=0
+        loop at<j.words.len {
+            let count=if j.words.len-at>16384 {16384} else {j.words.len-at}
+            let mesh=&g.meshes.ptr[j.slot].storage
+            g.update(cmd,mesh.handle,mesh.offset+j.offset+at as u64*4,count as u64*4,&j.words.ptr[at] as *u8)
+            b.bytes+=count as u64*4;at+=count
+        }
+    }
+    barrier=vk.VkMemoryBarrier {srcAccessMask:upload,dstAccessMask:read}
+    barriers.global(&g.f,cmd,transfer,compute,&barrier)
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,b.pipe)
+    loop i in 0..b.jobs.len {
+        let j=&b.jobs.ptr[i]
+        if !j.scheduled {continue}
+        var args=[j.count as u32,(j.words.len/2) as u32,j.targets as u32,(g.meshes.ptr[j.slot].prior_offset/4) as u32]
+        g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,b.layout,0,1,&j.set,0,null)
+        g.f.cmdPushConstants(cmd,b.layout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,16,&args[0] as *u8)
+        g.f.cmdDispatch(cmd,(j.count as u32+63)/64,1,1)
+        b.runs+=1;b.vertices+=j.count as u64
+        if g.profile.enabled {g.profile.dispatches+=1;g.profile.sets+=1}
+    }
+    barrier=vk.VkMemoryBarrier {srcAccessMask:write|upload,dstAccessMask:input|copy}
+    barriers.global(&g.f,cmd,compute|transfer,vertex|transfer,&barrier)
+    loop i in 0..b.jobs.len {
+        let j=&b.jobs.ptr[i]
+        if !j.scheduled || j.audit.handle==null {continue}
+        var region=vk.VkBufferCopy {srcOffset:g.meshes.ptr[j.slot].storage.offset,size:j.audit.size}
+        g.f.cmdCopyBuffer(cmd,g.meshes.ptr[j.slot].storage.handle,j.audit.handle,1,&region)
+    }
+    return true
+}
+up fn Bank.submitted(b:*Bank) {
+    loop i in 0..b.jobs.len {
+        let j=&b.jobs.ptr[i]
+        if j.scheduled {j.dirty=false;j.scheduled=false}
+    }
+}
+

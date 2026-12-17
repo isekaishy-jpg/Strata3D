@@ -1,7 +1,7 @@
 #version 450
 layout(location=0) in vec4 clipPosition;
 layout(location=1) in uint ink;
-layout(location=0) flat out vec4 color;
+layout(location=0) out vec4 color;
 layout(push_constant) uniform Flat { uint linearize; } flatState;
 void main() {
     gl_Position = clipPosition;

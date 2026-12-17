@@ -1,0 +1,15 @@
+//! Only release resources once their final queue reader has retired.
+
+up fn drain_retired[Device](g:*Device,slot:i64) {
+    var keep=0
+    loop i in 0..g.retired.len {
+        let r=&g.retired.ptr[i]
+        if slot<0 || r.fence==slot {
+            if r.pool!=null { g.f.destroyDescriptorPool(g.d,r.pool,null) }
+            if r.image.handle!=null { g.release_image(&r.image) }
+            if r.range!=0 { g.free_ranges.push(r.range) }
+        } else { g.retired.ptr[keep]=r.*; keep+=1 }
+    }
+    g.retired.len=keep
+}
+

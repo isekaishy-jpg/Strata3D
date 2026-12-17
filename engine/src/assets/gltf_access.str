@@ -1,0 +1,221 @@
+//! Shared glTF accessor decoding.
+use std.mem
+use std.math
+use std.str as sutil
+up let COMP_UNSIGNED_BYTE: i64 = 5121
+up let COMP_UNSIGNED_SHORT: i64 = 5123
+up let COMP_UNSIGNED_INT: i64 = 5125
+up let COMP_FLOAT: i64 = 5126
+
+up type GltfErr =
+    | IoError
+    | Truncated
+    | BadMagic
+    | UnsupportedVersion
+    | InvalidJson
+    | MissingBuffer
+    | InvalidAccessor
+    | InvalidIndex
+    | InvalidSkin
+    | InvalidAnimation
+    | UnsupportedInfluences
+    | InvalidMorph
+    | UnsupportedBuffer
+    | UnsupportedExtension
+
+up type BufferViewDesc = {
+    byte_offset: i64,
+    byte_length: i64,
+    byte_stride: i64,
+    target: i64,
+}
+
+up type JVal =
+    | Null
+    | Bool(bool)
+    | Num(f64)
+    | Str(str)
+    | Arr([]*JVal)
+    | Obj([]str, []*JVal)
+
+up fn from_bits_f32(u: u32) -> f32 {
+    var u_local = u
+    let p = (&u_local) as *f32
+    return p.*
+}
+
+up fn j_get(obj: *JVal, key: str) -> ?*JVal {
+    match obj.* {
+        JVal.Obj(keys, vals) => {
+            loop i in 0..keys.len {
+                if sutil.eq(keys[i], key) { return vals[i] }
+            }
+            return null
+        }
+        _ => return null,
+    }
+}
+
+up fn j_as_f64(v_node: ?*JVal, def: f64) -> f64 {
+    if v_node == null { return def }
+    match v_node.* {
+        JVal.Num(n) => return n,
+        _ => return def,
+    }
+}
+
+up fn number(node:?*JVal,default_value:i64) -> i64 {
+    if node==null {return default_value}
+    let x=j_as_f64(node,-2.0)
+    if !(x>=0.0 && x<=4294967295.0) || x as i64 as f64!=x {return -2}
+    return x as i64
+}
+up fn j_as_i64(v_node: ?*JVal, def: i64) -> i64 {
+    return number(v_node,def)
+}
+
+up fn j_as_str(v_node: ?*JVal) -> ?str {
+    if v_node == null { return null }
+    match v_node.* {
+        JVal.Str(s) => return s,
+        _ => return null,
+    }
+}
+
+// ===========================================================================
+// glTF 2.0 / GLB Decoder
+// ===========================================================================
+
+up fn read_u16_le_at(buf: []u8, off: i64) -> u16 {
+    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8)
+}
+
+up fn read_u32_le_at(buf: []u8, off: i64) -> u32 {
+    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) | ((buf[off + 3] as u32) << 24)
+}
+
+up fn read_f32_le_at(buf: []u8, off: i64) -> f32 {
+    return from_bits_f32(read_u32_le_at(buf, off))
+}
+
+up fn type_components(kind: str) -> i64 {
+    if sutil.eq(kind, "MAT4") {return 16}
+    if sutil.eq(kind, "SCALAR") { return 1 }
+    if sutil.eq(kind, "VEC2") { return 2 }
+    if sutil.eq(kind, "VEC3") { return 3 }
+    if sutil.eq(kind, "VEC4") { return 4 }
+    return 0
+}
+
+up fn comp_byte_size(ct: i64) -> i64 {
+    if ct==5120 {return 1}
+    if ct==5122 {return 2}
+    if ct == COMP_UNSIGNED_BYTE { return 1 }
+    if ct == COMP_UNSIGNED_SHORT { return 2 }
+    if ct == COMP_UNSIGNED_INT || ct == COMP_FLOAT { return 4 }
+    return 0
+}
+
+
+// Common typed stream for static and animated attributes. Strided data
+// borrows its view. Sparse data expands into bounded arena memory once.
+up type Stream={
+    data:[]u8,count:i64,component_type:i64,width:i64,stride:i64,normalized:bool,
+}
+up fn Stream.get(s:*Stream,i:i64,k:i64) -> f64 {
+    assert(i>=0 && i<s.count && k>=0 && k<s.width)
+    let t=s.component_type
+    let at=i*s.stride+k*comp_byte_size(t)
+    if t==COMP_FLOAT {return read_f32_le_at(s.data,at) as f64}
+    if t==COMP_UNSIGNED_INT {return read_u32_le_at(s.data,at) as f64}
+    let small=t==COMP_UNSIGNED_BYTE || t==5120
+    let signed=t==5120 || t==5122
+    var n=if small {s.data[at] as i64} else {read_u16_le_at(s.data,at) as i64}
+    let extent=if small {256} else {65536}
+    if signed && n>=extent/2 {n-=extent}
+    if !s.normalized {return n as f64}
+    let scale=if signed {extent/2-1} else {extent-1}
+    return math.max_f64(-1.0,n as f64/scale as f64)
+}
+up fn array(node:?*JVal) -> ?[]*JVal {
+    if node==null {return null}
+    match node.* {JVal.Arr(a)=>return a,_=>return null,}
+}
+fn region(data:[]u8,views:[]BufferViewDesc,node:*JVal,count:i64,size:i64,alignment:i64) -> ?[]u8 {
+    let i=number(j_get(node,"bufferView"),-1)
+    let offset=number(j_get(node,"byteOffset"),0)
+    if i<0 || i>=views.len || offset<0 {return null}
+    let v=&views[i]
+    if v.byte_stride!=0 || v.target!=0 || offset>v.byte_length || count>(v.byte_length-offset)/size ||
+        offset%alignment!=0 || (v.byte_offset+offset)%alignment!=0 {return null}
+    let start=v.byte_offset+offset
+    return data[start..(start+count*size)]
+}
+up fn decode(data:[]u8,views:[]BufferViewDesc,node:*JVal,arena:mem.Allocator,remaining:*i64) -> ?Stream {
+    let index=number(j_get(node,"bufferView"),-1)
+    let offset=number(j_get(node,"byteOffset"),0)
+    let t=number(j_get(node,"componentType"),-1)
+    let n=number(j_get(node,"count"),-1)
+    let kind=j_as_str(j_get(node,"type"))
+    if kind==null || n<1 || n>16777216 || offset<0 || index< -1 || index>=views.len {return null}
+    let width=type_components(kind)
+    let unit=comp_byte_size(t)
+    let size=unit*width
+    if size<=0 || offset%unit!=0 || (width==16 && t!=COMP_FLOAT) {return null}
+    let flag=j_get(node,"normalized")
+    var norm=false
+    if flag!=null {
+        match flag.* {JVal.Bool(b)=>{norm=b},_=>return null,}
+    }
+    if norm && (t==COMP_FLOAT || t==COMP_UNSIGNED_INT) {return null}
+    var result=Stream {data:data[0..0],count:n,component_type:t,width:width,stride:size,normalized:norm}
+    if index>=0 {
+        let v=&views[index]
+        let stride=if v.byte_stride>0 {v.byte_stride} else {size}
+        if stride<size || stride%unit!=0 || (v.byte_offset+offset)%unit!=0 ||
+            offset>v.byte_length-size || n-1>(v.byte_length-size-offset)/stride {return null}
+        let start=v.byte_offset+offset
+        result.stride=stride
+        result.data=data[start..(start+(n-1)*stride+size)]
+    } else if offset!=0 {return null}
+    let sparse=j_get(node,"sparse")
+    if sparse!=null || index<0 {
+        if n>remaining.*/size {return null}
+        remaining.*-=n*size
+        let bytes=mem.try_alloc_bytes(arena,n*size)
+        if bytes==null {return null}
+        if index<0 {mem.zero_bytes(bytes,n*size)} else {
+            loop i in 0..n {mem.copy_bytes(&bytes[i*size],&result.data[i*result.stride],size)}
+        }
+        if sparse!=null {
+            let count=number(j_get(sparse,"count"),0)
+            let indices=j_get(sparse,"indices")
+            let values=j_get(sparse,"values")
+            if count<1 || count>n || indices==null || values==null {return null}
+            let code=number(j_get(indices,"componentType"),0)
+            if code!=5121 && code!=5123 && code!=5125 {return null}
+            let step=comp_byte_size(code)
+            let ids=region(data,views,indices,count,step,step)
+            let vals=region(data,views,values,count,size,unit)
+            if ids==null || vals==null {return null}
+            var prior:i64= -1
+            loop i in 0..count {
+                let k=if step==1 {ids[i] as i64} else if step==2 {read_u16_le_at(ids,2*i) as i64}
+                    else {read_u32_le_at(ids,4*i) as i64}
+                if k<=prior || k>=n {return null}
+                prior=k
+                mem.copy_bytes(&bytes[k*size],&vals[i*size],size)
+            }
+        }
+        result.data=bytes[0..(n*size)];result.stride=size
+    }
+    if t==COMP_FLOAT {
+        loop i in 0..n {
+            loop j in 0..width {
+                let bits=read_u32_le_at(result.data,i*result.stride+4*j)
+                if (bits&0x7f800000)==0x7f800000 {return null}
+            }
+        }
+    }
+    return result
+}

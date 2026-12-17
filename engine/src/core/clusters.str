@@ -1,0 +1,70 @@
+//! Exact index spans over immutable source vertices. Leaves follow the
+//! original triangle order, preserving seams, gl_VertexIndex, decals,
+//! material coverage, picking IDs and equal-depth ordering. The tree
+//! approximates no geometry, so structural error is zero at every node.
+//! A simplified proxy must supply a separate deviation bound.
+use kit.strata3d.core.geometry
+use kit.math.linalg as v
+use std.math as m
+use std.mem
+use std.vec
+
+up type Node={
+    first:u32,count:u32,slot:u32,child:i64= -1,children:i64=0,parent:i64= -1,
+    lo:v.Vec3,hi:v.Vec3,error:f64=0.0,
+}
+up type Tree={nodes:vec.Vec[Node],leaves:i64=0,root:i64= -1}
+up fn Tree.destroy(t:*Tree) {
+    t.nodes.free()
+    mem.free_array[Tree](&mem.heap,t,1)
+}
+fn low(a:v.Vec3,b:v.Vec3) -> v.Vec3 {
+    return v.vec3(m.min_f64(a.x,b.x),m.min_f64(a.y,b.y),m.min_f64(a.z,b.z))
+}
+fn high(a:v.Vec3,b:v.Vec3) -> v.Vec3 {
+    return v.vec3(m.max_f64(a.x,b.x),m.max_f64(a.y,b.y),m.max_f64(a.z,b.z))
+}
+fn finite(p:v.Vec3) -> bool {
+    return m.abs_f64(p.x)<1.0e28 && m.abs_f64(p.y)<1.0e28 && m.abs_f64(p.z)<1.0e28
+}
+// One surface slot per source mesh. Grouping never crosses a material
+// boundary. A maximum of 256 triangles implies at most 768 vertices.
+// No normal-cone rejection, even for one-sided rigid sources.
+up fn build(mesh:*geometry.Mesh,slot:u32,limit:i64) -> ?*Tree {
+    if limit<1 || limit>256 || mesh.indices.len>4294967295 || !mesh.valid() {return null}
+    let t=mem.alloc_array[Tree](&mem.heap,1)
+    t.*=Tree {nodes:vec.Vec.new[Node](&mem.heap)}
+    var start=0
+    loop start<mesh.indices.len {
+        let end=m.min_i64(mesh.indices.len,start+limit*3)
+        var lo=mesh.vertices.ptr[mesh.indices.ptr[start]].point()
+        var hi=lo
+        loop k in start..end {
+            let p=mesh.vertices.ptr[mesh.indices.ptr[k]].point()
+            if !finite(p) {t.destroy();return null}
+            lo=low(lo,p);hi=high(hi,p)
+        }
+        t.nodes.push(Node {first:start as u32,count:(end-start) as u32,slot:slot,lo:lo,hi:hi})
+        start=end
+    }
+    t.leaves=t.nodes.len
+    var begin=0
+    loop t.nodes.len-begin>1 {
+        let prior=t.nodes.len
+        loop begin<prior {
+            let end=m.min_i64(begin+4,prior)
+            var n=t.nodes.ptr[begin]
+            n.child=begin;n.children=end-begin;n.count=0;n.parent= -1
+            loop k in begin..end {
+                let child=&t.nodes.ptr[k]
+                n.lo=low(n.lo,child.lo);n.hi=high(n.hi,child.hi);n.count+=child.count
+                child.parent=t.nodes.len
+            }
+            t.nodes.push(n)
+            begin=end
+        }
+    }
+    t.root=t.nodes.len-1
+    return t
+}
+

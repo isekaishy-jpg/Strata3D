@@ -1,0 +1,175 @@
+//! Dynamic rendering (Vulkan 1.3): attachment layouts instead of render pass and framebuffer
+//! objects.
+//!
+//! A `Layout` describes one kind of rendering: attachment formats, load and store operations, the
+//! layouts attachments start and finish in, and which earlier and later work the attachments are
+//! ordered against. Pipelines take their formats from it (`Layout.pipeline`). A `Target` is the set
+//! of images one rendering writes. `begin` records the layout transitions a render pass used to
+//! perform implicitly, then `vkCmdBeginRendering`; `end` the reverse.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vkprocs
+
+up type Layout = {
+    formats: [5]i32 = [0; 5],
+    colors: u32 = 0,
+    depth: i32 = 0,                          // 0: no depth attachment
+    color_load: i32 = vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
+    color_store: i32 = vk.VK_ATTACHMENT_STORE_OP_STORE,
+    depth_load: i32 = vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
+    depth_store: i32 = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+    color_initial: i32 = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+    // Undefined discards the depth on entry; the attachment layout keeps it (a pass loading depth).
+    depth_initial: i32 = vk.VK_IMAGE_LAYOUT_UNDEFINED,
+    color_final: i32 = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    // With multisampling the colour is resolved into `Target.resolve`, which finishes in
+    // `color_final`; the multisampled image stays an attachment and its contents are dropped.
+    resolve: bool = false,
+    // Earlier work the attachments' first use waits for, and later work that waits for their
+    // final layouts (the old subpass dependencies).
+    before_stage: u64 = 0, before_access: u64 = 0,
+    after_stage: u64 = 0, after_access: u64 = 0,
+    info: vk.VkPipelineRenderingCreateInfo = vk.VkPipelineRenderingCreateInfo {},
+}
+
+/// Points the pipeline rendering info at this layout's formats. Call once the layout is stored
+/// where it stays (pipelines keep the pointer).
+up fn Layout.prepare(l: *Layout) {
+    l.info = vk.VkPipelineRenderingCreateInfo { colorAttachmentCount: l.colors, pColorAttachmentFormats: &l.formats[0],
+        depthAttachmentFormat: l.depth }
+}
+
+/// Whether the layout has been set up (the pass it describes exists on this device).
+up fn Layout.ready(l: *Layout) -> bool { return l.colors > 0 || l.depth != 0 }
+
+/// Makes a graphics pipeline render with this layout.
+up fn Layout.pipeline(l: *Layout, p: *vk.VkGraphicsPipelineCreateInfo) {
+    p.renderPass = null
+    p.subpass = 0
+    p.pNext = &l.info as *u8
+}
+
+/// The images one rendering writes. Unused entries are null.
+up type Target = {
+    colors: [5]vk.VkImageView = [null; 5],
+    images: [5]vk.VkImage = [null; 5],
+    depth: vk.VkImageView = null,
+    depth_image: vk.VkImage = null,
+    resolve: vk.VkImageView = null,
+    resolve_image: vk.VkImage = null,
+}
+
+up fn Target.ready(t: *Target) -> bool { return t.colors[0] != null || t.depth != null }
+
+fn color_range() -> vk.VkImageSubresourceRange {
+    return vk.VkImageSubresourceRange { aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, levelCount: 1, layerCount: 1 }
+}
+
+fn depth_range() -> vk.VkImageSubresourceRange {
+    return vk.VkImageSubresourceRange { aspectMask: vk.VK_IMAGE_ASPECT_DEPTH_BIT, levelCount: 1, layerCount: 1 }
+}
+
+let COLOR_STAGE: u64 = vk.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+let DEPTH_STAGE: u64 = vk.VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | vk.VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+let COLOR_ACCESS: u64 = vk.VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | vk.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+let DEPTH_ACCESS: u64 = vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | vk.VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+
+/// Moves `t`'s attachments into attachment layouts, ordered after `l`'s earlier work.
+up fn enter(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, l: *Layout, t: *Target) {
+    let barrier = f.modern.cmdPipelineBarrier2
+    if barrier == null { panic("synchronization2 is required") }
+    var b: [7]vk.VkImageMemoryBarrier2 = [vk.VkImageMemoryBarrier2 {}; 7]
+    var n: i64 = 0
+    let attachment = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    loop i in 0..(l.colors as i64) {
+        // An empty colour slot (null view) is discarded by the rendering: no transition.
+        if t.images[i] == null { continue }
+        b[n] = vk.VkImageMemoryBarrier2 { srcStageMask: l.before_stage, srcAccessMask: l.before_access,
+            dstStageMask: COLOR_STAGE, dstAccessMask: COLOR_ACCESS, oldLayout: l.color_initial, newLayout: attachment,
+            image: t.images[i], subresourceRange: color_range() }
+        n += 1
+    }
+    if l.depth != 0 {
+        b[n] = vk.VkImageMemoryBarrier2 { srcStageMask: l.before_stage, srcAccessMask: l.before_access,
+            dstStageMask: DEPTH_STAGE, dstAccessMask: DEPTH_ACCESS, oldLayout: l.depth_initial,
+            newLayout: vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, image: t.depth_image, subresourceRange: depth_range() }
+        n += 1
+    }
+    if l.resolve {
+        b[n] = vk.VkImageMemoryBarrier2 { srcStageMask: l.before_stage, srcAccessMask: l.before_access,
+            dstStageMask: COLOR_STAGE, dstAccessMask: COLOR_ACCESS, oldLayout: vk.VK_IMAGE_LAYOUT_UNDEFINED, newLayout: attachment,
+            image: t.resolve_image, subresourceRange: color_range() }
+        n += 1
+    }
+    var dep = vk.VkDependencyInfo { imageMemoryBarrierCount: n as u32, pImageMemoryBarriers: &b[0] }
+    barrier(cmd, &dep)
+}
+
+/// Begins rendering into `t` (already in attachment layouts, see `enter`) over `area`.
+/// `clears` holds one value per colour attachment, then depth.
+up fn start(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, l: *Layout, t: *Target, area: vk.VkRect2D, clears: ?*vk.VkClearValue) {
+    let begin_rendering = f.modern.cmdBeginRendering
+    if begin_rendering == null { panic("dynamic rendering is required") }
+    let attachment = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    var colors: [5]vk.VkRenderingAttachmentInfo = [vk.VkRenderingAttachmentInfo {}; 5]
+    loop i in 0..(l.colors as i64) {
+        colors[i] = vk.VkRenderingAttachmentInfo { imageView: t.colors[i], imageLayout: attachment,
+            loadOp: l.color_load, storeOp: if l.resolve { vk.VK_ATTACHMENT_STORE_OP_DONT_CARE } else { l.color_store } }
+        if clears != null { colors[i].clearValue = clears[i] }
+    }
+    if l.resolve {
+        colors[0].resolveMode = vk.VK_RESOLVE_MODE_AVERAGE_BIT
+        colors[0].resolveImageView = t.resolve
+        colors[0].resolveImageLayout = attachment
+    }
+    var depth = vk.VkRenderingAttachmentInfo { imageView: t.depth, imageLayout: vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        loadOp: l.depth_load, storeOp: l.depth_store }
+    if clears != null { depth.clearValue = clears[l.colors as i64] }
+    var info = vk.VkRenderingInfo { renderArea: area, layerCount: 1, colorAttachmentCount: l.colors, pColorAttachments: &colors[0] }
+    if l.depth != 0 { info.pDepthAttachment = &depth }
+    begin_rendering(cmd, &info)
+}
+
+/// `enter` then `start`: one rendering with its own transitions.
+up fn begin(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, l: *Layout, t: *Target, area: vk.VkRect2D, clears: ?*vk.VkClearValue) {
+    enter(f, cmd, l, t)
+    start(f, cmd, l, t, area, clears)
+}
+
+/// Ends the current rendering, leaving the attachments in attachment layouts.
+up fn stop(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer) {
+    let end_rendering = f.modern.cmdEndRendering
+    if end_rendering == null { panic("dynamic rendering is required") }
+    end_rendering(cmd)
+}
+
+/// Moves the colour results into the layout later work reads them in.
+up fn leave(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, l: *Layout, t: *Target) {
+    let barrier = f.modern.cmdPipelineBarrier2
+    if barrier == null { panic("synchronization2 is required") }
+    var b: [5]vk.VkImageMemoryBarrier2 = [vk.VkImageMemoryBarrier2 {}; 5]
+    var n: i64 = 0
+    let attachment = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    if l.resolve {
+        b[0] = vk.VkImageMemoryBarrier2 { srcStageMask: COLOR_STAGE, srcAccessMask: vk.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            dstStageMask: l.after_stage, dstAccessMask: l.after_access, oldLayout: attachment, newLayout: l.color_final,
+            image: t.resolve_image, subresourceRange: color_range() }
+        n = 1
+    } else {
+        loop i in 0..(l.colors as i64) {
+            if t.images[i] == null { continue }
+            b[n] = vk.VkImageMemoryBarrier2 { srcStageMask: COLOR_STAGE, srcAccessMask: vk.VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                dstStageMask: l.after_stage, dstAccessMask: l.after_access, oldLayout: attachment, newLayout: l.color_final,
+                image: t.images[i], subresourceRange: color_range() }
+            n += 1
+        }
+    }
+    if n == 0 { return }
+    var dep = vk.VkDependencyInfo { imageMemoryBarrierCount: n as u32, pImageMemoryBarriers: &b[0] }
+    barrier(cmd, &dep)
+}
+
+/// `stop` then `leave`.
+up fn end(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, l: *Layout, t: *Target) {
+    stop(f, cmd)
+    leave(f, cmd, l, t)
+}

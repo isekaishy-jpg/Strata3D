@@ -16,3 +16,8 @@ games/frontier/
 games/lab/
 games/workshop/
 games/pogo/
+
+# Local graphics preferences and frame captures
+*.graphics
+renderer-frames.csv
+frames.csv

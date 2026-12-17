@@ -1,0 +1,77 @@
+//! One instance per quad or triangle. World-space winding is two sided.
+//! Input colours are straight, scene-linear. The shader premultiplies once.
+use kit.math.linalg as v
+use std.vec
+use std.mem
+use std.math as m
+
+up let OVER:i64=0
+up let ADD:i64=1
+up let MULTIPLY:i64=2
+up let GLASS:i64=3
+up let DISTORT:i64=4
+up let SLAB:i64=5 // two parallel interfaces
+up let EXIT:i64=6 // single exit from a dense medium, including TIR
+up type Paint = {
+    mode:i64=0,colour:v.Vec3=v.vec3(1.0,1.0,1.0),opacity:f64=1.0,soft:f64=0.0,
+    round:bool=false,ior:f64=1.5,roughness:f64=0.12,thickness:f64=0.08,absorption:f64=1.0,
+    uv:[4]f32=[0.0,0.0,1.0,1.0],
+}
+up type Quad = {a:[4]f32,b:[4]f32,c:[4]f32,d:[4]f32,ink:[4]f32,params:[4]f32,uv:[4]f32}
+up type Key = {depth:f64,index:i64}
+up type Batch = {
+    items:vec.Vec[Quad],order:vec.Vec[Key],scratch:vec.Vec[Key],
+    limit:i64=65536,dropped:i64=0,weighted:bool=false,compatible:bool=true,
+}
+up fn Batch.new(alloc:mem.Allocator) -> Batch {
+    return Batch {items:vec.Vec.new[Quad](alloc),order:vec.Vec.new[Key](alloc),scratch:vec.Vec.new[Key](alloc)}
+}
+up fn Batch.destroy(b:*Batch) { b.items.free(); b.order.free(); b.scratch.free() }
+up fn Batch.reset(b:*Batch) {b.items.len=0; b.order.len=0; b.dropped=0; b.compatible=true}
+fn row(p:v.Vec3,w:f64) -> [4]f32 {return [p.x as f32,p.y as f32,p.z as f32,w as f32]}
+up fn Batch.quad(t:*Batch,a:v.Vec3,b:v.Vec3,c:v.Vec3,d:v.Vec3,p:Paint,depth:f64) -> bool {
+    if t.items.len>=t.limit || p.mode<0 || p.mode>EXIT {t.dropped+=1; return false}
+    if p.opacity<=0.0 {return true}
+    if p.mode!=OVER {t.compatible=false}
+    t.order.push(Key {depth:depth,index:t.items.len})
+    t.items.push(Quad {a:row(a,p.mode as f64),b:row(b,p.soft),c:row(c,if p.round {1.0} else {0.0}),d:row(d,0.0),
+        ink:row(p.colour,m.min_f64(1.0,p.opacity)),params:[p.ior as f32,p.roughness as f32,p.thickness as f32,p.absorption as f32],uv:p.uv})
+    return true
+}
+up fn Batch.panel(t:*Batch,center:v.Vec3,x:v.Vec3,y:v.Vec3,p:Paint,depth:f64) -> bool {
+    return t.quad(center.sub(x).add(y),center.add(x).add(y),center.add(x).sub(y),center.sub(x).sub(y),p,depth)
+}
+// Stable bottom-up merge. Keys carry indices so the 112-byte payload only
+// moves once, directly to the fenced upload allocation.
+up fn Batch.sort(t:*Batch) {
+    let n=t.order.len
+    if n<2 {return}
+    t.scratch.len=0; t.scratch.reserve(n); t.scratch.len=n
+    var gap=1
+    loop gap<n {
+        var start=0
+        loop start<n {
+            let mid=if start+gap<n {start+gap} else {n}
+            let end=if mid+gap<n {mid+gap} else {n}
+            var left=start; var right=mid
+            loop i in start..end {
+                if left<mid && (right==end || t.order.ptr[left].depth>=t.order.ptr[right].depth) {
+                    t.scratch.ptr[i]=t.order.ptr[left]; left+=1
+                } else {t.scratch.ptr[i]=t.order.ptr[right]; right+=1}
+            }
+            start=end
+        }
+        let tmp=t.scratch; t.scratch=t.order; t.order=tmp
+        gap*=2
+    }
+}
+test "stable transparent ties and budget" {
+    var b=Batch.new(&mem.heap); defer b.destroy()
+    b.limit=5
+    let q=v.Vec3 {}
+    loop i in 0..6 {_=b.panel(q,q,q,Paint {},(i%3) as f64)}
+    b.sort()
+    let expected=[2,1,4,0,3]
+    loop i in 0..5 {assert(b.order.ptr[i].index==expected[i])}
+    assert(b.dropped==1 && sizeof(Quad)==112)
+}

@@ -1,0 +1,253 @@
+//! Main menu and pilot desk. Actions that affect the host are returned to game.str.
+use kit.strata3d.play.screens
+use kit.strata3d.ui.layer
+use kit.ui.controls as ctl
+use kit.ui.draw as ui
+use kit.window.run
+use std.mem
+use std.fmt
+use std.date
+use std.math
+use pilots
+use flight
+use course_hud as hud
+
+up let RACE: i64 = 0
+up let HOME: i64 = 1
+up let CREATE: i64 = 2
+up let SWITCH: i64 = 3
+up let RACER: i64 = 4
+up let COURSE: i64 = 5
+up let RECORDS: i64 = 6
+up let OPTIONS: i64 = 7
+up let EXIT: i64 = 8
+up let LAUNCH: i64 = 9
+
+up type Desk = {
+    pages: screens.Screens = screens.Screens {},
+    book: pilots.Book = pilots.Book {},
+    draft: pilots.Name = pilots.Name {},
+    invalid: bool = false,
+    hot_link: bool = false,
+    airframe: i64 = 0,
+}
+
+up fn Desk.home(m: *Desk) {
+    m.pages.show(HOME,5,0)
+}
+up fn Desk.open(m: *Desk, root: str) {
+    m.book.open(root)
+    if m.book.count==0 { m.pages.show(CREATE,1,0) } else { m.home() }
+}
+
+fn Desk.profiles(m: *Desk) {
+    let count = if m.book.count<pilots.MAX { m.book.count+1 } else { m.book.count }
+    m.pages.show(SWITCH,count,m.book.active)
+}
+up fn Desk.back(m: *Desk) -> i64 {
+    let id = m.pages.id
+    if id==HOME || (id==CREATE && m.book.count==0) { return EXIT }
+    if id==CREATE { m.profiles() } else if id==COURSE { m.pages.show(RACER,3,m.airframe) } else { m.home() }
+    return HOME
+}
+
+up fn Desk.accept(m: *Desk) -> i64 {
+    let id = m.pages.id
+    let row = m.pages.selected
+    let p = m.book.current()
+    if id==HOME {
+        if row==0 { m.pages.show(RACER,3,p.racer) }
+        if row==1 { m.pages.show(RECORDS,2,p.course) }
+        if row==2 { m.profiles() }
+        if row==3 { return OPTIONS }
+        if row==4 { return EXIT }
+    } else if id==CREATE {
+        if !m.book.add(m.draft) { m.invalid = true return CREATE }
+        m.book.store()
+        m.home()
+    } else if id==SWITCH {
+        if row==m.book.count {
+            m.pages.show(CREATE,1,0)
+            m.draft = pilots.Name {}
+            m.invalid = false
+        } else {
+            m.book.active = row
+            m.book.store()
+            m.home()
+        }
+    } else if id==RACER {
+        m.airframe = row
+        m.pages.show(COURSE,2,p.course)
+    } else if id==COURSE {
+        p.racer = m.airframe
+        p.course = row
+        m.book.store()
+        m.pages.show(RACE,1,0)
+        return LAUNCH
+    } else if id==RECORDS { m.home() }
+    return m.pages.id
+}
+
+fn top(id: i64) -> i32 {
+    if id==CREATE { return 241 }
+    if id==HOME { return 161 }
+    if id==RACER { return 178 }
+    return 146
+}
+fn Desk.hit(m: *Desk, x: i32, y: i32) -> i64 {
+    if x<42 || x>266 || y<top(m.pages.id) { return -1 }
+    let k = (y-top(m.pages.id))/39
+    return if (k as i64)<m.pages.count { k as i64 } else { -1 }
+}
+
+fn Desk.link(m: *Desk,x: i64,y: i64) -> bool {
+    if m.pages.id==HOME { return x>=594 && x<775 && y>=19 && y<52 }
+    return x>=42 && x<191 && y>=392 && y<439
+}
+
+up fn Desk.input(m: *Desk, ev: run.Event) -> i64 {
+    let s = &m.pages
+    match ev.kind {
+        run.EventKind.KeyDown(key,scan,repeat) => {
+            m.hot_link = false
+            if repeat { return 0 }
+            if key==run.ESCAPE { return m.back() }
+            if key==run.ENTER || (key==run.SPACE && s.id!=CREATE) { return m.accept() }
+            if s.id==CREATE {
+                if key==run.BACKSPACE && m.draft.len>0 { m.draft.len -= 1 m.invalid = false }
+                return 0
+            }
+            if key==run.ARROW_UP || key==run.ARROW_LEFT || key==run.W { s.move(-1) }
+            if key==run.ARROW_DOWN || key==run.ARROW_RIGHT || key==run.S || key==run.TAB { s.move(1) }
+        }
+        run.EventKind.Char(c) => {
+            if s.id==CREATE && m.draft.append(c) { m.invalid = false }
+        }
+        run.EventKind.MouseLeft => { m.hot_link = false }
+        run.EventKind.MouseMoved(x,y) => {
+            m.hot_link = m.link(x,y)
+            let k = m.hit(x as i32,y as i32)
+            if k>=0 { s.selected = k }
+        }
+        run.EventKind.MouseDown(btn,x,y) => {
+            m.hot_link = false
+            if run.button_index(btn)!=0 { return 0 }
+            let k = m.hit(x as i32,y as i32)
+            if k>=0 { s.selected = k return m.accept() }
+            if s.id!=HOME && m.link(x,y) { return m.back() }
+            if s.id==HOME && m.link(x,y) { m.profiles() }
+        }
+        _ => {}
+    }
+    return 0
+}
+
+fn label(m: *Desk, k: i64) -> str {
+    let id = m.pages.id
+    if id==CREATE { return "Create pilot" }
+    if id==SWITCH {
+        if k==m.book.count { return "+   New pilot" }
+        return m.book.pilots[k].name.value()
+    }
+    if id==RACER { return flight.racer_name(k) }
+    if id==COURSE || id==RECORDS { return flight.route(k) }
+    let words = ["Play","Records","Pilots","Settings","Exit"]
+    return words[k]
+}
+
+fn heading(id: i64) -> str {
+    let words = ["","SKYTRAIL","NEW PILOT","PILOTS","RACER","COURSE","RECORDS"]
+    return words[id]
+}
+fn sub(id: i64) -> str {
+    let words = ["","A F T E R I M A G E","C H O O S E   A   C A L L S I G N","L O C A L   P R O F I L E S",
+        "0 1    /    S E L E C T   A I R F R A M E","0 2    /    S E L E C T   R O U T E","P E R S O N A L   B E S T S"]
+    return words[id]
+}
+
+fn line(l: *layer.Layer, v: hud.View, slot: i64, s: str, x: i32, y: i32, size: f64, ink: u32) -> bool {
+    return hud.text(l,v,slot,s,hud.spec(size,700),x,y,ink,false)
+}
+
+up fn Desk.draw(m: *Desk, l: *layer.Layer, v: hud.View) -> bool {
+    var scratch = [0 as u8;4096]
+    var a = mem.FixedArena.new(scratch[0..4096])
+    let id = m.pages.id
+    let p = m.book.current()
+    let selected = m.pages.selected
+    let gold: u32 = 0xffce60
+    let paper: u32 = 0xfff9e9
+    let muted: u32 = 0xb5d0df
+    loop i in 0..96 {
+        let f = i as f64/95.0
+        let opacity = (242.0*(1.0-f*f)*(1.0-f*f)) as u8
+        l.list.push_solid(ctl.rect(v.x+i as i32*5,v.y,5,v.height),ui.color(0x0b1935,opacity))
+    }
+    let slide = (16.0*math.exp(-m.pages.age*16.0)) as i32
+    let x = 46-slide
+    let sz = if id==HOME { 55.0 } else { 41.0 }
+    if !line(l,v,0,heading(id),x,40,sz,paper) { return false }
+    let y: i32 = if id==HOME { 108 } else { 100 }
+    loop k in 0..3 {
+        hud.fill(l,v,x+3,y+4+k as i32*4,30-k as i32*6,2,gold)
+    }
+    if !line(l,v,1,sub(id),x+42,y,12.0,gold) { return false }
+    loop k in 0..m.pages.count {
+        let yy = top(id)+k as i32*39
+        let active = k==selected
+        if active {
+            hud.fill(l,v,x,yy,211,35,gold)
+            if !line(l,v,8,">",x+183,yy+4,17.0,0x16233a) { return false }
+        }
+        if !line(l,v,2+k,label(m,k),x+14,yy+4,18.0,if active { 0x132139 as u32 } else { paper }) { return false }
+    }
+    if id==CREATE {
+        hud.banner(l,v,46,148,235,47)
+        let typed = fmt.format(&a,"{}_",m.draft.value())
+        if !line(l,v,9,typed,56,155,21.0,paper) { return false }
+        let help = if m.invalid { "Enter a unique callsign" } else { "1 - 14 letters, digits, - or _" }
+        if !line(l,v,10,help,48,203,13.0,muted) { return false }
+    }
+    if id==HOME {
+        hud.banner(l,v,v.width-206,19,181,33)
+        if !line(l,v,9,p.name.value(),v.width-169,25,14.0,paper) { return false }
+        hud.fill(l,v,v.width-193,32,8,8,gold)
+        if m.hot_link { hud.fill(l,v,v.width-206,50,181,2,gold) }
+        if !line(l,v,10,"01    /    AMBER SOUND",47,v.height-47,12.0,muted) { return false }
+    } else {
+        let back = if id==CREATE && m.book.count==0 { "ESC    /    EXIT" } else { "ESC    /    BACK" }
+        if m.hot_link { hud.fill(l,v,47,v.height-29,82,2,gold) }
+        if !line(l,v,11,back,47,v.height-47,12.0,if m.hot_link { gold } else { muted }) { return false }
+    }
+    if id==RACER {
+        let style = ["Balanced    /    All-rounder","Agile    /    Fast banking","Climber    /    Wide wings"]
+        if !line(l,v,12,style[selected],47,316,14.0,paper) { return false }
+    }
+    if id==COURSE || id==RECORDS {
+        let rec = &p.records[selected]
+        let best = if rec.runs==0 { "Unflown" } else { fmt.format(&a,"{} PTS    /    {} runs",rec.score,rec.runs) }
+        if !line(l,v,12,best,47,238,18.0,gold) { return false }
+        if id==COURSE {
+            let course = if selected==0 { "Low coastal slalom" } else { "Expert vertical slalom" }
+            if !line(l,v,13,course,47,275,15.0,paper) { return false }
+            if !line(l,v,14,"64 gates    /    3.89 km    /    2m 34s",47,301,13.0,muted) { return false }
+            if !line(l,v,15,"ENTER    /    TAKE OFF",47,348,13.0,gold) { return false }
+        } else if rec.runs>0 {
+            let stats = fmt.format(&a,"{} gates     {} perfect     {} aces",rec.gates,rec.perfect,rec.aces)
+            let loadout = fmt.format(&a,"{}     /     {} streak",flight.racer_name(rec.racer),rec.streak)
+            if !line(l,v,13,stats,47,277,14.0,paper) { return false }
+            if !line(l,v,14,loadout,47,301,14.0,muted) { return false }
+            var stamp = date.from_unix_secs(rec.earned)
+            let iso = stamp.format_iso8601(&a)
+            var result = flight.Flight { points:rec.score }
+            let date_line = fmt.format(&a,"Rank {}    /    {}",result.rank(),iso[0..10])
+            if !line(l,v,15,date_line,47,334,14.0,gold) { return false }
+        }
+    }
+    if m.book.failed || m.book.slot.recovered {
+        hud.banner(l,v,v.width-267,v.height-51,256,31)
+        let msg = if m.book.failed { "Save unavailable   /   session only" } else { "Recovered previous save" }
+        if !line(l,v,16,msg,v.width-255,v.height-46,13.0,gold) { return false }
+    }
+    return true
+}

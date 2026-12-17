@@ -1,0 +1,25 @@
+VIEW plan=192487 hybridExclusion= history=true flat=0 signs=0 canvas=18 ui=false
+IMPORT pass=0 mask=1
+PASS 0 clusters inputs=0 last=7 scratch=-1 0x0 fmt=0 samples=1 colors=0 storage->shader owner=grid
+IMPORT pass=1 mask=1
+PASS 1 atlas inputs=0 last=7 scratch=-1 2048x1024 fmt=83 samples=1 colors=1 color->sample owner=atlas
+IMPORT pass=2 mask=129
+PASS 2 motion inputs=0 last=9 scratch=0 960x540 fmt=97 samples=1 colors=1 color->sample owner=ping-pong
+IMPORT pass=3 mask=225
+PASS 3 hybrid inputs=3 last=7 scratch=0 960x540 fmt=97 samples=1 colors=4 color->sample owner=lighting
+PASS 4 half inputs=2048 last=6 scratch=0 480x270 fmt=97 samples=1 colors=1 color->sample owner=lighting
+PASS 5 quarter inputs=32 last=6 scratch=0 240x135 fmt=97 samples=1 colors=1 color->sample owner=lighting
+PASS 6 horizon inputs=2144 last=7 scratch=0 480x270 fmt=97 samples=1 colors=1 color->sample owner=lighting
+IMPORT pass=7 mask=225
+PASS 7 world inputs=2179 last=8 scratch=-1 960x540 fmt=97 samples=1 colors=1 color->sample owner=scene
+IMPORT pass=8 mask=6
+PASS 8 temporal inputs=260 last=10 scratch=0 960x540 fmt=97 samples=1 colors=1 color->sample owner=ping-pong
+IMPORT pass=9 mask=256
+PASS 9 oit inputs=4 last=10 scratch=0 960x540 fmt=97 samples=1 colors=2 color->sample owner=transparent
+IMPORT pass=10 mask=256
+PASS 10 alpha inputs=16896 last=13 scratch=0 960x540 fmt=97 samples=1 colors=1 color->sample owner=transparent
+IMPORT pass=11 mask=16
+PASS 11 meter inputs=8192 last=13 scratch=0 1x1 fmt=97 samples=1 colors=1 color->sample owner=exposure
+PASS 12 bloom inputs=8192 last=13 scratch=0 480x270 fmt=97 samples=1 colors=5 color->sample owner=bloom pyramid
+IMPORT pass=13 mask=512
+PASS 13 display inputs=172032 last=13 scratch=-1 960x540 fmt=44 samples=1 colors=1 color->present owner=swapchain

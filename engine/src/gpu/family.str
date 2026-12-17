@@ -1,0 +1,112 @@
+//! A batch uses its least capable correct variant. Keep heterogeneous
+//! instance lists together via the generic fallback instead of splitting
+//! draws for every material permutation.
+use kit.strata3d.core.material
+use kit.strata3d.core.texture
+up let MASKED:i64=0
+up let LAYERED:i64=1
+up let STANDARD:i64=2
+up let COATED:i64=3
+up let ADVANCED:i64=4
+up let UNLIT:i64=5
+
+// A large scalar-only slice needs no descriptor or per-instance key work.
+// Check orientation even for a bulk copy. An unknown transform stays two-sided.
+up fn plain(items:[]material.Instance,closed:*bool) -> bool {
+    loop i in 0..items.len {
+        let p=&items[i]; let s=&p.surface
+        if s.flags!=0 || s.maps!=0 || !(s.geometry_opacity>=s.alpha_cutoff) { return false }
+        if closed.* {
+            let x=p.x; let y=p.y; let z=p.z
+            let det=x[0]*(y[1]*z[2]-y[2]*z[1])-x[1]*(y[0]*z[2]-y[2]*z[0])+x[2]*(y[0]*z[1]-y[1]*z[0])
+            if !(det>0.0) { closed.*=false }
+        }
+    }
+    return true
+}
+up fn covered(s:*material.Surface,flags:u32,row:?*material.Layers,opaque:bool) -> i64 {
+    if (!opaque && (flags & texture.BASE)!=0) || !(s.geometry_opacity>=s.alpha_cutoff) { return MASKED }
+    // Parallax lives only in the general programs (F4): route flagged materials there.
+    if (s.flags & (material.SKY|material.OCEAN|material.PARALLAX))!=0 || (flags & (2048|texture.DETAIL))!=0 { return LAYERED }
+    if row==null {
+        if (s.flags & material.UNLIT)!=0 && flags==0 { return UNLIT }
+        return STANDARD
+    }
+    if row.extra[2]>0.0 || row.fuzz[3]>0.0 || row.film[3]<0.0 { return ADVANCED }
+    return COATED
+}
+up fn simple_coat(s:*material.Surface,r:*material.Layers) -> bool {
+    return r.coat[0]==1.0 && r.coat[1]==1.0 && r.coat[2]==1.0 &&
+        r.extra[1]==0.0 && r.coat_params[1]==0.0 && r.coat_normal[3]==0.0 && r.coat_tangent[3]==0.0 &&
+        s.specular_color[0]==1.0 && s.specular_color[1]==1.0 && s.specular_color[2]==1.0 && s.base_diffuse_roughness==0.0
+}
+up fn classify(s:*material.Surface,flags:u32,row:?*material.Layers) -> i64 {
+    return covered(s,flags,row,false)
+}
+up fn merge(a:i64,b:i64) -> i64 {
+    if a==b { return a }
+    if a==MASKED || b==MASKED { return MASKED }
+    if (a==COATED && b==ADVANCED) || (a==ADVANCED && b==COATED) { return ADVANCED }
+    return LAYERED
+}
+
+test "alpha, stack, film and heterogeneous draws remain correct" {
+    var s=material.Surface {}
+    var row=material.Layers {}
+    assert(classify(&s,0,null)==STANDARD)
+    assert(classify(&s,0,&row)==COATED)
+    row.extra[2]=1.0
+    assert(classify(&s,0,&row)==ADVANCED)
+    assert(classify(&s,2048,&row)==LAYERED)
+    assert(classify(&s,texture.BASE,&row)==MASKED)
+    assert(covered(&s,texture.BASE,&row,true)==ADVANCED)
+    s.geometry_opacity=0.0
+    assert(classify(&s,0,null)==MASKED)
+    assert(merge(ADVANCED,COATED)==ADVANCED && merge(STANDARD,COATED)==LAYERED)
+}
+
+up fn solid_seed(kind:i64) -> bool {
+    return kind==STANDARD || kind==UNLIT || kind==COATED || kind==ADVANCED
+}
+test "depth seeds require a uniformly opaque run" {
+    assert(solid_seed(STANDARD) && solid_seed(UNLIT) && solid_seed(COATED))
+    assert(!solid_seed(MASKED) && !solid_seed(LAYERED))
+    assert(!solid_seed(merge(STANDARD,MASKED)) && !solid_seed(merge(STANDARD,LAYERED)))
+}
+
+// Only homogeneous single-row cutouts can omit the stack evaluator.
+// Run 4 has already proved that every material is an opaque stack.
+up fn hybrid_special(kind:i64,specialist:i64,general:bool,adaptive:bool) -> i64 {
+    if general || adaptive {return -1}
+    if specialist==4 && kind==LAYERED {return 4}
+    if specialist==2 && kind==MASKED {return 10}
+    return -1
+}
+// First of each two-sided / backface-culled pair in pipelines.indexed.
+// The optical program also handles the exterior subset with no local lamps.
+up fn remap_pair(standard:bool,optical:bool,stack:bool,cutout:bool) -> i64 {
+    if standard {return 11}
+    if optical {return 13}
+    if stack {return 15}
+    if cutout {return 17}
+    return 5
+}
+test "indexed exterior, painted and alpha runs retain compatible programs" {
+    assert(hybrid_special(MASKED,2,false,false)==10)
+    assert(hybrid_special(MASKED,-1,false,false)<0 && hybrid_special(MASKED,2,true,false)<0)
+    assert(hybrid_special(LAYERED,4,false,false)==4 && hybrid_special(LAYERED,4,false,true)<0)
+    assert(remap_pair(false,true,false,false)==13 && remap_pair(false,false,true,false)==15)
+    assert(remap_pair(false,false,false,true)==17 && remap_pair(false,false,false,false)==5)
+}
+
+// Specialist 2 guarantees no layer row or environment geometry in this
+// run. Keep alpha testing and all optical lights, including contact/SSR.
+up fn forward_material(specialist:i64,coast:bool,capture:bool,diagnostic:bool) -> bool {
+    return specialist==2 && !coast && !capture && !diagnostic
+}
+test "ordinary forward draws never absorb mixed runs or mirror clipping" {
+    assert(forward_material(2,false,false,false))
+    assert(!forward_material(-1,false,false,false) && !forward_material(4,false,false,false))
+    assert(!forward_material(2,true,false,false) && !forward_material(2,false,true,false))
+    assert(!forward_material(2,false,false,true))
+}

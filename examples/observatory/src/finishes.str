@@ -1,0 +1,179 @@
+//! Sealed concrete, powder-coated sheet and oiled timber. One repeat
+//! per three metres. All material detail is baked before the first draw.
+use kit.strata3d.assets.texasset as asset
+use kit.strata3d.render.palette
+use kit.strata3d.core.texture
+use kit.strata3d.core.material
+use kit.math.linalg as v
+use std.mem
+use std.math as m
+
+up let PAVING=7420
+up let SHEET=7421
+up let TIMBER=7422
+up let ENAMEL=7423
+fn hash(x:i64,y:i64) -> f64 {
+    var h=(x as u32*%15731)^(y as u32*%789221)^0x31ab1
+    h=(h^(h>>16))*%0x7feb352d
+    h=(h^(h>>15))*%0x846ca68b
+    return ((h^(h>>16))>>8) as f64/16777216.0
+}
+fn smooth(x:f64) -> f64 {
+    let t=m.clamp_f64(x,0.0,1.0)
+    return t*t*(3.0-2.0*t)
+}
+fn grain(u:f64,w:f64,n:i64,h:i64) -> f64 {
+    let x=u*n as f64;let y=w*h as f64
+    let i=m.floor(x) as i64;let j=m.floor(y) as i64
+    let a=smooth(x-i as f64);let b=smooth(y-j as f64)
+    let x0=i&(n-1);let x1=(i+1)&(n-1)
+    let y0=j&(h-1);let y1=(j+1)&(h-1)
+    return (1.0-b)*((1.0-a)*hash(x0,y0)+a*hash(x1,y0))+b*((1.0-a)*hash(x0,y1)+a*hash(x1,y1))
+}
+fn seam(x:f64) -> f64 {return m.abs_f64(x-m.floor(x+0.5))}
+fn channel(f:f64) -> u8 {return (255.0*m.clamp_f64(f,0.0,1.0)+0.5) as u8}
+fn store(p:*texture.Pixels,i:i64,r:f64,g:f64,b:f64) {
+    p.rgba[4*i]=channel(r);p.rgba[4*i+1]=channel(g);p.rgba[4*i+2]=channel(b);p.rgba[4*i+3]=255
+}
+fn image(a:mem.Allocator,n:i64) -> texture.Pixels {
+    let data=mem.alloc_array[u8](a,n*n*4)
+    return texture.Pixels {width:n as u32,height:n as u32,rgba:data[0..n*n*4]}
+}
+fn bake(images:*palette.Images,id:i64,n:i64) {
+    var scratch=mem.Arena.pages(1048576);defer scratch.destroy()
+    var color=image(&scratch,n);var normal=image(&scratch,n);var orm=image(&scratch,n)
+    let height=mem.alloc_array[f64](&scratch,n*n)
+    loop y in 0..n {
+        loop x in 0..n {
+            let i=y*n+x
+            let u=(x as f64+0.5)/n as f64;let w=(y as f64+0.5)/n as f64
+            let fine=hash(x,y)-0.5
+            let broad=grain(u,w,4,4)-0.5
+            let dust=grain(u,w,32,32)-0.5
+            let speck=grain(u,w,128,128)-0.5
+            var shade=0.0;var cavity=0.0;var rough=0.0
+            if id==PAVING {
+                // Saw cuts, scuffed edges and exposed aggregate.
+                let joint=m.min_f64(seam(u+0.5),seam(w))
+                let cut=1.0-smooth((joint-0.0014)/0.0038)
+                let lip=1.0-smooth(joint/0.019)
+                let pore=smooth((speck+fine*0.48-0.24)*5.1)
+                cavity=cut*0.47+pore*0.21
+                height[i]=0.08*broad+0.045*dust+0.023*fine-0.082*cut-0.019*pore
+                shade=0.78+0.20*broad+0.10*dust+0.125*speck+0.14*fine+lip*0.061-cut*0.28-pore*0.16
+                rough=0.81+0.24*broad+0.13*speck+0.23*cut
+            } else if id==SHEET {
+                let a=seam(u*2.0+0.5)*0.5;let b=seam(w+0.25)
+                let join=1.0-smooth((m.min_f64(a,b)-0.0018)/0.004)
+                let dx=a-0.018;let dy=b-0.018
+                let socket=1.0-smooth((m.sqrt(dx*dx+dy*dy)-0.003)/0.002)
+                cavity=join*0.37+socket*0.42
+                shade=0.90+0.037*broad+0.024*dust+0.022*fine-0.43*join-0.33*socket
+                height[i]=0.004*fine+0.009*dust-0.17*join-0.076*socket
+                rough=0.76+0.12*broad+0.06*speck+0.15*join
+            } else {
+                let bend=u+0.015*grain(u,w,8,2)+0.008*broad
+                let fibre=grain(bend,w,128,8)
+                let lines=m.sin(bend*188.49556+4.0*fibre+2.0*dust)
+                let split=1.0-smooth(seam(u*12.0)*28.0)
+                shade=0.74+0.11*lines+0.21*(fibre-0.5)+0.18*broad+0.054*fine-0.19*split
+                rough=0.67+0.08*lines+0.18*split
+                height[i]=0.009*lines+0.016*fibre-0.04*split
+                cavity=split*0.23
+            }
+            let alb=if shade<0.0031308 {12.92*shade} else {1.055*m.pow_f64(shade,1.0/2.4)-0.055}
+            store(&color,i,alb,alb,alb)
+            store(&orm,i,1.0-cavity,rough,1.0)
+        }
+    }
+    loop y in 0..n {
+        loop x in 0..n {
+            let dx=height[y*n+(x+n-1)%n]-height[y*n+(x+1)%n]
+            let dy=height[((y+n-1)%n)*n+x]-height[((y+1)%n)*n+x]
+            let dir=v.vec3(dx,dy,0.35).normalize()
+            store(&normal,y*n+x,dir.x*0.5+0.5,dir.y*0.5+0.5,dir.z*0.5+0.5)
+        }
+    }
+    let sampler=asset.SamplerDesc {}
+    let linear=asset.ColorSpace.Linear
+    images.assets[0]=asset.make_embedded_rgba("finish", &color,asset.ColorSpace.Srgb,sampler)
+    images.assets[1]=asset.make_embedded_rgba("relief", &normal,linear,sampler)
+    images.assets[2]=asset.make_embedded_rgba("response", &orm,linear,sampler)
+}
+// Alpha carries the relative stone tint. A low-frequency warp breaks
+// the sediment lines, while sharper seams run through the same height field.
+fn strata(u:f64,w:f64) -> f64 {
+    let broad=grain(u,w,4,4)-0.5
+    let chips=grain(u,w,32,32)-0.5
+    let bend=w+broad*0.126+chips*0.014
+    let band=grain(u,bend,8,64)-0.5
+    let ridge=m.abs_f64(grain(u,bend,16,16)-0.5)
+    return 0.63*broad+0.34*band+0.32*chips+0.21*(grain(u,w,128,128)-0.5)-0.29*(1.0-smooth(ridge*16.0))
+}
+fn basalt(images:*palette.Images,a:mem.Allocator,rock:*texture.Pixels) {
+    let n=512
+    var scratch=mem.Arena.pages(1048576);defer scratch.destroy()
+    var normal=image(&scratch,n)
+    let h=mem.alloc_array[f64](&scratch,n*n)
+    loop y in 0..n {loop x in 0..n {
+        h[y*n+x]=strata(x as f64/n as f64,y as f64/n as f64)
+    }}
+    loop y in 0..n {loop x in 0..n {
+        let dx=h[y*n+(x+n-1)%n]-h[y*n+(x+1)%n]
+        let dy=h[((y+n-1)%n)*n+x]-h[((y+1)%n)*n+x]
+        let dir=v.vec3(dx,dy,0.49).normalize()
+        let i=y*n+x
+        store(&normal,i,dir.x*0.5+0.5,dir.y*0.5+0.5,dir.z*0.5+0.5)
+        normal.rgba[i*4+3]=channel(0.51+h[i]*0.63)
+    }}
+    var response=image(&scratch,128)
+    loop j in 0..128 {loop i in 0..128 {
+        let pigment=i as f64/127.0;let cover=j as f64/127.0
+        let dry=smooth((cover-0.04)*6.9);let herb=smooth((cover-0.36)*3.1)
+        store(&response,128*j+i,0.73+0.25*pigment,0.29+dry*(0.43+0.15*pigment+0.11*herb),0.0)
+    }}
+    let data=mem.alloc_array[asset.TextureAsset](a,3)
+    data[0]=asset.make_embedded_rgba("mineral",rock,asset.ColorSpace.Srgb,asset.SamplerDesc {})
+    data[1]=asset.make_embedded_rgba("stone",&normal,asset.ColorSpace.Linear,asset.SamplerDesc {})
+    data[2]=asset.make_embedded_rgba("weathering",&response,asset.ColorSpace.Linear,asset.SamplerDesc {})
+    images.*=palette.Images {assets:data[0..3],channels:asset.MaterialTextures {base_color:0,normal:1,orm:2}}
+}
+up type Set={rows:*palette.Images,count:i64=0}
+up fn Set.new(a:mem.Allocator) -> Set {return Set {rows:mem.alloc_array[palette.Images](a,4)}}
+up fn Set.destroy(s:*Set) {
+    loop i in 0..s.count {loop k in 0..s.rows[i].assets.len {s.rows[i].assets[k].destroy()}}
+}
+up fn Set.attach(s:*Set,target:*palette.Palette,a:mem.Allocator) -> bool {
+    loop i in 0..3 {
+        let data=mem.alloc_array[asset.TextureAsset](a,3)
+        s.rows[i]=palette.Images {assets:data[0..3],channels:asset.MaterialTextures {base_color:0,normal:1,orm:2}}
+        bake(&s.rows[i],PAVING+i,if i==0 {512} else {256})
+        s.count+=1
+    }
+    let finishes=[
+        material.Surface {base_color:[0.265,0.285,0.29],specular_roughness:0.89},
+        material.Surface {base_color:[0.61,0.63,0.595],specular_roughness:0.58,base_metalness:0.10},
+        material.Surface {base_color:[0.44,0.183,0.059],specular_roughness:0.57},
+        material.Surface {base_color:[0.019,0.162,0.191],specular_roughness:0.51,base_metalness:0.32}]
+    loop i in 0..4 {
+        let j=if i==3 {1} else {i}
+        if !target.add(palette.Definition {id:(PAVING+i) as u64,textures:(PAVING+j) as u64,
+            base:finishes[i],images:&s.rows[j]}) {return false}
+    }
+    return true
+}
+up fn Set.cliff(s:*Set,target:*palette.Palette,a:mem.Allocator,rock:*texture.Pixels,surface:material.Surface) -> bool {
+    if s.count!=3 {return false}
+    basalt(&s.rows[3],a,rock)
+    s.count+=1
+    var mat=surface
+    mat.specular_roughness=1.0
+    mat.flags=mat.flags|material.WORLD_DETAIL|material.WORLD_PAINT
+    return target.add(palette.Definition {id:7303,base:mat,textures:803,images:&s.rows[3]})
+}
+test "repeating finishes have no height seam" {
+    let v0=strata(0.125,0.0625)
+    assert(m.abs_f64(strata(1.125,0.0625)-v0)<0.000001)
+    assert(m.abs_f64(strata(0.125,1.0625)-v0)<0.000001)
+    assert(channel(0.5)==128 && channel(1.2)==255 && channel(-0.1)==0)
+}

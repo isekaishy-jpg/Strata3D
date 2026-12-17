@@ -4,12 +4,18 @@ use kit.strata3d.render.host
 use kit.strata3d.render.render
 use kit.strata3d.gpu.display
 use game
+use pilots
+use menu
 use std.io
 use std.mem
 
 up fn main() -> i64 {
     var sky = game.Skytrail {}
     defer sky.free()
+    var name = pilots.Name {}
+    _ = name.append(65)
+    assert(sky.desk.book.add(name))
+    sky.desk.home()
     var h = host.Host { game: &sky, config: run.WindowConfig { visible: false, width: 800, height: 450 } }
     let app = run.App.new(&mem.heap) catch { return 1 }
     defer app.free()
@@ -21,6 +27,15 @@ up fn main() -> i64 {
     assert(h.renderer.hwnd != null)
     assert(h.renderer.select(render.Backend.Vulkan))
     loop i in 0..24 {
+        if i==1 || i==3 {
+            h.event(&cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.ENTER,0,false) })
+        }
+        if i==2 { assert(sky.desk.pages.id==menu.RACER) }
+        if i==4 { assert(sky.desk.pages.id==menu.COURSE) }
+        if i==4 || i==5 {
+            h.event(&cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(run.ESCAPE,0,false) })
+            assert(!cx.exit)
+        }
         if i == 6 { h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.KeyDown(run.F1,0,false) }) }
         if i == 8 {
             h.event(&cx, run.Event { window:h.id, mods:0, kind:run.EventKind.MouseDown(run.MouseButton.Left,522,107) })

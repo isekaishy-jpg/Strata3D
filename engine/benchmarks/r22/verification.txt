@@ -1,0 +1,262 @@
+Strata 1.7.0 / GTX 1070 / VK_LAYER_KHRONOS_validation / VK_LAYER_VALIDATE_SYNC=1
+renderer-check.ps1 -EngineOnly -Experiments -Endurance
+Validated 61 embedded modules and 15 material interfaces
+Completed checks (70)
+openpbr_bsdf openpbr_compiled openpbr_core openpbr_deep openpbr_io openpbr_layers openpbr_paint native scene-tests grazing core-colour core-texture core-transparent core-emitters core-shadow environment-weather water-waves effects-particles gpu-framegraph gpu-budget materials-openpbr_adapter gpu scene_lab-build scene_lab effects_lab-build effects_lab optics_lab-build optics_lab reprojection compute-spirv compute-probe effects-present terrain-build terrain openpbr weather pressure rigs regress deep fallback endurance projections cascade contact penumbra filtered instances-pair-views-compute msaa4 scale75 instances-pair-1 coverage visibility compute dense-proxy instances-jobs instances-taa instances100k instances-edit reference interleaved texture4 advanced anisotropic denoise denoise-forward gi-only sectors adaptive guarded
+
+openpbr_bsdf
+6 test(s) passed.
+6 test(s) passed.
+
+openpbr_compiled
+4 test(s) passed.
+4 test(s) passed.
+
+openpbr_core
+4 test(s) passed.
+4 test(s) passed.
+
+openpbr_deep
+2 test(s) passed.
+2 test(s) passed.
+
+openpbr_io
+3 test(s) passed.
+3 test(s) passed.
+
+openpbr_layers
+3 test(s) passed.
+3 test(s) passed.
+
+openpbr_paint
+2 test(s) passed.
+2 test(s) passed.
+
+native
+1 test(s) passed (1 cached).
+2 test(s) passed (2 cached).
+1 test(s) passed (1 cached).
+4 test(s) passed (4 cached).
+1 test(s) passed (1 cached).
+1 test(s) passed (1 cached).
+1 test(s) passed (1 cached).
+2 test(s) passed (2 cached).
+1 test(s) passed (1 cached).
+1 test(s) passed (1 cached).
+4 test(s) passed (4 cached).
+2 test(s) passed (2 cached).
+1 test(s) passed (1 cached).
+1 test(s) passed (1 cached).
+1 test(s) passed (1 cached).
+1 test(s) passed (1 cached).
+1 test(s) passed (1 cached).
+2 test(s) passed (2 cached).
+1 test(s) passed (1 cached).
+2 test(s) passed (2 cached).
+14 test(s) passed.
+48 test(s) passed (48 cached).
+1 test(s) passed.
+2 test(s) passed (2 cached).
+9 test(s) passed (9 cached).
+10 test(s) passed.
+36 test(s) passed (36 cached).
+4 test(s) passed (4 cached).
+4 test(s) passed.
+2 test(s) passed (2 cached).
+2 test(s) passed (2 cached).
+2 test(s) passed (2 cached).
+2 test(s) passed (2 cached).
+9 test(s) passed (9 cached).
+4 test(s) passed (4 cached).
+8 test(s) passed (8 cached).
+
+scene-tests
+4 test(s) passed.
+4 test(s) passed.
+
+grazing
+grazing case=0 response=0.767266884994085 mirror_error=0
+grazing case=1 response=0.859977248901579 mirror_error=0
+grazing case=2 response=0.745706244990174 mirror_error=0
+grazing case=3 response=0.762247859735363 mirror_error=0
+test angled white furnace, sparse inheritance and mirrored tangent [release] ... ok
+1 test(s) passed.
+grazing case=0 response=0.767266884994085 mirror_error=0
+grazing case=1 response=0.859977248901579 mirror_error=0
+grazing case=2 response=0.745706244990174 mirror_error=0
+grazing case=3 response=0.762247859735363 mirror_error=0
+test angled white furnace, sparse inheritance and mirrored tangent [debug] ... ok
+1 test(s) passed.
+
+core-colour
+1 test(s) passed.
+1 test(s) passed.
+
+core-texture
+1 test(s) passed.
+1 test(s) passed.
+
+core-transparent
+1 test(s) passed.
+1 test(s) passed.
+
+core-emitters
+2 test(s) passed.
+2 test(s) passed.
+
+core-shadow
+4 test(s) passed.
+4 test(s) passed.
+
+environment-weather
+2 test(s) passed.
+2 test(s) passed.
+
+water-waves
+2 test(s) passed.
+2 test(s) passed.
+
+effects-particles
+1 test(s) passed.
+1 test(s) passed.
+
+gpu-framegraph
+4 test(s) passed.
+4 test(s) passed.
+
+gpu-budget
+1 test(s) passed.
+1 test(s) passed.
+
+materials-openpbr_adapter
+1 test(s) passed.
+1 test(s) passed.
+
+gpu
+frame 0 / 1024 upload bytes / 5 batches
+frame 1 / 0 upload bytes / 5 batches
+frame 2 / 20 upload bytes / 5 batches
+frame 3 / 1024 upload bytes / 5 batches
+UI filtering at 100% matches software
+UI filtering at 125% matches software
+UI filtering at 150% matches software
+UI filtering at 200% matches software
+Slug pass 0 / 84 AA pixels / 0 outside tolerance
+Slug pass 1 / 329 AA pixels / 0 outside tolerance
+Slug pass 2 / 345 AA pixels / 0 outside tolerance
+Slug pass 3 / 357 AA pixels / 0 outside tolerance
+World outline depth and atlas reuse passed
+UI texture, opacity, clip, upload and generation checks passed
+
+scene_lab
+Pipeline us parallel=151847 serial=143544
+IDLE instance=0 material=0 pose=0 calls=0
+caster 0 red=1008281 rejected=0 shadow=0
+caster 1 red=1008281 rejected=0 shadow=0
+caster 2 red=985793 rejected=0 shadow=440
+caster 3 red=566281 rejected=1 shadow=880
+SCENE_OK 18 frames HDR, motion, depth, alpha and color matched, resize, history isolation, device rebake passed
+
+effects_lab
+Layers sorted=3212392554 3212392554 weighted=3211738228 3211738228
+SWITCH_OK independent sky and ocean
+HUD_OK 1024 pixels, colour=3529418
+EFFECTS_OK peak=7949 dropped=313
+
+optics_lab
+TIES 12189696 47616 receiver=12189696 behind=12189696 glass=8793135
+ATLAS partial=45 forced pixels=6291456 changed=28
+OPTICS_OK
+
+reprojection
+Wires=true width=48 spatial=68350 reprojection=75926 sharp=70477 peak=644080 ppm
+Wires=false width=32 spatial=55220 reprojection=64038 sharp=56579 peak=495892 ppm
+
+compute-probe
+OCEAN 32768 samples max position=58033 nm, normal=14027 ppb crest=483 mm
+SIM alive=7021 max error=866 ppb CPU tick=329 us synchronous dispatch average=252 us
+
+effects-present
+PRESENT_OK high frames=144 requested=960x540
+
+terrain
+TERRAIN_SMOKE_OK frames=30 sim_ticks=120 world_rev=3
+
+openpbr
+Mirror splits, SDF and mesh masks, 512 parallel bounds and reordered IDs passed
+Four finish arrays, six projections, vertex and texture strokes, undo, redo, persistence passed
+Mixed legacy and layered instances, swapped selectors and stale keys passed
+Window paint, undo, redo, save, reload, temporal and AO toggles, resize and teardown passed
+Environment, probe, camera and object motion, TAA reset and resize passed
+OPENPBR_SMOKE_OK: panel_aff=217 seam_pairs=41 lod_matched=462 gpu_ok=true
+White furnace 0 reflectance 0.946357675845649
+White furnace 1 reflectance 0.945518178706783
+White furnace 2 reflectance 0.946258529019701
+White furnace 3 reflectance 0.943430658408729
+White furnace 4 reflectance 0.94079849251003
+White furnace 5 reflectance 0.936990880433213
+Linear parity: 16 cases x 9 samples x RGB, worst abs=0.0210265244602184 relative(>=0.02)=0.000943334141659576
+OPENPBR_COMPARE_OK: lit_px=26645 mean=0.00131982585666223 median=0 p95=0.00392156862745098 interior_max=0.0808376387795304@(217,89) edge_max=0.372422745427787@(175,42) lin_hdr_err=0.000449754960141656 model_err=0 orm_swap_detected=true
+OPENPBR_GALLERY_OK: wrote 12 PNGs to build/openpbr/gallery/
+=== Strata3D OpenPBR (all) PASSED ===
+
+weather
+WEATHER_OK 54 fixed + 72 flying, published=214
+
+pressure
+DRAIN 0 bytes=50333344 evictions=23 views=0
+DRAIN 1 bytes=50333344 evictions=47 views=0
+DRAIN 2 bytes=50333344 evictions=71 views=0
+
+rigs
+RIGS_OK captures=36 faces_pending=1
+
+regress
+study matches study
+far-control matches study
+far-sky matches study
+far-water matches study
+dry matches dry
+dry-on matches dry
+dry-off matches dry
+dry-seeded-on matches dry
+dry-seeded-off matches dry
+dry-kept-off matches dry-kept-off
+dry-kept-on matches dry-kept-off
+dry-kept-seeded matches dry-kept-off
+instances-pair-color-reference matches instances-pair-color-reference
+instances-pair-color matches instances-pair-color-reference
+instances-pair-color-index matches instances-pair-color-reference
+instances-pair-color-compute matches instances-pair-color-reference
+buffers matches buffers
+buffers matches buffers
+
+deep
+lookup checkpoint=10000 ns_per_hit=26
+churn 10000 evicted=10000 textures=5 sets=3 heap=1364928 payload=340 resident=62982496
+
+fallback
+Two cascades, six cube faces, partial updates and forced shadow redraws match
+OPENPBR_SMOKE_OK: panel_aff=217 seam_pairs=41 lod_matched=462 gpu_ok=true
+
+endurance
+SOAK frames=4096 bytes=62401680 samplers=1 allocations=841
+SOAK frames=4096 bytes=62401680 samplers=1 allocations=841
+
+layers --both --no-cache
+2 test(s) passed.
+2 test(s) passed.
+
+checks-final --both --no-cache
+48 test(s) passed.
+48 test(s) passed.
+
+pcache --both --no-cache
+test truncated, damaged and foreign pipeline blobs are rejected [release] ... ok
+1 test(s) passed.
+test truncated, damaged and foreign pipeline blobs are rejected [debug] ... ok
+1 test(s) passed.
+SHA256 report22/Study.exe 706688a30f81b2eb48093f549ae800a54e3a51fdfdd3f2ed0d0c83aef4d45bd7
+SHA256 validation/effects_lab.exe 784fa6f9158f76f6d1ceeb1a4a1507f3a75d8fb057a6b0d9a37828df747ac118
+SHA256 ../openpbr/OpenPbrStudy.exe dd1e9f3b9eb49badc4cb5532407dbb49d30689cb01e4c731d7e9ebaead4b2ba8
+SHA256 validation/TerrainLab.exe ef3250b73caf7bba4e8a4833f76e88e50a2d3e3be329e41834f5683621b480f5

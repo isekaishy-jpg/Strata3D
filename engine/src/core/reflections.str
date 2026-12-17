@@ -1,0 +1,18 @@
+//! Independent cube and planar storage. Slots are assigned to owners
+//! until released. A view binds up to two local boxes and one plane.
+up let COUNT:i64=8
+up let HEADER:u64=36960
+// Rows 152..160 hold the sky irradiance as SH2 (F2 stage A).
+up let CLIMATE:u64=164*16
+up let TAIL:u64=CLIMATE+261*16
+up type Binding={first:i64=0,second:i64= -1,plane:i64=1}
+up fn valid(index:i64) -> bool {return index>=0 && index<COUNT}
+up fn supported(side:u32,plane:bool) -> bool {
+    return if plane {side==128 || side==256 || side==512} else {side==16 || side==64 || side==128}
+}
+up fn pixels(side:u32) -> u64 {return 8*side as u64*side as u64}
+up fn sharp(side:u32) -> u64 {return if side>16 {8*(pixels(side)-2048)} else {0 as u64}}
+up fn bytes(side:u32,plane:bool) -> u64 {
+    if !supported(side,plane) {return 0}
+    return if plane {64+pixels(side)} else {HEADER+6*pixels(side)+sharp(side)}
+}

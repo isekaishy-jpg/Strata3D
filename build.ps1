@@ -30,7 +30,11 @@ $profileDir = if ($DebugBuild) { "debug" } else { "release" }
 $dbg = @(); if ($DebugBuild) { $dbg = @("--debug") }
 
 function Invoke-Strata([string[]]$cmd) {
-    & $compiler @cmd
+    # The compiler reports progress on stderr. When the caller redirects output (renderer-check.ps1
+    # does), Windows PowerShell turns each stderr line into an error, which "Stop" would make fatal.
+    # Failure is decided by the exit code below.
+    $previous = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try { & $compiler @cmd } finally { $ErrorActionPreference = $previous }
     if ($LASTEXITCODE -ne 0) { throw "strata $($cmd -join ' ') exited with code $LASTEXITCODE." }
 }
 function Publish-Engine {

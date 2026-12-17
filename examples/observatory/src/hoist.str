@@ -1,0 +1,89 @@
+//! Wire ropes and a flexible power conduit on the dock elevator.
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.mesh.spline
+use kit.strata3d.assets.world
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.render.scene
+use kit.strata3d.render.render
+use kit.strata3d.render.animation
+use kit.strata3d.gpu.deformation as def
+use kit.anim.skin
+use kit.math.linalg as v
+use std.mem
+use std.math as m
+
+up fn floor(time:f64) -> f64 {return 4.78-3.03*m.cos(time*0.55)}
+let ASSET:u32=104
+let UPPER=10.52
+let LOWER=2.11
+up type Lines={
+    mesh:geometry.Mesh, track:animation.Track, id:i64= -1,
+    bones:[3]v.Mat4=[v.Mat4.identity();3],weights:[1]f64=[0.0],
+}
+up fn Lines.new() -> Lines {
+    return Lines {mesh:geometry.Mesh.new(),track:animation.Track.new()}
+}
+up fn Lines.destroy(l:*Lines) {l.mesh.destroy();l.track.destroy()}
+up fn Lines.build(l:*Lines,r:*render.Renderer,w:*world.World,data:*scene.Library,high:bool) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let reload=l.id>=0
+    if reload {l.mesh.vertices.len=0;l.mesh.indices.len=0}
+    let sides=if high {16} else {9}
+    let rings=if high {65} else {33}
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let count=3*rings*(sides+1)
+    let src=mem.alloc_array[skin.SkinVertex](&arena,count)
+    let delta=mem.alloc_array[skin.MorphDelta](&arena,count)
+    loop rope in 0..3 {
+        let x=if rope==0 {2.42} else if rope==1 {5.78} else {5.54}
+        let z=if rope==2 {-4.28} else {-4.66}
+        var path=[v.Vec3 {};65];var profile=[v.Vec2 {};16]
+        loop k in 0..rings {
+            let t=k as f64/(rings-1) as f64
+            path[k]=v.vec3(x,LOWER+t*(UPPER-LOWER),z)
+        }
+        loop k in 0..sides {
+            let angle=k as f64*6.28318530718/sides as f64
+            let radius=if rope==2 {0.044} else {0.029}
+            profile[k]=v.vec2(radius*m.cos(angle),radius*m.sin(angle))
+        }
+        let offset=l.mesh.vertices.len
+        spline.sweep_profile(&l.mesh,path[0..rings],profile[0..sides],false,false)
+        if l.mesh.vertices.len-offset!=rings*(sides+1) {return false}
+        loop i in offset..l.mesh.vertices.len {
+            let a=l.mesh.vertices.ptr[i]
+            let t=((i-offset)/(sides+1)) as f64/(rings-1) as f64
+            let bow=if rope==2 && t>0.0 && t<1.0 {m.sin(t*3.141592653589793)} else {0.0}
+            let n=v.vec3(a.normal[0] as f64,a.normal[1] as f64,a.normal[2] as f64)
+            let tan=v.vec3(a.tangent[0] as f64,a.tangent[1] as f64,a.tangent[2] as f64)
+            src[i]=skin.SkinVertex {pos:a.point(),normal:n,tangent:tan,tangent_sign:a.tangent[3] as f64,
+                joints:[0,1,2,0],weights:[((1.0-t)*(1.0-bow)) as f32,(t*(1.0-bow)) as f32,bow as f32,0.0]}
+            let dx=if rope==2 {m.cos(t*3.14159265359)*3.14159265359/(UPPER-LOWER)} else {0.0}
+            delta[i]=skin.MorphDelta {pos:v.vec3(-bow,0.0,0.0),normal:v.vec3(0.0,dx*n.x,0.0)}
+        }
+    }
+    let slot=def.create(g,&l.mesh,src[0..count],delta[0..count],3,false)
+    if slot==null {return false}
+    l.id=slot
+    if reload {return data.animate(r,ASSET,0,l.id)}
+    let metal=material.Surface {base_color:[0.078,0.093,0.109],base_metalness:0.67,specular_roughness:0.34}
+    if !data.add(ASSET,0,&l.mesh,metal) || !data.animate(r,ASSET,0,l.id) {return false}
+    let entity=w.spawn("Lift lines")
+    var box=meshopt.compute_bounds(&l.mesh)
+    box.lo=box.lo.sub(v.vec3(0.9,0.1,0.2));box.hi=box.hi.add(v.vec3(0.1,0.1,0.2))
+    box.center=box.hi.add(box.lo).scale(0.5);box.extents=box.hi.sub(box.lo).scale(0.5)
+    box.sphere.center=box.center;box.sphere.radius=box.extents.length()
+    return w.set_mesh(entity,world.MeshComponent {refs:world.References {instance:7310,region:1,rig:1},asset_id:ASSET,local_bounds:box})
+}
+up fn Lines.sample(l:*Lines,time:f64) -> def.Sample {
+    let dy=floor(time)-1.75
+    // An affine vertical compression on every joint preserves the
+    // longitudinal normal correction when the conduit shortens.
+    let scale=1.0-dy/(UPPER-LOWER)
+    loop j in 0..3 {l.bones[j].m[5]=scale;l.bones[j].m[7]=UPPER*(1.0-scale)}
+    l.bones[2].m[11]=0.071*m.sin(1.9*time)
+    l.weights[0]=0.22+0.065*dy
+    return def.Sample {palette:l.bones[0..3],weights:l.weights[0..1]}
+}

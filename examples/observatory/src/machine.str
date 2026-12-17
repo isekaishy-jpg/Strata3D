@@ -1,0 +1,179 @@
+//! Field inspector housing, servo assemblies and optical meter.
+//! Four independent material ranges share the same eight-joint pose.
+use inspector
+use kit.anim.skin
+use kit.math.linalg as v
+use kit.strata3d.mesh.model
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.assets.world
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.gpu.deformation as def
+use kit.strata3d.render.animation
+use kit.strata3d.render.scene
+use kit.strata3d.render.render
+use std.mem
+use std.vec
+use std.math as m
+
+fn p(x:f64,y:f64,z:f64) -> v.Vec3 {return v.vec3(x,y,z)}
+fn finish(i:i64) -> material.Surface {
+    var s=material.Surface {base_color:[0.036,0.055,0.072],base_metalness:0.62,specular_roughness:0.37}
+    if i==1 {s.base_color=[0.96,0.34,0.018];s.base_metalness=0.16}
+    if i==2 {s.base_color=[0.66,0.69,0.62];s.base_metalness=0.48}
+    if i==3 {s.base_color=[0.12,0.52,0.61];s.emission_color=[0.38,0.94,1.0];s.emission_luminance=3.5}
+    return s
+}
+fn beam(mesh:*geometry.Mesh,a:v.Vec3,b:v.Vec3,r:f64,n:i64) {
+    model.drum(mesh,a.lerp(b,0.5),b.sub(a),r,b.sub(a).length()*0.5,n)
+}
+type Part={
+    mesh:geometry.Mesh, ends:[8]i64=[0;8],slot:i64= -1,history:animation.Track,
+}
+fn Part.build(a:*Part,colour:i64,n:i64) {
+    let mesh=&a.mesh;let up_axis=p(0.0,1.0,0.0);let ax=p(1.0,0.0,0.0);let front=p(0.0,0.0,1.0)
+    if colour==0 {
+        model.block(mesh,p(0.0,1.011,0.0),p(0.284,0.134,0.207),0.036)
+        model.drum(mesh,p(0.0,1.19,0.0),up_axis,0.19,0.072,n)
+        loop k in 0..5 {model.block(mesh,p(0.0,1.0+k as f64*0.034,-0.232),p(0.147,0.011,0.019),0.003)}
+    }
+    if colour==1 {model.block(mesh,p(0.0,1.093,0.0),p(0.318,0.086,0.222),0.032)}
+    if colour==2 {model.block(mesh,p(0.0,0.962,0.2),p(0.116,0.065,0.023),0.016)}
+    if colour==3 {model.block(mesh,p(0.0,0.969,0.221),p(0.073,0.019,0.006),0.004)}
+    a.ends[0]=mesh.vertices.len
+    loop side in 0..2 {
+        let sign=if side==0 {-1.0} else {1.0}
+        let x=0.22*sign
+        let hip=p(x,0.93,0.0);let knee=p(x,0.50,0.15);let ankle=p(x,0.09,0.0)
+        if colour==0 {
+            model.drum(mesh,hip,ax,0.118,0.13,n)
+            beam(mesh,hip,knee,0.077,n)
+        }
+        if colour==1 {
+            beam(mesh,hip.lerp(knee,0.18),hip.lerp(knee,0.69),0.113,n)
+            model.drum(mesh,hip.add(p(0.13*sign,0.0,0.0)),ax,0.07,0.018,n)
+        }
+        if colour==2 {model.drum(mesh,hip.add(p(0.151*sign,0.0,0.0)),ax,0.042,0.012,6)}
+        a.ends[1+side*3]=mesh.vertices.len
+        if colour==0 {
+            model.drum(mesh,knee,ax,0.114,0.135,n)
+            beam(mesh,knee,ankle,0.076,n)
+        }
+        if colour==1 {
+            model.drum(mesh,knee,ax,0.086,0.152,n)
+            beam(mesh,knee.lerp(ankle,0.2),knee.lerp(ankle,0.55),0.092,n)
+        }
+        if colour==2 {
+            beam(mesh,knee.lerp(ankle,0.48),ankle,0.079,n)
+            model.drum(mesh,knee,ax,0.041,0.163,6)
+        }
+        a.ends[2+side*3]=mesh.vertices.len
+        if colour==0 {
+            model.block(mesh,p(x,0.042,0.052),p(0.131,0.042,0.213),0.021)
+            model.drum(mesh,ankle,ax,0.082,0.118,n)
+        }
+        if colour==1 {model.block(mesh,p(x,0.092,0.131),p(0.126,0.052,0.126),0.029)}
+        a.ends[3+side*3]=mesh.vertices.len
+    }
+    if colour==0 {
+        model.block(mesh,p(0.0,1.397,0.022),p(0.355,0.16,0.23),0.074)
+        model.drum(mesh,p(0.0,1.41,0.278),front,0.11,0.069,n*2)
+        beam(mesh,p(-0.27,1.54,-0.12),p(-0.27,1.916,-0.12),0.013,n)
+    }
+    if colour==1 {
+        model.block(mesh,p(0.0,1.529,0.021),p(0.367,0.065,0.249),0.045)
+        model.drum(mesh,p(-0.27,1.89,-0.12),up_axis,0.026,0.046,n)
+        loop i in 0..2 {model.drum(mesh,p((i as f64-0.5)*0.692,1.386,0.0),ax,0.102,0.038,n)}
+    }
+    if colour==2 {
+        model.drum(mesh,p(0.0,1.41,0.282),front,0.126,0.03,n*2)
+        model.drum(mesh,p(0.0,1.388,0.0),ax,0.058,0.395,n)
+    }
+    if colour==3 {
+        model.drum(mesh,p(0.0,1.41,0.345),front,0.088,0.014,n*2)
+        loop k in 0..2 {model.block(mesh,p((k as f64-0.5)*0.442,1.405,0.251),p(0.044,0.017,0.01),0.006)}
+    }
+    a.ends[7]=mesh.vertices.len
+}
+up type Body={
+    parts:vec.Vec[Part], root:world.Entity=world.INVALID_ENTITY, lamp:world.Entity=world.INVALID_ENTITY,
+    matrices:[8]v.Mat4=[v.Mat4.identity();8],zero:[1]f64=[0.0],asset:u32,
+}
+up fn Body.new(asset:u32,high:bool) -> Body {
+    var b=Body {parts:vec.Vec.new[Part](&mem.heap),asset:asset}
+    loop i in 0..4 {
+        var a=Part {mesh:geometry.Mesh.new(),history:animation.Track.new()}
+        a.build(i,if high {20} else {10})
+        b.parts.push(a)
+    }
+    return b
+}
+up fn Body.destroy(b:*Body) {
+    loop i in 0..4 {b.parts.ptr[i].mesh.destroy();b.parts.ptr[i].history.destroy()}
+    b.parts.free()
+}
+up fn Body.install(b:*Body,r:*render.Renderer,w:*world.World,data:*scene.Library,lit:bool) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let reload=b.root.generation!=0
+    if !reload {b.root=w.spawn("Inspector")}
+    if lit && !reload {
+        b.lamp=w.spawn("Inspection light")
+        if !w.set_light(b.lamp,world.LightComponent {color:p(0.4,0.82,1.0),intensity:1.5,radius:2.4}) {return false}
+    }
+    var temp=mem.Arena.new(&mem.heap);defer temp.destroy()
+    loop i in 0..4 {
+        let a=&b.parts.ptr[i];let n=a.mesh.vertices.len
+        let src=mem.alloc_array[skin.SkinVertex](&temp,n)
+        var joint=0
+        loop k in 0..n {
+            loop a.ends[joint]<=k {joint+=1}
+            let x=a.mesh.vertices.ptr[k]
+            src[k]=skin.SkinVertex {pos:x.point(),normal:p(x.normal[0] as f64,x.normal[1] as f64,x.normal[2] as f64),
+                tangent:p(x.tangent[0] as f64,x.tangent[1] as f64,x.tangent[2] as f64),joints:[joint as u16,0,0,0]}
+        }
+        let empty=[skin.MorphDelta {}]
+        let slot=def.create(g,&a.mesh,src[0..n],empty[0..0],8,false)
+        if slot==null {return false}
+        a.slot=slot
+        if reload {
+            if !data.animate(r,b.asset,i as i32,slot) {return false}
+            continue
+        }
+        if !data.add(b.asset,i as i32,&a.mesh,finish(i)) || !data.animate(r,b.asset,i as i32,slot) {return false}
+        let entity=w.spawn("Servo assembly")
+        var box=meshopt.compute_bounds(&a.mesh)
+        box.center=p(0.0,1.0,0.0);box.extents=p(1.0,1.2,1.2)
+        box.lo=box.center.sub(box.extents);box.hi=box.center.add(box.extents)
+        box.sphere.center=box.center;box.sphere.radius=box.extents.length()
+        if !w.set_parent(entity,b.root) || !w.set_mesh(entity,world.MeshComponent {refs:world.References {
+            instance:b.asset as u64*256+i as u64,region:1,rig:b.asset as u64},asset_id:b.asset,part_index:i as i32,local_bounds:box}) {return false}
+    }
+    return true
+}
+up fn Body.sync(b:*Body,w:*world.World,agent:*inspector.Agent) -> bool {
+    let a=&agent.walker
+    let q=a.yaw*0.5
+    if !w.set_transform(b.root,world.Transform {position:a.body.feet(),rotation:[0.0,m.sin(q),0.0,m.cos(q)]}) {return false}
+    if b.lamp.generation!=0 && !w.set_position(b.lamp,agent.lamp) {return false}
+    return a.pose.compute_skin_palette(a.gait.rigging,v.Mat4.identity(),b.matrices[0..8])==8
+}
+fn Body.pose(b:*Body) -> def.Sample {return def.Sample {palette:b.matrices[0..8],weights:b.zero[0..0]}}
+up fn Body.stage(b:*Body,r:*render.Renderer,serial:u64,cut:bool) -> bool {
+    loop i in 0..4 {
+        let a=&b.parts.ptr[i]
+        if !a.history.stage(r,a.slot,serial,cut,b.pose()) {return false}
+    }
+    return true
+}
+up fn Body.commit(b:*Body,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    loop i in 0..4 {
+        let a=&b.parts.ptr[i]
+        var visible=false
+        loop j in 0..g.visible.len {if g.visible.ptr[j].id==a.slot {visible=true;break}}
+        if !a.history.commit(r,b.pose(),visible) {return false}
+    }
+    return true
+}

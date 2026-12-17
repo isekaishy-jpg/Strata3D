@@ -1,0 +1,164 @@
+//! Optional view-local participating media. Source banks and the
+//! integrated transfer live in the light allocation and share its fence.
+//! The saved camera and write bank change only after queue submission.
+use kit.strata3d.core.media
+use kit.strata3d.core.material
+use kit.strata3d.gpu.visibility
+use kit.strata3d.gpu.timing
+use kit.procgen.noise
+use kit.math.linalg as v
+use kit.vk.api as vk
+use kit.strata3d.gpu.barriers
+use std.hash
+use std.math as m
+use std.mem
+
+up let PREFIX:u64=66560
+up type Shape={x:u32=0,y:u32=0,z:u32=0,cells:u64=0,bytes:u64=0,cx:u32=0,cy:u32=0}
+up let MAX_CELLS:u64=1572864
+up let MAX_CLOUD:i64=2097152
+fn grid(w:u32,h:u32,tx:i64,ty:i64,slices:i64,clouds:bool,ct:i64) -> Shape {
+    let x=(w as i64+tx-1)/tx
+    let y=(h as i64+ty-1)/ty
+    let cells=(x*y*slices) as u64
+    let cx=if clouds {(w as i64+ct-1)/ct} else {0}
+    let cy=if clouds {(h as i64+ct-1)/ct} else {0}
+    return Shape {x:x as u32,y:y as u32,z:slices as u32,cells:cells,bytes:PREFIX+48*cells+16*(cx*cy) as u64,cx:cx as u32,cy:cy as u32}
+}
+// The settings' grid, coarsened until it fits the cell caps and `limit` bytes (0: no limit; F6).
+// Screen tiles grow first (to 32 px), then depth slices drop (to 32), then the cloud tile grows (to
+// 8); the shaders read the grid from row 0, so any shape is valid. Empty when even the coarsest
+// grid does not fit.
+up fn fit(s:*media.Settings,w:u32,h:u32,limit:u64) -> Shape {
+    if !s.enabled || !s.valid() || w==0 || h==0 {return Shape {}}
+    var tx=s.tile_x;var ty=s.tile_y;var slices=s.slices;var ct=s.cloud_tile
+    loop step in 0..64 {
+        let n=grid(w,h,tx,ty,slices,s.clouds,ct)
+        let cloud_cells=(n.cx as i64)*(n.cy as i64)
+        if cloud_cells<=MAX_CLOUD && n.cells<=MAX_CELLS && (limit==0 || n.bytes<=limit) {return n}
+        if cloud_cells>MAX_CLOUD {if ct<8 {ct+=1} else {return Shape {}}} else if tx<32 || ty<32 {tx=m.min_i64(32,m.max_i64(tx+1,tx*5/4));ty=m.min_i64(32,m.max_i64(ty+1,ty*5/4))} else if slices>32 {slices=m.max_i64(32,slices*3/4)} else if s.clouds && ct<8 {ct+=1} else {return Shape {}}
+    }
+    return Shape {}
+}
+up fn shape(s:*media.Settings,w:u32,h:u32) -> Shape {return fit(s,w,h,0)}
+test "volume fit keeps a grid that fits and coarsens one that does not" {
+    let high=media.Settings {enabled:true,far:15000.0,tile_x:12,tile_y:12,slices:96,clouds:true,cloud_tile:3}
+    let a=fit(&high,1920,1080,0)
+    assert(a.x==160 && a.y==90 && a.z==96 && a.cx==640)
+    let b=fit(&high,1920,1080,a.bytes)
+    assert(b.x==a.x && b.z==a.z)
+    // 4K at High passes the cell cap: coarser, not empty (it used to vanish).
+    let c=fit(&high,3840,2160,0)
+    assert(c.cells>0 && c.cells<=MAX_CELLS && c.x<320)
+    let d=fit(&high,3840,2160,32*1048576)
+    assert(d.cells>0 && d.bytes<=32*1048576)
+    assert(fit(&high,1920,1080,PREFIX).cells==0)
+}
+up type Snapshot={
+    camera:material.Camera=material.Camera {},stamp:u64=0,seconds:f32=0.0,valid:bool=false,bank:u32=0,
+}
+up type State={
+    capacity:u64=0,first:u64=0,shape:Shape=Shape {},published:Snapshot=Snapshot {},next:Snapshot=Snapshot {},
+    history:bool=false,noise_ready:bool=false,noise_upload:bool=false,
+}
+up fn State.submitted(a:*State) {
+    a.published=a.next;a.next=Snapshot {}
+    if a.noise_upload {a.noise_ready=true;a.noise_upload=false}
+}
+fn row(x:v.Vec3,k:f64) -> [4]f32 {return [x.x as f32,x.y as f32,x.z as f32,k as f32]}
+fn xyz(x:[4]f32) -> v.Vec3 {return v.vec3(x[0] as f64,x[1] as f64,x[2] as f64)}
+fn tile(data:*u16) {
+    loop i in 0..32768 {
+        let x=((i%32) as f64+0.5)/32.0
+        let y=((i/32%32) as f64+0.5)/32.0
+        let z=((i/1024) as f64+0.5)/32.0
+        let p=noise.density_tile(x,y,z,33317)
+        data[i]=(p[0]*255.0+0.5) as u16 | ((p[1]*255.0+0.5) as u16<<8)
+    }
+}
+up fn upload[Device,Target](g:*Device,t:*Target,cmd:vk.VkCommandBuffer,mask:u64) -> bool {
+    let a=&t.air;let s=&g.medium
+    let start=a.first
+    if start<mask || (start-mask)%16!=0 || (start-mask)/16>16777215 {return false}
+    g.scene.optics[1]=g.scene.optics[1]|((((start-mask)/16) as u32)<<8)
+    let n=a.shape
+    var rows=[[0.0 as f32;4];64]
+    rows[0]=[n.x as f32,n.y as f32,n.z as f32,n.cells as f32]
+    rows[1]=[s.near as f32,s.far as f32,s.curve as f32,0.0 as f32]
+    rows[2]=row(s.fog.scattering,s.fog.g)
+    rows[3]=row(s.fog.absorption,s.falloff)
+    rows[4]=row(s.fog.emission,s.base)
+    rows[5]=row(s.ambient,s.count as f64)
+    rows[6]=row(s.wind,0.0)
+    rows[7]=[s.period as f32,s.noise as f32,s.lights as f32,if s.shadows {1.0 as f32} else {0.0 as f32}]
+    rows[8]=[s.altitude as f32,s.thickness as f32,s.coverage as f32,s.cloud_mass as f32]
+    rows[9]=[s.cloud_period as f32,if s.clouds {1.0 as f32} else {0.0 as f32},0.0 as f32,0.0 as f32]
+    rows[15]=[n.cx as f32,n.cy as f32,s.cloud_steps as f32,0.0 as f32]
+    var noisy=s.clouds || s.noise>0.0
+    loop i in 0..s.count {
+        let b=&s.local[i]
+        let k=16+i*5
+        rows[k]=row(b.center,if b.ellipsoid {1.0} else {0.0})
+        rows[k+1]=row(b.half,b.edge)
+        rows[k+2]=row(b.material.scattering,b.material.g)
+        rows[k+3]=row(b.material.absorption,b.noise)
+        rows[k+4]=row(b.material.emission,b.scale)
+        if b.noise>0.0 {noisy=true}
+    }
+    let raw=&rows[0] as *u8
+    let emitters=&g.scene.lights[0] as *u8
+    let used=m.min_i64(s.lights,g.scene.count as i64)
+    let stamp=hash.fnv1a_64_bytes(raw[0..1024])^hash.fnv1a_64_bytes(emitters[0..(64*used)])^
+        s.revision^g.photometric.revision^((g.scene.flags&32) as u64<<32)^g.scene.distant as u64
+    let old=&a.published
+    let dt=g.scene.seconds-old.seconds
+    a.history=old.valid && old.stamp==stamp && dt>=0.0 && dt<=0.2 && s.history>0.0 &&
+        old.camera.vertical[3]==g.camera.vertical[3] && old.camera.right[3]==g.camera.right[3] &&
+        xyz(old.camera.forward).dot(xyz(g.camera.forward))>0.8 &&
+        xyz(old.camera.eye).sub(xyz(g.camera.eye)).length()<m.min_f64(s.far*0.5,25.0)
+    a.next=Snapshot {valid:true,stamp:stamp,camera:g.camera,seconds:g.scene.seconds,bank:1-old.bank}
+    rows[9][2]=s.debug as f32
+    rows[6][3]=g.scene.seconds
+    rows[10]=[if a.history {1.0 as f32} else {0.0 as f32},s.history as f32,dt,a.next.bank as f32]
+    rows[11]=old.camera.right;rows[12]=old.camera.vertical;rows[13]=old.camera.forward;rows[14]=old.camera.eye
+    g.update(cmd,t.grid.handle,start,1024,raw)
+    a.noise_upload=noisy && !a.noise_ready
+    if a.noise_upload {
+        let data=mem.heap_alloc(65536)
+        defer mem.heap_free(data)
+        tile(data as *u16)
+        g.update(cmd,t.grid.handle,start+1024,65536,data)
+    }
+    return true
+}
+up fn execute[Device,Target](g:*Device,t:*Target,cmd:vk.VkCommandBuffer,q:*timing.Queries) {
+    let n=t.air.shape
+    let layout=g.light.layout
+    let compute=vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    let fragment=vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    let read=vk.VK_ACCESS_SHADER_READ_BIT;let write=vk.VK_ACCESS_SHADER_WRITE_BIT
+    var start=vk.VkMemoryBarrier {srcAccessMask:write|read|vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT,
+        dstAccessMask:read|write}
+    barriers.global(&g.f,cmd,compute|fragment|vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT,compute,&start)
+    g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&t.descriptor,0,null)
+    g.f.cmdPushConstants(cmd,layout,visibility.STAGES,0,64,&g.camera as *u8)
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.inject)
+    g.f.cmdDispatch(cmd,(n.x+3)/4,(n.y+3)/4,(n.z+3)/4)
+    q.mark(&g.f,cmd,61)
+    var step=vk.VkMemoryBarrier {srcAccessMask:write,dstAccessMask:read|write}
+    barriers.global(&g.f,cmd,compute,compute,&step)
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.march)
+    g.f.cmdDispatch(cmd,(n.x+7)/8,(n.y+7)/8,1)
+    q.mark(&g.f,cmd,62)
+    if n.cx>0 {
+        barriers.global(&g.f,cmd,compute,compute,&step)
+        g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.cloud)
+        g.f.cmdDispatch(cmd,(n.cx+7)/8,(n.cy+7)/8,1)
+        if g.profile.enabled {g.profile.dispatches+=1;g.profile.pipelines+=1}
+    }
+    step.dstAccessMask=read
+    barriers.global(&g.f,cmd,compute,fragment|vk.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,&step)
+    q.mark(&g.f,cmd,63)
+    q.captured.volume_bytes=n.bytes
+    if g.profile.enabled {g.profile.dispatches+=2;g.profile.sets+=1;g.profile.pipelines+=2}
+}

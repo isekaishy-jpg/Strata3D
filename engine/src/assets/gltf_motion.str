@@ -1,0 +1,383 @@
+//! glTF 2.0 animation data in original mesh space. The owning scene
+//! holds the arena. One rig per skin keeps inverse binds independent.
+//! Clips address authored node IDs. Pose sampling maps them to evaluation order.
+use kit.strata3d.assets.gltf_access as a
+use kit.strata3d.assets.gltf_access.GltfErr
+use kit.strata3d.assets.gltf_access.j_get as field
+use kit.strata3d.core.geometry
+use kit.anim.math as am
+use kit.anim.rig
+use kit.anim.clip
+use kit.anim.interchange as ai
+use kit.anim.skin
+use kit.math.linalg as v
+use std.mem
+use std.vec
+use std.math
+use std.str as text
+
+up type Binding={eval:i32,mesh:i64,skin_id:i64,weights:[]f64}
+up type Shape={
+    source:[]skin.SkinVertex,deltas:[]skin.MorphDelta,targets:i64,required:i64,
+    dropped:f64=0.0,
+}
+up type Library={
+    arena:mem.Arena,
+    rigs:vec.Vec[rig.Rig],clips:vec.Vec[clip.Clip],nodes:vec.Vec[Binding],
+    limit:i64=536870912,
+}
+up fn Library.new() -> *Library {
+    let m=mem.alloc_array[Library](&mem.heap,1)
+    m.*=Library {arena:mem.Arena.new(&mem.heap),rigs:vec.Vec.new[rig.Rig](&mem.heap),
+        clips:vec.Vec.new[clip.Clip](&mem.heap),nodes:vec.Vec.new[Binding](&mem.heap)}
+    return m
+}
+up fn Library.destroy(m:*Library) {
+    loop i in 0..m.rigs.len {m.rigs.ptr[i].destroy()}
+    loop i in 0..m.clips.len {m.clips.ptr[i].free()}
+    m.rigs.free();m.clips.free();m.nodes.free();m.arena.destroy()
+    mem.free_array[Library](&mem.heap,m,1)
+}
+fn Library.charge(m:*Library,n:i64,unit:i64) -> bool {
+    if n<0 || unit<=0 || n>m.limit/unit {return false}
+    m.limit-=n*unit
+    return true
+}
+fn length(node:?*a.JVal) -> i64 {
+    if node==null {return 0}
+    let list=a.array(node)
+    if list==null || list.len==0 {return -1}
+    return list.len
+}
+fn vector(d:*a.Stream,i:i64) -> v.Vec3 {
+    return v.vec3(d.get(i,0),d.get(i,1),d.get(i,2))
+}
+fn vertex(p:[3]f32) -> v.Vec3 {return v.vec3(p[0] as f64,p[1] as f64,p[2] as f64)}
+up fn dynamic(obj:*a.JVal,attrs:*a.JVal) -> bool {
+    if field(obj,"targets")!=null {return true}
+    match attrs.* {
+        a.JVal.Obj(names,_)=>{
+            loop i in 0..names.len {
+                if text.starts_with(names[i],"WEIGHTS_") || text.starts_with(names[i],"JOINTS_") {return true}
+            }
+        }
+        _=>{}
+    }
+    return false
+}
+// Preserve every original corner when glTF omits normals. Welding a UV
+// seam could merge equal positions with distinct weights or morphs.
+up fn flat(mesh:*geometry.Mesh) {
+    var vertices=vec.Vec.new[geometry.Vertex](&mem.heap)
+    vertices.reserve(mesh.indices.len)
+    loop t in 0..(mesh.indices.len/3) {
+        let k=t*3
+        let p=mesh.vertices.ptr[mesh.indices.ptr[k]].point()
+        let q=mesh.vertices.ptr[mesh.indices.ptr[k+1]].point()
+        let r=mesh.vertices.ptr[mesh.indices.ptr[k+2]].point()
+        let n=q.sub(p).cross(r.sub(p)).normalize()
+        loop j in 0..3 {
+            var x=mesh.vertices.ptr[mesh.indices.ptr[k+j]]
+            x.normal=[n.x as f32,n.y as f32,n.z as f32]
+            mesh.indices.ptr[k+j]=vertices.len as u32
+            vertices.push(x)
+        }
+    }
+    mesh.vertices.free();mesh.vertices=vertices
+}
+fn streams(attrs:*a.JVal,all:[]a.Stream,n:i64,joints:*[8]i64,weights:*[8]i64) -> i64 {
+    var count=0
+    match attrs.* {
+        a.JVal.Obj(names,values)=>{
+            loop i in 0..names.len {
+                let name=names[i]
+                let joint=text.starts_with(name,"JOINTS_")
+                if !joint && !text.starts_with(name,"WEIGHTS_") {continue}
+                let k=if joint {7} else {8}
+                if name.len!=k+1 || name[k]<'0' || name[k]>'7' {return -2}
+                let index=(name[k]-'0') as i64
+                let id=a.number(values[i],-1)
+                if id<0 || id>=all.len {return -1}
+                let d=&all[id]
+                let t=d.component_type
+                if d.count!=n || d.width!=4 {return -1}
+                if joint {
+                    if (t!=5121 && t!=5123) || d.normalized || joints.*[index]!= -1 {return -1}
+                    joints.*[index]=id
+                } else {
+                    if t!=5126 && ((t!=5121 && t!=5123) || !d.normalized) {return -1}
+                    if weights.*[index]!= -1 {return -1}
+                    weights.*[index]=id
+                }
+                count=math.max_i64(count,index+1)
+            }
+        }
+        _=>return -1,
+    }
+    loop i in 0..count {if joints.*[i]<0 || weights.*[i]<0 {return -1}}
+    return count
+}
+up fn Library.shape(m:*Library,mesh:*geometry.Mesh,obj:*a.JVal,attrs:*a.JVal,all:[]a.Stream,n:i64,
+        original:[]u32,policy:skin.InfluencePolicy) -> *Shape ! GltfErr {
+    var ids=[-1 as i64;8];var weights=[-1 as i64;8]
+    let sets=streams(attrs,all,n,&ids,&weights)
+    if sets== -2 {return err(GltfErr.UnsupportedInfluences)}
+    if sets<0 {return err(GltfErr.InvalidSkin)}
+    let targets=length(field(obj,"targets"))
+    let size=mesh.vertices.len
+    if targets<0 || targets>1024 || !m.charge(size,sizeof(skin.SkinVertex)+targets*sizeof(skin.MorphDelta)) {
+        return err(GltfErr.InvalidMorph)
+    }
+    let src=mem.alloc_array[skin.SkinVertex](&m.arena,size)
+    let dst=mem.alloc_array[skin.MorphDelta](&m.arena,math.max_i64(1,size*targets))
+    var scratch=mem.Arena.new(&mem.heap);defer scratch.destroy()
+    let from=mem.alloc_array[i64](&scratch,size)
+    loop i in 0..size {from[i]=if i<n {i} else { -1 }}
+    loop i in 0..mesh.indices.len {from[mesh.indices.ptr[i]]=original[i] as i64}
+    var required=0;var dropped=0.0
+    loop i in 0..size {
+        let j=from[i]
+        if j<0 || j>=n {return err(GltfErr.InvalidAccessor)}
+        let p=mesh.vertices.ptr[i];let t=p.tangent
+        if t[3]!=1.0 && t[3]!= -1.0 {return err(GltfErr.InvalidAccessor)}
+        src[i]=skin.SkinVertex {pos:p.point(),normal:vertex(p.normal),
+            tangent:v.vec3(t[0] as f64,t[1] as f64,t[2] as f64),tangent_sign:t[3] as f64}
+        if sets==0 {continue}
+        var joints=[0 as u16;32];var w=[0.0 as f32;32]
+        var quantized=true;var sum=0.0;var active=0
+        loop k in 0..sets {
+            if all[weights[k]].component_type==5126 {quantized=false}
+            loop c in 0..4 {
+                let id=all[ids[k]].get(j,c) as i64
+                let weight=all[weights[k]].get(j,c)
+                joints[4*k+c]=id as u16;w[4*k+c]=weight as f32
+                if weight>0.0 {active+=1}
+                required=math.max_i64(required,id+1);sum+=weight
+            }
+        }
+        if quantized && math.abs_f64(sum-1.0)>1e-9 {return err(GltfErr.InvalidSkin)}
+        let loss=skin.influences(joints[0..4*sets],w[0..4*sets],65536,policy,&src[i])
+        if loss==null {
+            if active>4 && policy==skin.InfluencePolicy.Strict {return err(GltfErr.UnsupportedInfluences)}
+            return err(GltfErr.InvalidSkin)
+        }
+        dropped=math.max_f64(dropped,loss)
+    }
+    let list=a.array(field(obj,"targets"))
+    if list!=null {
+        let names=["POSITION","NORMAL","TANGENT"]
+        loop k in 0..targets {
+            loop i in 0..size {dst[k*size+i]=skin.MorphDelta {}}
+            var found=false
+            loop c in 0..3 {
+                let id=a.number(field(list[k],names[c]),-1)
+                if id== -1 {continue}
+                if id<0 || id>=all.len || (c>0 && field(attrs,names[c])==null) {return err(GltfErr.InvalidMorph)}
+                let stream=&all[id]
+                if stream.count!=n || stream.width!=3 || stream.component_type!=5126 {return err(GltfErr.InvalidMorph)}
+                loop i in 0..size {
+                    let d=&dst[k*size+i]
+                    let value=vector(stream,from[i])
+                    if c==0 {d.pos=value} else if c==1 {d.normal=value} else {d.tangent=value}
+                }
+                found=true
+            }
+            if !found {return err(GltfErr.InvalidMorph)}
+        }
+    }
+    let result=mem.alloc_array[Shape](&m.arena,1)
+    result.*=Shape {source:src[0..size],deltas:dst[0..size*targets],targets:targets,required:required,dropped:dropped}
+    return ok(result)
+}
+
+fn bind_skin(m:*Library,desc:*a.JVal,nodes:[]ai.GltfNode,all:[]a.Stream) -> bool {
+    let js=a.array(field(desc,"joints"))
+    if js==null || js.len==0 || js.len>nodes.len || js.len>65536 {return false}
+    let root=a.number(field(desc,"skeleton"),-1)
+    if root< -1 || root>=nodes.len {return false}
+    let slot=a.number(field(desc,"inverseBindMatrices"),-1)
+    if slot< -1 || slot>=all.len {return false}
+    var scratch=mem.Arena.new(&mem.heap);defer scratch.destroy()
+    let ids=mem.alloc_array[i32](&scratch,js.len)
+    let ib=mem.alloc_array[[16]f32](&scratch,js.len)
+    if slot>=0 {
+        let d=&all[slot]
+        if d.width!=16 || d.component_type!=5126 || d.count<js.len {return false}
+        loop i in 0..js.len {
+            loop k in 0..16 {ib[i][k]=d.get(i,k) as f32}
+        }
+    }
+    var tree:i64= -1
+    loop j in 0..js.len {
+        let id=a.number(js[j],-1)
+        if id<0 || id>=nodes.len {return false}
+        ids[j]=id as i32
+        var parent=id
+        loop parent!=root && nodes[parent].parent>=0 {parent=nodes[parent].parent as i64}
+        if (root>=0 && parent!=root) || (j>0 && tree!=parent) {return false}
+        tree=parent
+    }
+    let count=if slot>=0 {js.len} else {0}
+    var skin_desc=ai.GltfSkin {joints:ids[0..js.len],inv_binds_col:ib[0..count]}
+    let built=ai.import_gltf_rig(&mem.heap,nodes,&skin_desc) catch {return false}
+    m.rigs.push(built)
+    return true
+}
+fn values(s:*a.Stream,arena:mem.Allocator) -> []f64 {
+    let n=s.count*s.width
+    let result=mem.alloc_array[f64](arena,n)
+    loop i in 0..s.count {loop j in 0..s.width {result[i*s.width+j]=s.get(i,j)}}
+    return result[0..n]
+}
+fn animation(m:*Library,obj:*a.JVal,nodes:[]ai.GltfNode,targets:[]i32,all:[]a.Stream) -> bool {
+    let ss=a.array(field(obj,"samplers"));let cc=a.array(field(obj,"channels"))
+    if ss==null || cc==null || ss.len==0 || cc.len==0 || ss.len>65536 || cc.len>65536 {return false}
+    var scratch=mem.Arena.new(&mem.heap);defer scratch.destroy()
+    let samples=mem.alloc_array[ai.GltfSampler](&scratch,ss.len)
+    let channels=mem.alloc_array[ai.GltfChannel](&scratch,cc.len)
+    let outputs=mem.alloc_array[i64](&scratch,ss.len)
+    loop j in 0..ss.len {
+        let input=a.number(field(ss[j],"input"),-1)
+        let output=a.number(field(ss[j],"output"),-1)
+        if input<0 || output<0 || input>=all.len || output>=all.len {return false}
+        let t=&all[input];let y=&all[output]
+        if t.component_type!=5126 || t.width!=1 || y.width>4 ||
+            !m.charge(t.count+y.count*y.width,8) {return false}
+        let tag=field(ss[j],"interpolation")
+        var interp=clip.Interp.Linear
+        if tag!=null {
+            let name=a.j_as_str(tag)
+            if name==null {return false}
+            if text.eq(name,"STEP") {interp=clip.Interp.Step} else if text.eq(name,"CUBICSPLINE") {interp=clip.Interp.CubicSpline} else if !text.eq(name,"LINEAR") {return false}
+        }
+        if interp==clip.Interp.CubicSpline && t.count<2 {return false}
+        outputs[j]=output
+        samples[j]=ai.GltfSampler {times:values(t,&scratch),values:values(y,&scratch),interp:interp}
+    }
+    loop j in 0..cc.len {
+        let k=a.number(field(cc[j],"sampler"),-1)
+        let target=field(cc[j],"target")
+        if target==null || k<0 || k>=ss.len {return false}
+        let n=a.number(field(target,"node"),-1)
+        let name=a.j_as_str(field(target,"path"))
+        if n<0 || n>=nodes.len || name==null {return false}
+        let index=n as i32
+        let d=&all[outputs[k]]
+        var path=clip.ChannelKind.Translation
+        var width=3
+        if text.eq(name,"weights") {path=clip.ChannelKind.MorphWeight;width=1} else if text.eq(name,"rotation") {path=clip.ChannelKind.Rotation;width=4} else if text.eq(name,"scale") {path=clip.ChannelKind.Scale} else if !text.eq(name,"translation") {return false}
+        if d.width!=width || (width==3 && d.component_type!=5126) ||
+            (d.component_type!=5126 && !d.normalized) || !m.charge(d.count*d.width,16) {return false}
+        if nodes[n].use_matrix {return false}
+        let sample=&samples[k]
+        let cubic=sample.interp==clip.Interp.CubicSpline
+        if width==4 {
+            let stride=if cubic {3} else {1}
+            if d.count!=sample.times.len*stride {return false}
+            loop i in 0..sample.times.len {
+                let pos=i*stride+(if cubic {1} else {0})
+                var norm=0.0
+                loop b in 0..4 {let x=d.get(pos,b);norm+=x*x}
+                if math.abs_f64(norm-1.0)>0.002 {return false}
+            }
+        }
+        channels[j]=ai.GltfChannel {sampler_idx:k as i32,target_node:index,path:path,morph_count:targets[index]}
+    }
+    let c=ai.import_scene_clip(&mem.heap,m.clips.len as u64+1,samples[0..ss.len],channels[0..cc.len],targets) catch {return false}
+    m.clips.push(c)
+    return true
+}
+fn numbers(node:?*a.JVal,out:[]f64) -> bool {
+    if node==null {return true}
+    let list=a.array(node)
+    if list==null || list.len!=out.len {return false}
+    loop i in 0..out.len {
+        let x=a.j_as_f64(list[i],1e100)
+        if !(math.abs_f64(x)<=3.40282347e38) {return false}
+        out[i]=x
+    }
+    return true
+}
+fn transform(obj:*a.JVal,d:*ai.GltfNode) -> bool {
+    let mat=field(obj,"matrix")
+    let t=field(obj,"translation");let q=field(obj,"rotation");let s=field(obj,"scale")
+    if mat!=null {
+        var values=[0.0;16]
+        if t!=null || q!=null || s!=null || !numbers(mat,values[0..16]) {return false}
+        d.use_matrix=true
+        loop i in 0..16 {d.matrix_col[i]=values[i] as f32}
+    } else {
+        var offset=[0.0;3];var scale=[1.0;3];var rot=[0.0,0.0,0.0,1.0]
+        if !numbers(t,offset[0..3]) || !numbers(q,rot[0..4]) || !numbers(s,scale[0..3]) {return false}
+        d.trs=am.Trs {t:v.vec3(offset[0],offset[1],offset[2]),s:v.vec3(scale[0],scale[1],scale[2]),
+            r:am.quat(rot[0],rot[1],rot[2],rot[3])}
+        if math.abs_f64(d.trs.r.length()-1.0)>0.001 {return false}
+    }
+    return true
+}
+up fn Library.link[Scene](m:*Library,sc:*Scene,root:*a.JVal,all:[]a.Stream) -> bool ! GltfErr {
+    var scratch=mem.Arena.new(&mem.heap);defer scratch.destroy()
+    let n=sc.nodes.len
+    let source=a.array(field(root,"nodes"))
+    if n<=0 || n>65536 || source==null || source.len!=n {return err(GltfErr.InvalidSkin)}
+    let nodes=mem.alloc_array[ai.GltfNode](&scratch,n)
+    let targets=mem.alloc_array[i32](&scratch,n)
+    loop i in 0..n {
+        nodes[i]=ai.GltfNode {parent:sc.nodes.ptr[i].parent as i32}
+        let name=a.j_as_str(field(source[i],"name"))
+        if name!=null {
+            nodes[i].name=name
+            // glTF names need not be unique. Node IDs remain authoritative.
+            loop j in 0..i {if text.eq(nodes[j].name,name) {nodes[i].name="";break}}
+        }
+        if !transform(source[i],&nodes[i]) {return err(GltfErr.InvalidAnimation)}
+    }
+    let skins=a.array(field(root,"skins"))
+    let count=length(field(root,"skins"))
+    if count<0 || !m.charge(n*math.max_i64(1,count),384) {return err(GltfErr.InvalidSkin)}
+    if skins!=null {
+        loop i in 0..count {
+            if !bind_skin(m,skins[i],nodes[0..n],all) {return err(GltfErr.InvalidSkin)}
+        }
+    } else {
+        let base=ai.import_gltf_rig(&mem.heap,nodes[0..n],null) catch {return err(GltfErr.InvalidSkin)}
+        m.rigs.push(base)
+    }
+    let meshes=a.array(field(root,"meshes"))
+    loop i in 0..n {
+        let obj=source[i]
+        let index=sc.nodes.ptr[i].mesh
+        let skin_id=a.number(field(obj,"skin"),-1)
+        if skin_id< -1 || skin_id>=count || (index<0 && skin_id>=0) {return err(GltfErr.InvalidSkin)}
+        var total=0
+        var defaults:?*a.JVal=null
+        if index>=0 {
+            if meshes==null || index>=meshes.len {return err(GltfErr.InvalidIndex)}
+            let parts=&sc.meshes.ptr[index].primitives
+            loop j in 0..parts.len {
+                let shape=parts.ptr[j].shape
+                let required=if shape!=null {shape.required} else {0}
+                let width=if shape!=null {shape.targets} else {0}
+                if j>0 && width!=total {return err(GltfErr.InvalidMorph)}
+                total=width
+                if skin_id>=0 && (required==0 || required>m.rigs.ptr[skin_id].skin_count()) {return err(GltfErr.InvalidSkin)}
+            }
+            defaults=field(meshes[index],"weights")
+        }
+        let eval=m.rigs.ptr[0].eval_index(i as i32)
+        targets[i]=total as i32
+        if !m.charge(total,8) {return err(GltfErr.InvalidMorph)}
+        let w=mem.alloc_array[f64](&m.arena,math.max_i64(1,total))
+        loop j in 0..total {w[j]=0.0}
+        if !numbers(defaults,w[0..total]) || !numbers(field(obj,"weights"),w[0..total]) {return err(GltfErr.InvalidMorph)}
+        m.nodes.push(Binding {eval:eval,mesh:index,skin_id:skin_id,weights:w[0..total]})
+    }
+    let clips=a.array(field(root,"animations"))
+    if length(field(root,"animations"))<0 {return err(GltfErr.InvalidAnimation)}
+    if clips!=null {
+        loop i in 0..clips.len {
+            if !animation(m,clips[i],nodes[0..n],targets[0..n],all) {return err(GltfErr.InvalidAnimation)}
+        }
+    }
+    return ok(true)
+}

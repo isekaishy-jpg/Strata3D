@@ -1,0 +1,87 @@
+//! Queue timelines. Each queue the renderer submits to signals one timeline semaphore with an
+//! increasing value per submission; the CPU and other queues wait on those values instead of on
+//! per-submission fences. Binary semaphores remain only where the swapchain requires them.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vkprocs
+
+up type Timeline = {
+    sem: vk.VkSemaphore = null,
+    // The value the most recent submission signals, and the highest value known to be reached.
+    submitted: u64 = 0,
+    reached: u64 = 0,
+}
+
+up fn Timeline.create(t: *Timeline, f: *vkprocs.Procs, d: vk.VkDevice) -> bool {
+    var kind = vk.VkSemaphoreTypeCreateInfo { semaphoreType: vk.VK_SEMAPHORE_TYPE_TIMELINE }
+    var info = vk.VkSemaphoreCreateInfo { pNext: &kind as *u8 }
+    return f.createSemaphore(d, &info, null, &t.sem) == 0
+}
+
+up fn Timeline.destroy(t: *Timeline, f: *vkprocs.Procs, d: vk.VkDevice) {
+    if t.sem != null { f.destroySemaphore(d, t.sem, null) }
+    t.* = Timeline {}
+}
+
+/// Whether `value` has been reached, without blocking. Value 0 (never submitted) is always reached.
+up fn Timeline.done(t: *Timeline, f: *vkprocs.Procs, d: vk.VkDevice, value: u64) -> bool {
+    if value <= t.reached { return true }
+    let read = f.modern.getSemaphoreCounterValue
+    if read == null || t.sem == null { return false }
+    var now: u64 = 0
+    if read(d, t.sem, &now) != 0 { return false }
+    if now > t.reached { t.reached = now }
+    return value <= t.reached
+}
+
+/// Blocks until `value` is reached or `timeout` nanoseconds pass. True when reached.
+up fn Timeline.wait(t: *Timeline, f: *vkprocs.Procs, d: vk.VkDevice, value: u64, timeout: u64) -> bool {
+    if t.done(f, d, value) { return true }
+    if timeout == 0 { return false }
+    let wait = f.modern.waitSemaphores
+    if wait == null { return false }
+    var sem = t.sem
+    var target = value
+    var info = vk.VkSemaphoreWaitInfo { semaphoreCount: 1, pSemaphores: &sem, pValues: &target }
+    if wait(d, &info, timeout) != 0 { return false }
+    if value > t.reached { t.reached = value }
+    return true
+}
+
+/// One submission: `cmd` (may be null), waiting for a binary semaphore `binary_wait` at
+/// `binary_stage` and for `other` to reach `other_value` before any command (both optional),
+/// then signalling `binary_signal` (optional) and this timeline. Returns the signalled value, or 0.
+up fn Timeline.submit(t: *Timeline, f: *vkprocs.Procs, queue: vk.VkQueue, cmd: vk.VkCommandBuffer,
+                      binary_wait: vk.VkSemaphore, binary_stage: u64, other: ?*Timeline, other_value: u64,
+                      binary_signal: vk.VkSemaphore) -> u64 {
+    let send = f.modern.queueSubmit2
+    if send == null { return 0 }
+    var waits: [2]vk.VkSemaphoreSubmitInfo = [vk.VkSemaphoreSubmitInfo {}; 2]
+    var wait_count: u32 = 0
+    if binary_wait != null {
+        waits[0] = vk.VkSemaphoreSubmitInfo { semaphore: binary_wait, stageMask: binary_stage }
+        wait_count = 1
+    }
+    if other != null {
+        let o = other
+        if o.sem != null && other_value > 0 {
+            waits[wait_count as i64] = vk.VkSemaphoreSubmitInfo { semaphore: o.sem, value: other_value,
+                stageMask: vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT }
+            wait_count += 1
+        }
+    }
+    let value = t.submitted + 1
+    var signals: [2]vk.VkSemaphoreSubmitInfo = [vk.VkSemaphoreSubmitInfo {}; 2]
+    signals[0] = vk.VkSemaphoreSubmitInfo { semaphore: t.sem, value: value, stageMask: vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT }
+    var signal_count: u32 = 1
+    if binary_signal != null {
+        signals[1] = vk.VkSemaphoreSubmitInfo { semaphore: binary_signal, stageMask: vk.VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT }
+        signal_count = 2
+    }
+    var buffer = vk.VkCommandBufferSubmitInfo { commandBuffer: cmd }
+    var info = vk.VkSubmitInfo2 { waitSemaphoreInfoCount: wait_count, pWaitSemaphoreInfos: &waits[0],
+        signalSemaphoreInfoCount: signal_count, pSignalSemaphoreInfos: &signals[0] }
+    if cmd != null { info.commandBufferInfoCount = 1; info.pCommandBufferInfos = &buffer }
+    if send(queue, 1, &info, null) != 0 { return 0 }
+    t.submitted = value
+    return value
+}

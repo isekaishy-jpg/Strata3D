@@ -1,0 +1,31 @@
+//! Mesh entry points for the renderer-independent cluster tree.
+up use kit.strata3d.core.clusters.Tree
+up use kit.strata3d.core.clusters.Node
+up use kit.strata3d.core.clusters.build
+test use kit.strata3d.core.geometry
+test "four-way levels cover each original index once and retain all duplicate seams" {
+    var mesh=geometry.sphere(17,13);defer mesh.destroy()
+    let tree=build(&mesh,21,9)
+    if tree==null {panic("cluster cook failed");return}
+    let t=tree
+    defer t.destroy()
+    var cursor=0
+    loop j in 0..t.nodes.len {
+        let n=&t.nodes.ptr[j]
+        if j<t.leaves {
+            assert(n.first as i64==cursor && n.count<=27 && n.count%3==0)
+            cursor+=n.count as i64
+        }
+        assert(n.slot==21 && n.error==0.0)
+        if j==t.root {assert(n.parent== -1 && n.count as i64==mesh.indices.len)} else {
+            let parent=&t.nodes.ptr[n.parent]
+            assert(parent.child<=j && j<parent.child+parent.children && parent.children<=4)
+            assert(parent.first<=n.first && parent.first+parent.count>=n.first+n.count)
+        }
+        loop i in (n.first as i64)..((n.first+n.count) as i64) {
+            let p=mesh.vertices.ptr[mesh.indices.ptr[i]].point()
+            assert(p.x>=n.lo.x && p.x<=n.hi.x && p.y>=n.lo.y && p.y<=n.hi.y && p.z>=n.lo.z && p.z<=n.hi.z)
+        }
+    }
+    assert(cursor==mesh.indices.len && build(&mesh,0,0)==null)
+}

@@ -1,0 +1,100 @@
+//! Bake rigid children in a common coordinate system. One group has one
+//! material, one visibility domain and one transform. Each proxy is authored
+//! together with its distance bound. Picking always uses the original range.
+use std.mem
+use std.vec
+use std.math
+use kit.math.linalg as v
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.mesh.lod
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.assets.asset
+
+up type Member={id:u64,first:[2]i64,count:[2]i64}
+up type Child={
+    id:u64,slot:i64,source:*geometry.Mesh,proxy:*geometry.Mesh,error:f64,
+    moving:bool=false,painted:bool=false,masked:bool=false,
+}
+up type Group={
+    id:u32,slot:i64,error:f64=0.0,members:vec.Vec[Member],fine:geometry.Mesh,coarse:geometry.Mesh,
+}
+up fn Group.new(id:u32,slot:i64) -> Group {
+    return Group {id:id,slot:slot,members:vec.Vec.new[Member](&mem.heap),fine:geometry.Mesh.new(),coarse:geometry.Mesh.new()}
+}
+up fn Group.destroy(g:*Group) {g.members.free();g.coarse.destroy();g.fine.destroy()}
+fn append_mesh(dst:*geometry.Mesh,src:*geometry.Mesh) {
+    let first=dst.vertices.len as u32
+    dst.vertices.reserve(src.vertices.len)
+    loop i in 0..src.vertices.len {
+        let pt=src.vertices.ptr[i]
+        let p=pt.point()
+        if dst.vertices.len==0 {dst.lo=p;dst.hi=p}
+        dst.lo=v.vec3(math.min_f64(dst.lo.x,p.x),math.min_f64(dst.lo.y,p.y),math.min_f64(dst.lo.z,p.z))
+        dst.hi=v.vec3(math.max_f64(dst.hi.x,p.x),math.max_f64(dst.hi.y,p.y),math.max_f64(dst.hi.z,p.z))
+        dst.vertices.push(pt)
+    }
+    dst.indices.reserve(src.indices.len)
+    loop i in 0..src.indices.len {dst.indices.push(src.indices.ptr[i]+first)}
+}
+fn fits(dst:*geometry.Mesh,src:*geometry.Mesh) -> bool {
+    return src.valid() && src.vertices.len<=4000000-dst.vertices.len && src.indices.len<=12000000-dst.indices.len
+}
+up fn Group.add(g:*Group,c:Child) -> bool {
+    if g.id==0 || c.id==0 || c.slot!=g.slot || c.slot<0 || c.slot>4095 || c.moving || c.painted || c.masked ||
+        !(c.error>0.0 && c.error<1.0e10) || c.proxy.indices.len>=c.source.indices.len ||
+        c.source==&g.fine || c.source==&g.coarse || c.proxy==&g.fine || c.proxy==&g.coarse ||
+        !fits(&g.fine,c.source) || !fits(&g.coarse,c.proxy) {return false}
+    loop j in 0..g.members.len {if g.members.ptr[j].id==c.id {return false}}
+    g.members.push(Member {id:c.id,first:[g.fine.indices.len/3,g.coarse.indices.len/3],
+        count:[c.source.indices.len/3,c.proxy.indices.len/3]})
+    append_mesh(&g.fine,c.source);append_mesh(&g.coarse,c.proxy)
+    g.error=math.max_f64(g.error,c.error)
+    return true
+}
+up fn Group.owner(g:*Group,level:i64,face:i64) -> ?u64 {
+    if level<0 || level>1 || face<0 {return null}
+    var start=0;var end=g.members.len
+    loop start<end {
+        let k=start+(end-start)/2
+        let c=&g.members.ptr[k]
+        if face<c.first[level] {end=k} else if face-c.first[level]<c.count[level] {return c.id} else {start=k+1}
+    }
+    return null
+}
+// Preserve the child ranges across encoding. The meshes and surfaces
+// are borrowed only for this call. No welding or triangle reordering.
+up fn Group.encode(g:*Group,base:material.Surface,source:u64) -> vec.Vec[u8] {
+    assert(g.members.len>0 && base.maps==0 && base.flags==0)
+    var a=asset.Asset.new(source);defer a.destroy()
+    loop j in 0..(g.slot+1) {a.materials.push(if j==g.slot {base} else {material.Surface {}})}
+    var levels=vec.Vec.new[lod.LodLevel](&mem.heap)
+    levels.push(lod.LodLevel {mesh:g.fine,triangles:g.fine.indices.len/3})
+    levels.push(lod.LodLevel {mesh:g.coarse,triangles:g.coarse.indices.len/3,geometric_error:g.error})
+    let bounds=meshopt.compute_bounds(&g.fine)
+    a.components.push(asset.AssetComponent {material_slot:g.slot,layer:g.id as i64,
+        bounds:bounds,lods:lod.LodChain {levels:levels,bounds:bounds}})
+    a.recompute_bounds()
+    let bytes=asset.encode(&a)
+    a.components.ptr[0].lods.levels.len=0
+    return bytes
+}
+test "group identities survive proxy substitution and material mismatches stay separate" {
+    var g=Group.new(11,1);defer g.destroy()
+    var mesh=geometry.sphere(7,10);defer mesh.destroy()
+    var proxy=geometry.sphere(4,5);defer proxy.destroy()
+    var c=Child {id:1,slot:1,source:&mesh,proxy:&proxy,error:0.45}
+    assert(g.add(c) && !g.add(c))
+    c.id=7;c.moving=true;assert(!g.add(c))
+    c.moving=false;c.slot=0;assert(!g.add(c))
+    c.slot=1;c.masked=true;assert(!g.add(c))
+    c.masked=false;c.painted=true;assert(!g.add(c))
+    c.painted=false;assert(g.add(c))
+    let first=g.owner(0,0);let last=g.owner(1,proxy.indices.len/3)
+    assert(first!=null && first==1 && last!=null && last==7 && g.owner(0,g.fine.indices.len/3)==null)
+    var data=g.encode(material.Surface {},81);defer data.free()
+    var a=asset.decode(data.slice()) catch {panic("cook failed")}
+    defer a.destroy()
+    assert(a.components.len==1 && a.components.ptr[0].lods.levels.len==2)
+    assert(a.components.ptr[0].lods.levels.ptr[1].mesh.indices.len==g.coarse.indices.len)
+}

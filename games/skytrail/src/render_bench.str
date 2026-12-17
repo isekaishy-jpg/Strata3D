@@ -1,0 +1,32 @@
+//! Moving gameplay with HUD. Offscreen wall time includes synchronous readback.
+use kit.strata3d.render.render
+use std.time
+use std.fmt
+use game
+
+up fn main() -> i64 {
+    var r=render.Renderer { samples:4 }
+    defer r.destroy()
+    if !r.resize(1920,1080) || !r.select(render.Backend.Vulkan) { return 1 }
+    let g=r.gpu
+    if g==null || g.profile.period_ns<=0.0 { return 2 }
+    g.profile.enabled=true
+    var sky=game.Skytrail {}
+    defer sky.free()
+    sky.flight.toggle()
+    loop n in 0..132 {
+        let before=g.profile.samples
+        let start=time.now_ns()
+        loop i in 0..8 { sky.flight.tick(0.0,0.0) }
+        sky.draw(&r)
+        if !sky.ui_ok { return 4 }
+        let us=(time.now_ns()-start)/1000
+        if r.failed_gpu || g.profile.samples!=before+1 { return 3 }
+        let p=&g.profile
+        if n>=12 {
+            fmt.println("FRAME {} {} {} {} {}",p.lights_us+p.incident_us+p.forward_us+p.display_us,us,
+                p.record_us,p.upload_bytes,p.resident_bytes)
+        }
+    }
+    return 0
+}

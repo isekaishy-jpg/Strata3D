@@ -1,0 +1,280 @@
+//! Borrowed CPU definitions. A definition and all referenced slices live
+//! until library destruction. Publish a new ID when changing a recipe.
+//! Material IDs are application keys, never descriptor indices.
+use kit.strata3d.assets.world
+use kit.strata3d.assets.residency
+use kit.strata3d.assets.cook
+use kit.strata3d.assets.transfer
+use kit.strata3d.assets.texasset
+use kit.strata3d.core.material
+use kit.strata3d.core.texture
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.strata3d.render.texture_upload as bridge
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.gpu.sampling
+use kit.texture.bake
+use kit.openpbr.surface as op
+use std.map
+use std.mem
+use std.vec
+
+up type Images={assets:[]texasset.TextureAsset,channels:texasset.MaterialTextures,root:str=""}
+up type Paint={slice:u32,x:i64,y:i64,w:i64,h:i64,stride:i64,rgba:[]u8}
+up type Stack={
+    cooked:?*cook.Stack=null,first_mip:i64=0,
+    stream:?*transfer.Stream=null,
+    planes:[]bake.Maps,finishes:[]adapter.Finish,contrast:f32=1.0,resolution:u32=64,
+    paint:?*Paint=null, projectors:?*material.Decal=null,count:i64=0,
+}
+up type Definition={
+    cutout:?*texture.Pixels=null,
+    id:u64,generation:u64=1,textures:u64=0,decals:u64=0,
+    base:material.Surface=material.Surface {}, images:?*Images=null,standard:?*op.Surface=null,
+    stack:?*Stack=null,transparent:?*alpha.Paint=null,
+}
+type Binding={
+    ready:?cook.Ready=null,level:i64=0,
+    painted:bool=false,definition:Definition, maps:u32=0,device:u64=0,
+    bound:material.Bound=material.Bound {surface:material.Surface {},key:material.LayerId {}},
+}
+up type Palette={
+    entries:vec.Vec[Binding],index:map.StrMap[i32],cache:bridge.GpuTextureCache,
+    device:u64=0,epoch:u64=0,evicted:i64=0,version:u64=0,
+}
+up fn Palette.new() -> Palette {
+    return Palette {entries:vec.Vec.new[Binding](&mem.heap),index:map.StrMap.new[i32](&mem.heap,16),
+        cache:bridge.GpuTextureCache.new()}
+}
+up fn Palette.destroy(p:*Palette) {p.entries.free();p.index.free();p.cache.destroy()}
+up fn Palette.find(p:*Palette,id:u64) -> i32 {
+    let key=&id as *u8
+    let index=p.index.get(key[0..8])
+    if index==null {return -1}
+    return index
+}
+up fn Palette.add(p:*Palette,d:Definition) -> bool {
+    if d.id==0 || d.generation==0 || d.base.maps!=0 || p.find(d.id)>=0 {return false}
+    let stack=d.stack
+    if stack!=null && (d.images!=null || d.standard!=null || stack.planes.len!=stack.finishes.len ||
+        stack.count<0 || stack.count>16 || (stack.count>0 && stack.projectors==null)) {return false}
+    if d.transparent!=null && (stack!=null || d.images!=null || d.standard!=null) {return false}
+    if d.cutout!=null && (stack!=null || d.standard!=null || d.images!=null || d.transparent!=null ||
+        d.base.geometry_opacity!=1.0 || d.base.alpha_cutoff!=0.5) {return false}
+    if (d.textures!=0)!=(stack!=null || d.images!=null || d.cutout!=null) || (d.decals!=0)!=(stack!=null && stack.count>0) {return false}
+    let key=&d.id as *u8
+    _=p.index.insert(key[0..8],p.entries.len as i32)
+    p.entries.push(Binding {definition:d})
+    p.device=0
+    return true
+}
+up fn Palette.resolve(p:*Palette,refs:world.References,fallback:i32) -> i32 {
+    let i=if refs.finish==0 {fallback} else {p.find(refs.finish)}
+    if i<0 {
+        if (refs.finish|refs.textures|refs.decals|refs.generation)!=0 {return -2}
+        return -1
+    }
+    let d=&p.entries.ptr[i].definition
+    if (refs.generation!=0 && d.generation!=refs.generation) ||
+       (refs.textures!=0 && d.textures!=refs.textures) ||
+       (refs.decals!=0 && d.decals!=refs.decals) {return -2}
+    return i
+}
+fn set_alive(g:*vulkan.Gpu,token:u32) -> bool {
+    let i=sampling.slot(token)
+    if token==0 || i as i64>=g.map_sets.len {return false}
+    let s=&g.map_sets.ptr[i]
+    if s.token!=token || s.range==0 {return false}
+    let ids=sampling.channels(s.maps)
+    loop j in 0..5 {if ids[j]!=0 && !g.touch_texture(ids[j]) {return false}}
+    return true
+}
+fn resident(b:*Binding,g:*vulkan.Gpu,stack:*Stack) -> bool {
+    if b.device!=g.device_key {b.maps=0;b.painted=false;b.device=g.device_key}
+    if b.maps==0 {
+        b.level=stack.first_mip
+        // File-backed stacks keep only the raw coarse tail for recovery.
+        let first=if stack.stream==null {stack.first_mip} else {0}
+        let handle=g.stack_source(stack.planes,stack.resolution,stack.cooked,first)
+        if handle==null {return false}
+        b.maps=handle
+    }
+    if !b.painted {
+        let a=stack.paint
+        if a!=null && !g.paint_region(b.maps,a.slice,a.x,a.y,a.w,a.h,a.rgba,a.stride) {return false}
+        b.painted=true
+    }
+    return true
+}
+fn prepare(p:*Palette,b:*Binding,g:*vulkan.Gpu) -> bool {
+    let d=&b.definition
+    let stack=d.stack
+    let images=d.images
+    let standard=d.standard
+    if b.device!=g.device_key {b.maps=0;b.painted=false;b.device=g.device_key}
+    var bound=material.Bound {surface:d.base,key:material.LayerId {}}
+    if stack!=null {
+        if !resident(b,g,stack) {return false}
+        let row=adapter.bind_stack(g,b.maps,stack.finishes,stack.contrast)
+        if row==null {return false}
+        bound=row
+        let decals=stack.projectors
+        if decals!=null && !adapter.attach(g,bound.key,decals[0..stack.count]) {return false}
+    } else {
+        if standard!=null {
+            let row=adapter.bind_opaque(g,standard,false)
+            if row==null {return false}
+            bound=row
+        }
+        let pixels=d.cutout
+        if pixels!=null {
+            if !set_alive(g,b.maps) {
+                let id=g.upload_cutout(pixels,128)
+                if id==null {return false}
+                let token=g.texture_set(texture.Maps {base:id})
+                if token==null {return false}
+                b.maps=token
+            }
+            bound.surface.maps=b.maps
+        }
+        if images!=null {
+            if !set_alive(g,b.maps) {
+                b.maps=p.cache.bind_material(g,images.assets,&images.channels,images.root)
+                if b.maps==0 {return false}
+            }
+            bound.surface.maps=b.maps
+        }
+    }
+    if b.bound.surface.maps!=bound.surface.maps {p.version+=1}
+    b.bound=bound
+    return true
+}
+// Verify the immutable source once at load. Indices into the plan remain
+// stable across devices. On recreation the coarse level is authoritative.
+up fn Palette.watch(p:*Palette,plan:*residency.Plan,id:u64,tail:i64) -> i64 {
+    let index=p.find(id)
+    if index<0 || tail<0 || tail>=16 {return -1}
+    let b=&p.entries.ptr[index]
+    let stack=b.definition.stack
+    if stack==null {return -1}
+    let io=stack.stream
+    if io!=null {
+        let source=io.index
+        if stack.cooked!=null || stack.planes.len!=source.slices || stack.first_mip!=tail {return -1}
+        let dims=source.tables[0].tail_spec(tail)
+        if dims==null || dims.width!=stack.planes[0].w || dims.height!=stack.planes[0].h {return -1}
+        var item=residency.Item {id:id,size:if source.width>source.height {source.width} else {source.height},
+            tail:tail,level:tail,bytes:[0;16]}
+        loop i in 0..(tail+1) {
+            let cost=source.cost(i)
+            if cost==null {return -1}
+            item.bytes[i]=cost.upload
+        }
+        return plan.add(item)
+    }
+    let files=stack.cooked
+    if files==null {return -1}
+    let key=cook.key(stack.planes)
+    if key==null {return -1}
+    let verified=cook.verify(files,key)
+    if verified==null {return -1}
+    var receipt:cook.Ready=verified
+    var q=residency.Item {id:id,size:if files.w>files.h {files.w} else {files.h},tail:tail,
+        level:if b.maps==0 {stack.first_mip} else {b.level},bytes:[0;16]}
+    loop j in 0..(tail+1) {q.bytes[j]=receipt.transfer(j)}
+    let i=plan.add(q)
+    if i>=0 {b.ready=receipt}
+    return i
+}
+// Publish an independently cooked mip tail before submitting any view.
+// Swapping alone never forces a recook or discards the paint texture.
+up fn Palette.detail(p:*Palette,g:*vulkan.Gpu,id:u64,first:i64) -> bool {
+    let index=p.find(id)
+    if index<0 || g.upload_depth!=0 {return false}
+    let b=&p.entries.ptr[index]
+    let stack=b.definition.stack
+    if stack==null || b.device!=g.device_key || b.maps==0 {return false}
+    let io=stack.stream
+    if io!=null {
+        let ready=io.ready(first,g.device_key)
+        if ready==null || ready.stack.source!=io.index.source {return false}
+        var fetched:cook.Ready=ready
+        let changed=g.publish_stack(b.maps,&fetched,0)
+        if changed==null {return false}
+        b.maps=changed;b.level=first;p.epoch=0;p.evicted= -1
+        return io.release()
+    }
+    let files=stack.cooked
+    if files==null {return false}
+    if b.ready==null {
+        let key=cook.key(stack.planes)
+        if key==null {return false}
+        b.ready=cook.verify(files,key)
+    }
+    let verified=b.ready
+    if verified==null || verified.stack.source!=files.source {return false}
+    var receipt:cook.Ready=verified
+    let token=g.publish_stack(b.maps,&receipt,first)
+    if token==null {return false}
+    b.maps=token;b.level=first
+    p.epoch=0;p.evicted= -1
+    return true
+}
+
+// One frame-local key per material. Failed publications restore authoring
+// cursors. Completed device uploads stay private for a subsequent retry.
+up fn Palette.bind(p:*Palette,g:*vulkan.Gpu) -> bool {
+    if p.entries.len==0 {return true}
+    if p.device==g.device_key && p.epoch==g.epoch && p.evicted==g.evicted {return true}
+    if g.upload_depth!=0 {return false}
+    if p.device!=0 && p.device!=g.device_key {p.cache.clear()}
+    let mark=g.layers.len
+    let decals=g.decals.len
+    loop i in 0..p.entries.len {
+        if !prepare(p,&p.entries.ptr[i],g) {
+            g.layers.len=mark;g.decals.len=decals;p.device=0
+            return false
+        }
+    }
+    p.device=g.device_key;p.epoch=g.epoch;p.evicted=g.evicted
+    return true
+}
+
+// After begin(), before any enqueues or capture. All consuming views then
+// see a single published version. A refusal leaves the old one bound.
+up fn Palette.synchronize(p:*Palette,plan:*residency.Plan,g:*vulkan.Gpu) -> bool {
+    if g.draws.len!=0 || g.upload_depth!=0 {return false}
+    loop i in 0..plan.items.len {
+        let row=&plan.items.ptr[i]
+        if row.geometry>=0 {continue}
+        let index=p.find(row.id)
+        if index<0 {return false}
+        let b=&p.entries.ptr[index]
+        let stack=b.definition.stack
+        if stack==null || !resident(b,g,stack) || b.level>row.tail {return false}
+        row.level=b.level
+        let io=stack.stream
+        if io==null {
+            if b.ready==null {return false}
+            continue
+        }
+        let level=io.level()
+        let useful=level==row.want || (level>=row.want && level<row.level)
+        if !io.poll(if useful {level} else { -1 },g.device_key) {return false}
+        if io.active!=null {
+            if io.ready(level,g.device_key)!=null {row.prepared=level} else {row.attempted=true}
+        }
+    }
+    return true
+}
+
+up fn Palette.queue_read(p:*Palette,plan:*residency.Plan,g:*vulkan.Gpu,t:residency.Ticket) -> bool {
+    let index=p.find(t.id)
+    if index<0 || plan.items.ptr[t.index].prepared>=0 {return false}
+    let stack=p.entries.ptr[index].definition.stack
+    if stack==null {return false}
+    let io=stack.stream
+    if io==null {return false}
+    plan.queued(t,io.start(t.level,g.device_key,t.level==0))
+    return true
+}

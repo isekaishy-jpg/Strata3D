@@ -1,0 +1,54 @@
+//! One transfer slot per in-flight batch. The caller owns allocation,
+//! retirement and publication. No queue-wide waits occur here.
+use kit.vk.api as vk
+use kit.strata3d.core.clusters
+use kit.math.linalg as v
+use kit.strata3d.gpu.resources.Buffer
+use kit.strata3d.gpu.vkprocs
+use kit.strata3d.gpu.queues
+
+up type Resident = { flexible:bool=false, skin_id:i64= -1, occluder:bool=false, spans:?*clusters.Tree=null, revision:u64=0, generation:u64=0, prior_offset:u64=0, lod:i64= -1, deviation:f64=0.0, closed:bool=false, center:v.Vec3, extent:v.Vec3, storage: Buffer, index_offset: u64, index_count: u32 }
+up fn Resident.drop_spans(r:*Resident) {
+    let tree=r.spans
+    if tree!=null {tree.destroy();r.spans=null}
+}
+up type PendingCopy = { dst:vk.VkBuffer, dst_offset:u64=0, src_offset:u64, size:u64, slot:i64, replacement:Resident, deform:bool }
+up type UploadSlot = {
+    stage:Buffer=Buffer {}, pool:vk.VkCommandPool=null, cmd:vk.VkCommandBuffer=null,
+    // The transfer timeline value this slot's last submission signals.
+    value:u64=0, pending:bool=false,
+}
+// Replaced mesh storage: free once upload slot `flight` has been reclaimed (-1: already) and the
+// graphics timeline has reached `after` (every frame that could still read it).
+up type PendingFree = { storage:Buffer, flight:i64, after:u64=0 }
+
+// Validation harness only. A one-shot early exit at the same cleanup
+// boundary as failure of an allocation, command recording, or submission.
+up type UploadFault = | None | Stage | Record | Submit
+
+// Records the copies and submits them on `queue` (the dedicated transfer queue where there is one),
+// signalling `line`. Readers do not need a barrier here: every graphics submission waits for the
+// transfer timeline's latest value before its first command.
+up fn UploadSlot.submit(u:*UploadSlot,d:vk.VkDevice,f:*vkprocs.Procs,family:u32,queue:vk.VkQueue,line:*queues.Timeline,copies:[]PendingCopy,fault:UploadFault) -> bool {
+    if u.pool==null {
+        var create_pool=vk.VkCommandPoolCreateInfo {queueFamilyIndex:family}
+        if f.createCommandPool(d,&create_pool,null,&u.pool)!=0 { u.pool=null; return false }
+        var alloc=vk.VkCommandBufferAllocateInfo {commandPool:u.pool,commandBufferCount:1}
+        if f.allocateCommandBuffers(d,&alloc,&u.cmd)!=0 {
+            f.destroyCommandPool(d,u.pool,null); u.pool=null; return false
+        }
+    } else if f.resetCommandPool(d,u.pool,0)!=0 { return false }
+    let cmd=u.cmd
+    var begin=vk.VkCommandBufferBeginInfo {flags:vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}
+    if fault==UploadFault.Record || f.beginCommandBuffer(cmd,&begin)!=0 { return false }
+    loop i in 0..copies.len {
+        let c=&copies[i]
+        var region=vk.VkBufferCopy {srcOffset:c.src_offset,dstOffset:c.dst_offset,size:c.size}
+        f.cmdCopyBuffer(cmd,u.stage.handle,c.dst,1,&region)
+    }
+    if f.endCommandBuffer(cmd)!=0 || fault==UploadFault.Submit { return false }
+    let value=line.submit(f,queue,cmd,null,0,null,0,null)
+    if value==0 { return false }
+    u.value=value
+    return true
+}

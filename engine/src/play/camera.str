@@ -186,7 +186,7 @@ fn VirtualCamera.place_attach(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose
     var eye = res.eye
     let sc = t.scene
     if c.attach.clear && sc != null {
-        var pc = cl.PhysicsClearance { bodies: sc.colliders(), tri_mesh: sc.mesh, mask: sc.mask }
+        var pc = cl.PhysicsClearance { bodies: sc.colliders(), tri_mesh: sc.mesh, space: sc.space, mask: sc.mask }
         eye = pc.resolve(res.raw_eye, eye, c.attach.clearance).eye
         c.attach.stab.eye = eye
     }
@@ -197,7 +197,7 @@ fn VirtualCamera.place_attach(c: *VirtualCamera, t: *CameraStep, p: *follow.Pose
 fn clear_distance(sc: ?*scene.Scene, from: v.Vec3, to: v.Vec3, radius: f64) -> f64 {
     let full = to.sub(from).length()
     if sc == null || full < 1e-9 { return full }
-    var pc = cl.PhysicsClearance { bodies: sc.colliders(), tri_mesh: sc.mesh, mask: sc.mask }
+    var pc = cl.PhysicsClearance { bodies: sc.colliders(), tri_mesh: sc.mesh, space: sc.space, mask: sc.mask }
     let r = pc.resolve(from, to, radius)
     return r.eye.sub(from).length()
 }

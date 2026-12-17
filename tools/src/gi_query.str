@@ -1,0 +1,53 @@
+//! Headless S3GI query. Read only the eight neighbouring pages.
+use kit.strata3d.assets.lightmap
+use kit.strata3d.assets.volume
+use kit.math.linalg as v
+use std.env
+use std.mem
+use std.fmt
+use std.math as m
+fn number(s:str) -> ?f64 {
+    var sign=1.0;var first=0
+    if s.len>0 && s[0]=='-' {sign= -1.0;first=1}
+    var scale=0.0;var x=0.0;var digits=0
+    loop i in first..s.len {
+        let c=s[i]
+        if c=='.' && scale==0.0 {scale=0.1;continue}
+        if c<'0' || c>'9' {return null}
+        let d=(c-'0') as f64
+        if scale==0.0 {x=x*10.0+d} else {x+=scale*d;scale*=0.1}
+        digits+=1
+    }
+    if digits==0 || x>=1e7 {return null}
+    return sign*x
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    if args.len!=8 {fmt.println("gi_query FILE.s3gi x y z nx ny nz");return 1}
+    var x=[0.0;6]
+    loop i in 0..6 {
+        let k=number(args.ptr[i+2])
+        if k==null {return 2}
+        x[i]=k
+    }
+    let p=v.vec3(x[0],x[1],x[2])
+    let normal=v.vec3(x[3],x[4],x[5])
+    if normal.length()<1e-8 {return 3}
+    let n=normal.normalize()
+    let info=lightmap.inspect(args.ptr[1])
+    if info==null {return 4}
+    let g=info.grid
+    let handle=lightmap.open(args.ptr[1],g,info.deps)
+    if handle==null {return 5}
+    var file:lightmap.Reader=handle;defer file.close()
+    var a=volume.Volume.new(g);defer a.destroy()
+    let f=p.add(n.scale(0.075*g.pitch)).sub(g.origin).scale(1.0/g.pitch)
+    loop i in 0..8 {
+        let j=g.index(m.floor(f.x) as i64+i%2,m.floor(f.y) as i64+i/2%2,m.floor(f.z) as i64+i/4)
+        if j<0 || !file.page(&a,j,0) {return 6}
+    }
+    let q=a.query(p,n,0)
+    fmt.println("E/pi=({},{},{}) coverage={} visibility={} bytes={} geometry={} materials={} lighting={}",
+        q.light.x,q.light.y,q.light.z,q.weight,q.visibility,file.file.bytes,info.deps.geometry,info.deps.materials,info.deps.lighting)
+    return 0
+}

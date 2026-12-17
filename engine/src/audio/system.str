@@ -11,6 +11,8 @@
 //! never sees a pointer into it.
 use kit.math.linalg as v
 use kit.audio.engine as eng
+use kit.audio.effects as audio_fx
+use kit.audio.spatial
 use kit.audio.device as dev
 use kit.audio.source_base as sb
 use kit.audio.resource
@@ -168,6 +170,7 @@ type State = {
     occluder: ?Occluder = null,
     paused: bool = false,
     focus_id: i64 = 0,
+    occlusion_wait: f64 = 0.0,      // seconds until occlusion is next updated
     context: ?*dev.Context = null,   // the null backend's, when asked for
     retry: f64 = 0.0,                // seconds until the next try to reopen a lost device
     governor:Governor=Governor{},
@@ -491,7 +494,7 @@ fn State.occlude_all(st: *State) {
             let n = sl.fx
             let snd = sl.sound
             if n == null || snd == null || !snd.is_playing() { continue }
-            let a = o.blocked(sl.at, st.listener)
+            let a = math.min_f64(math.max_f64(o.blocked(sl.at, st.listener), 0.0), 1.0)
             if math.abs_f64(a - sl.occluded) > 1e-3 { sl.occluded = a muffle(n, a) }
         }
     }
@@ -572,7 +575,12 @@ up fn AudioSystem.tick(s: *AudioSystem, dt: f64) {
     if st.mixer.tick(dt) { st.apply_mix(frames) }
     _ = st.rooms.step(st.listener, dt)
     st.apply_room(frames)
-    st.occlude_all()
+    // Twenty times a second: the voices' filters glide between updates, and each update casts rays.
+    st.occlusion_wait -= dt
+    if st.occlusion_wait <= 0.0 {
+        st.occlusion_wait = 0.05
+        st.occlude_all()
+    }
     st.balance(dt)
 }
 
@@ -828,11 +836,21 @@ fn State.start_slot(st: *State, cs: *CueState, slot: i64, at: v.Vec3, positional
     if snd == null { return }
     let c = &cs.cue
     stop_now(snd)
+    sl.occluded = 0.0
+    let filter = sl.fx
+    if filter != null { filter.reset_voice() }
     let host=sl.hosted;if host!=null{host.restart()}
     // A fade-out leaves a stop time behind; clear it, or the sound would stop again at once.
     snd.reset_start_time()
     snd.reset_stop_time_and_fade()
-    snd.seek_to_pcm_frame(0) catch {}
+    snd.rewind_for_reuse()
+    snd.set_pan(0.0)
+    snd.set_pan_mode(audio_fx.PanMode.Balance)
+    snd.set_positioning(spatial.Positioning.Absolute)
+    snd.set_pinned_listener_index(0)
+    snd.set_direction(0.0,0.0,-1.0)
+    snd.set_cone(6.283185,6.283185,0.0)
+    snd.set_directional_attenuation_factor(1.0)
     let quieter = c.volume_jitter*cs.random()
     snd.set_volume((c.volume*(1.0 - quieter)) as f32)
     let semis = (cs.random()*2.0 - 1.0)*c.pitch_jitter
@@ -848,8 +866,7 @@ fn State.start_slot(st: *State, cs: *CueState, slot: i64, at: v.Vec3, positional
     let seconds = if fade < 0.0 { c.fade_in } else { fade }
     let length = (seconds*st.rate() as f64) as i64
     if when > 0 { snd.set_start_time_in_pcm_frames(when) }
-    // An immediate fade begins on the sound's first frame, scheduled or not. (A fade scheduled for
-    // the start time would be counted from the start of the engine's block, and land late.)
+    // An immediate fade begins on the sound's first frame, scheduled or not.
     if length > 0 { snd.set_fade_in_pcm_frames(0.0, 1.0, length) } else { snd.set_fade_in_pcm_frames(1.0, 1.0, 0) }
     snd.start() catch {}
     sl.gen += 1
@@ -1011,7 +1028,7 @@ up fn AudioSystem.occlude(s: *AudioSystem, vo: Voice, amount: f64) {
     if st == null || s.sound(vo) == null { return }
     let sl = &st.cues.ptr[vo.cue].slots.ptr[vo.slot]
     let n = sl.fx
-    if n != null { sl.occluded = amount muffle(n, amount) }
+    if n != null { sl.occluded = math.min_f64(math.max_f64(amount, 0.0), 1.0) muffle(n, sl.occluded) }
 }
 
 /// Stops a voice at engine frame `when`, fading out over the `seconds` before it.

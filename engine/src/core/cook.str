@@ -1,0 +1,81 @@
+//! Deterministic CPU cooking. File buffers returned by this module belong
+//! to the supplied allocator. Keep them immutable until the upload is staged.
+use kit.texture.bake
+use kit.texture.pages
+use std.mem
+
+up let VERSION:u32=1
+up type Stack={
+    source:u64,w:i64,h:i64,slices:i64,compressed:bool,
+    files:[4]str=["";4],
+}
+up fn key(planes:[]bake.Maps) -> ?u64 {
+    if planes.len<1 || planes.len>4 {return null}
+    let w=planes[0].w;let h=planes[0].h;let size=bake.plane_size(w,h)
+    if size==0 {return null}
+    var digest=(w as u64<<32)|h as u64
+    loop j in 0..planes.len {
+        let p=&planes[j]
+        if p.w!=w || p.h!=h || p.plane!=size || p.data.len!=4*size {return null}
+        digest=(digest^bake.digest(p.data.ptr[0..p.data.len]))*%1099511628211
+    }
+    return digest
+}
+fn encoding(k:i64,bc:bool) -> u32 {
+    return if bc && (k==0 || k==3) {pages.BC3} else {pages.RGBA8}
+}
+up fn Stack.valid(s:*Stack,expected:u64) -> bool {
+    if s.source!=expected || s.slices<1 || s.slices>4 || bake.plane_size(s.w,s.h)==0 {return false}
+    loop i in 0..4 {
+        let file=s.files[i]
+        let d=pages.open(file,2147483648)
+        if d==null || d.spec.source!=expected || d.spec.slices!=s.slices || d.spec.width!=s.w ||
+            d.spec.height!=s.h || d.spec.generator!=VERSION || d.spec.role!=i as u32+1 ||
+            d.spec.format!=encoding(i,s.compressed) {return false}
+    }
+    return true
+}
+// A receipt borrows immutable storage, like a pages.Directory. Verification
+// belongs to loading. Editing a source requires a new receipt and generation.
+up type Ready={stack:Stack}
+up fn verify(s:*Stack,source:u64) -> ?Ready {
+    if !s.valid(source) {return null}
+    return Ready {stack:s.*}
+}
+up fn Ready.transfer(r:*Ready,first:i64) -> i64 {
+    // Exact staging footprint with conservative trailing alignment.
+    var bytes=0
+    loop k in 0..4 {
+        let file=r.stack.files[k]
+        let d=pages.inspect(file,file.len,2147483648)
+        if d==null || first<0 || first>=d.spec.levels() {return 0}
+        loop j in first..d.spec.levels() {
+            let page=d.page(0,j)
+            if page==null {return 0}
+            bytes+=((page.length+15)/16)*16*r.stack.slices
+        }
+    }
+    return bytes
+}
+up fn stack(planes:[]bake.Maps,compressed:bool,budget:i64,a:mem.Allocator) -> ?Stack {
+    let digest=key(planes)
+    if digest==null {return null}
+    var result=Stack {source:digest,w:planes[0].w,h:planes[0].h,slices:planes.len,compressed:compressed}
+    var spec=pages.Spec {width:result.w,height:result.h,source:digest,slices:planes.len,role:1,generator:VERSION}
+    var cost=0
+    loop k in 0..4 {
+        spec.role=k as u32+1;spec.format=encoding(k,compressed)
+        cost+=spec.bytes()
+    }
+    if cost>budget {return null}
+    loop k in 0..4 {
+        spec.role=k as u32+1;spec.format=encoding(k,compressed)
+        let size=spec.bytes()
+        var inputs=[planes[0].channel(k);4]
+        loop j in 1..planes.len {inputs[j]=planes[j].channel(k)}
+        let data=mem.try_alloc_bytes(a,size)
+        if data==null || !pages.cook(spec,inputs[0..planes.len],data[0..size]) {return null}
+        result.files[k]=data[0..size]
+    }
+    return result
+}

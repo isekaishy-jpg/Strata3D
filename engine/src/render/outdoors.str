@@ -1,0 +1,204 @@
+//! Apply immediately after begin, before local lights. One cache per device.
+use kit.strata3d.core.media
+use kit.strata3d.environment.weather
+use kit.strata3d.effects.particles
+use kit.math.linalg as v
+use kit.strata3d.water.waves
+use kit.strata3d.core.emitters
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.render.render
+use kit.strata3d.render.settings
+use std.math as m
+
+// Same irradiance, wind, density and coverage for surface, water and
+// cloud lighting. Reflections use the cheaper single-layer sky.
+// The water grid: radius in metres and vertices per side, fine on High (F8: row 163).
+let GRID_RADIUS:f64=320.0
+let GRID_FINE:i64=384
+let GRID_SHEET:i64=176
+up fn marine(w:*weather.Weather,high:bool) -> media.Settings {
+    // The ambient follows the sky: the outdoors system fills it every frame (F6).
+    return media.Settings {enabled:true,far:15000.0,curve:3.65,falloff:w.falloff,
+        tile_x:if high {12} else {20},tile_y:if high {12} else {20},slices:if high {96} else {64},
+        fog:media.Medium {scattering:v.vec3(0.79,0.92,1.08).scale(w.haze),g:0.26,
+            absorption:v.vec3(0.06,0.08,0.17).scale(w.haze)},sky_ambient:true,wind:w.wind,
+        clouds:true,coverage:w.coverage,altitude:w.height,thickness:w.height*0.38,cloud_period:5800.0,
+        cloud_tile:if high {3} else {4},cloud_steps:if high {28} else {16},cloud_mass:0.013,history:0.0}
+}
+up type System = {
+    sky:weather.Weather=weather.Weather {}, sea:waves.Ocean=waves.coastal(),
+    // Linear extinction (inverse metres), index of refraction and in-scattered radiance.
+    extinction:v.Vec3=v.vec3(0.345,0.132,0.094),ior:f64=1.333,
+    scatter:v.Vec3=v.vec3(0.009,0.061,0.092),
+    // 1 foam, 2 path, 3 reflection source, 4 transmission, 5 reflection,
+    // 6 normal, 7 roughness/metal/occlusion, 8 base colour. Zero is lit.
+    inspection:i64=0,
+    // Water-only screen reflections use existing opaque depth and shading.
+    screen_reflections:bool=false,piles:[16]waves.Pile=[waves.Pile {};16],
+    wake:waves.Wake=waves.Wake {}, time:f64=0.0, level:f64=0.0,
+    enabled:bool=true, high:bool=false,inspect_sea:bool=false, effective:bool=false, depth:bool=false,
+    device:u64=0, dome:i64= -1, sheet:i64= -1, fine:i64= -1,
+    projection:weather.Projection=weather.Projection {},
+    shadows:weather.ShadowTile=weather.ShadowTile {},
+    sky_light:weather.Skylight=weather.Skylight {},
+    // Ambient as SH2 of the sky (F2 stage A), recomputed only when its inputs change.
+    sky_sh:weather.SkySh=weather.SkySh {}, sh_inputs:[12]f64=[-1.0;12],
+    columns:weather.Columns=weather.columns(), tile:[64][4]f32=[[0.0;4];64], ready:bool=false,
+}
+// Cached periodic density field. Wind and sun change lookup coordinates,
+// so sky, reflected rays and shadow receivers share a stable world function.
+fn System.cache(s:*System) {
+    if s.ready {return}
+    var seed:u32=312893
+    loop i in 0..64 {
+        loop j in 0..4 {
+            seed=seed*%1664525+%1013904223
+            s.tile[i][j]=(seed>>8) as f32/16777216.0
+        }
+    }
+    s.ready=true
+}
+// Water and the visible dome consume the same illumination independently.
+up fn System.apply_layers(s:*System,r:*render.Renderer,visible_sky:bool,water:bool) -> bool {
+    s.effective=false; s.depth=false
+    let g=r.gpu
+    if !s.enabled || (!visible_sky && !water) || g==null {return true}
+    if g.device_key!=s.device {
+        s.device=g.device_key; s.dome= -1; s.sheet= -1; s.fine= -1
+    }
+    if visible_sky && s.dome<0 {
+        var sphere=geometry.sphere(16,24); defer sphere.destroy()
+        let id=g.upload(&sphere)
+        if id==null {return false}
+        s.dome=id
+    }
+    let slot=if s.high {&s.fine} else {&s.sheet}
+    if water && slot.*<0 {
+        var ocean=waves.grid(if s.high {GRID_FINE} else {GRID_SHEET},GRID_RADIUS); defer ocean.destroy()
+        let id=g.upload(&ocean)
+        if id==null {return false}
+        slot.*=id
+    }
+    let w=&s.sky
+    let exposure=g.scene.exposure
+    g.scene.clear()
+    g.scene.exposure=exposure
+    g.scene.seconds=s.time as f32
+    g.wind.weather(w.wind.x,w.wind.z,s.time)
+    if !emitters.sun(&g.scene,w.sun(),emitters.Power {rgb:w.energy()}) {return false}
+    s.cache()
+    var projected=&s.shadows
+    g.climate[53]=[0.0 as f32;4]
+    if g.allow_volume && g.allow_clouds && g.medium.enabled && g.medium.clouds && g.medium.valid() {
+        s.projection.refresh(&g.medium,w.sun())
+        projected=&s.projection.tile
+        g.climate[53][0]=(16.0/g.medium.cloud_period) as f32
+    } else {s.shadows.update(w.coverage,&s.tile[0])}
+    loop i in 0..16 {loop j in 0..4 {g.climate[56+i][j]=m.f32_from_bits(projected.packed[i][j])}}
+    loop i in 0..64 {g.climate[72+i]=s.tile[i]}
+    s.sky_light.update(&s.columns,w)
+    // Diffuse irradiance over pi and a rough horizon reflection. Match
+    // the direct-light scale once, keeping the per-scene ambient gain.
+    let daylight=m.clamp_f64(w.sun().y*4.0+0.22,0.0,1.0)
+    let overcast=m.clamp_f64((w.coverage-0.26)*1.27,0.0,1.0)
+    let strength=m.clamp_f64(w.irradiance/4.2,0.0,4.0)
+    let diffuse=s.sky_light.up_rgb.scale(0.55*strength).lerp(w.tint.scale(0.42*daylight),overcast).add(w.tint.scale(0.24-0.195*daylight))
+    let horizon=s.sky_light.horizon.scale(strength).lerp(w.tint.scale(0.62*daylight),overcast).add(w.tint.scale(0.042))
+    g.climate[54]=[diffuse.x as f32,diffuse.y as f32,diffuse.z as f32,1.0]
+    // One scale for sun and sky (F6): the dome and sky reflections follow the sun's strength as the
+    // ambient above does (row 161 x; w flags it set).
+    g.climate[161]=[strength as f32,0.0,0.0,1.0]
+    // The same recipe split by shape: the clear sky's share follows its actual radiance (brighter
+    // towards the sun), the overcast and tint shares are a flat upper hemisphere, the ground the
+    // old blend's lower end. Rows 152..160: irradiance over pi as SH2 (row 152 w flags them valid).
+    let clear_up=s.sky_light.up_rgb.scale(0.55*strength*(1.0-overcast))
+    let flat=w.tint.scale(0.42*daylight*overcast).add(w.tint.scale(0.24-0.195*daylight))
+    let ground=v.vec3(diffuse.x*0.2,diffuse.y*0.19,diffuse.z*0.17)
+    let sun=w.sun()
+    let inputs=[sun.x,sun.y,sun.z,clear_up.x,clear_up.y,clear_up.z,flat.x,flat.y,flat.z,ground.x,ground.y,ground.z]
+    var stale=false
+    loop k in 0..12 {if m.abs_f64(inputs[k]-s.sh_inputs[k])>1e-7 {stale=true}}
+    if stale {s.sky_sh=weather.sky_sh(&s.columns,sun,clear_up,flat,ground); s.sh_inputs=inputs}
+    loop k in 0..9 {
+        let c=s.sky_sh.c[k]
+        g.climate[152+k]=[c.x as f32,c.y as f32,c.z as f32,if k==0 {1.0} else {0.0}]
+    }
+    // Fog and cloud ambient (F6): an isotropic medium in-scatters the sky's mean radiance, which is
+    // the SH2 constant term times Y00 (the irradiance-over-pi SH averages to it). Only for a medium
+    // that asks (`sky_ambient`); an app's own ambient is kept.
+    if g.medium.enabled && g.medium.sky_ambient {g.medium.ambient=s.sky_sh.c[0].scale(0.282095)}
+    g.climate[55]=[horizon.x as f32,horizon.y as f32,horizon.z as f32,overcast as f32]
+    loop i in 0..32 {g.climate[i]=s.columns.samples[i]}
+    loop i in 0..4 {
+        let a=s.sea.waves[i]
+        g.climate[32+i]=[a.x as f32,a.z as f32,a.k as f32,a.omega as f32]
+        g.climate[36+i]=[a.a as f32,a.q as f32,0.0,0.0]
+    }
+    // Detail bands for the water's shading normal (F8): the fan's axis and steepness in row 162 (the
+    // bands themselves are constant tables in the shader).
+    let axis=waves.fan(w.wind,v.vec3(s.sea.waves[0].x,0.0,s.sea.waves[0].z))
+    g.climate[162]=[axis[0] as f32,axis[1] as f32,axis[2] as f32,0.0]
+    // The water grid's shape, for the vertex shader's spacing (F8).
+    g.climate[163]=[GRID_RADIUS as f32,(if s.high {GRID_FINE} else {GRID_SHEET}) as f32,0.0,0.0]
+    g.climate[40]=[w.wind.x as f32,w.wind.z as f32,w.height as f32,w.coverage as f32]
+    g.climate[41]=[w.haze as f32,w.falloff as f32,w.shadow as f32,w.aerosol as f32]
+    g.climate[42]=[w.tint.x as f32,w.tint.y as f32,w.tint.z as f32,s.level as f32]
+    g.climate[43]=[if s.high {1.0 as f32} else {0.0 as f32},if water {1.0 as f32} else {0.0 as f32},w.cirrus as f32,s.inspection as f32]
+    if water && s.screen_reflections && (r.requested.effects&settings.TRACE)!=0 {g.climate[43][1]=2.0}
+    g.climate[37][3]=m.clamp_f64(s.ior,1.001,2.5) as f32
+    g.climate[38][2]=s.extinction.x as f32;g.climate[38][3]=s.extinction.y as f32
+    g.climate[39][2]=s.extinction.z as f32
+    g.climate[39][3]=m.f32_from_bits((m.clamp_f64(s.scatter.x,0.0,1.0)*1023.0+0.5) as u32 |
+        ((m.clamp_f64(s.scatter.y,0.0,1.0)*1023.0+0.5) as u32<<10) |
+        ((m.clamp_f64(s.scatter.z,0.0,1.0)*1023.0+0.5) as u32<<20))
+    loop i in 0..8 {
+        let a=s.wake.events[i]
+        g.climate[44+i]=[a.x as f32,a.z as f32,a.start as f32,a.strength as f32]
+    }
+    loop i in 0..16 {
+        let b=s.piles[i]
+        g.climate[136+i]=[b.x as f32,b.z as f32,b.radius as f32,b.strength as f32]
+    }
+    g.outdoors=true
+    let eye=r.camera.eye
+    // Wave and wake rows end at 51. Reserve 52..55 for camera and
+    // projection and irradiance data, 56..71 for packed shadows and 72..135 for density.
+    g.climate[52]=[(s.level+(if water {s.sea.sample(eye.x,eye.z,s.time).point.y} else {0.0})) as f32,
+        0.0,0.0,if s.inspect_sea {1.0 as f32} else {0.0 as f32}]
+    if visible_sky {
+        var sky=[material.Instance {}]
+        sky[0].surface.flags=material.SKY
+        sky[0].x[0]=8192.0; sky[0].y[1]=8192.0; sky[0].z[2]=8192.0
+        sky[0].x[3]=eye.x as f32; sky[0].y[3]=eye.y as f32; sky[0].z[3]=eye.z as f32
+        if !g.enqueue(s.dome,sky[0..1]) {return false}
+    }
+    if water {
+        var plane=[material.Instance {}]
+        plane[0].surface.flags=material.OCEAN
+        plane[0].x[3]=eye.x as f32; plane[0].z[3]=eye.z as f32
+        plane[0].y[3]=s.level as f32
+        if !g.enqueue(slot.*,plane[0..1]) {return false}
+        s.depth=g.light.pass.ready() && !g.coverage
+    }
+    s.effective=true
+    return true
+}
+
+up fn System.apply(s:*System,r:*render.Renderer,water:bool) -> bool {
+    return s.apply_layers(r,true,water)
+}
+
+// Emit from the same impact used by the wave shader. World-space
+// particles retain their origin when the next event moves the source.
+up fn System.splash(s:*System,pool:*particles.Pool,source:i64,point:v.Vec3,strength:f64) -> i64 {
+    if source<0 || source>=pool.count || pool.sources[source].local || !(strength>0.0) {return 0}
+    let power=m.min_f64(1.0,strength)
+    let query=s.sea.sample(point.x,point.z,s.time)
+    s.wake.push(point,s.time,power)
+    let emitter=&pool.sources[source]
+    emitter.origin=v.vec3(point.x,s.level+query.point.y,point.z)
+    emitter.velocity=query.velocity.add(query.normal.scale(1.1+power*2.0))
+    return pool.burst(source,m.max_i64(1,(power*24.0) as i64))
+}
+

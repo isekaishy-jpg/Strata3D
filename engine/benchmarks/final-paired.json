@@ -1,0 +1,16 @@
+[
+  {"trial":"empty","build":"firstPass","CPU record":[21,45,79],"Draw preparation":[0,2,2],"Queued frame":[1055,1394,1538],"GPU total":[75,77,77]},
+  {"trial":"empty","build":"final","CPU record":[25,51,65],"Draw preparation":[1,2,3],"Queued frame":[1065,1398,1493],"GPU total":[76,77,78]},
+  {"trial":"fifo","build":"firstPass","CPU record":[128,186,223],"Draw preparation":[18,31,55],"Queued frame":[4903,16141,16863],"GPU total":[4419,4881,5107]},
+  {"trial":"fifo","build":"final","CPU record":[127,169,236],"Draw preparation":[18,21,28],"Queued frame":[4850,15972,16578],"GPU total":[4547,4881,5022]},
+  {"trial":"simple","build":"firstPass","CPU record":[53,84,111],"Draw preparation":[18,23,34],"Queued frame":[1806,2255,2875],"GPU total":[738,928,1040]},
+  {"trial":"simple","build":"final","CPU record":[34,68,93],"Draw preparation":[15,22,34],"Queued frame":[1638,2045,2141],"GPU total":[603,786,864]},
+  {"trial":"simple-multi","build":"firstPass","CPU record":[64,94,132],"Draw preparation":[15,19,34],"Queued frame":[2469,2899,3262],"GPU total":[1419,1700,1818]},
+  {"trial":"simple-multi","build":"final","CPU record":[87,120,148],"Draw preparation":[17,26,34],"Queued frame":[2516,3012,3149],"GPU total":[1392,1678,1814]},
+  {"trial":"study","build":"firstPass","CPU record":[134,176,268],"Draw preparation":[19,22,35],"Queued frame":[5728,6216,6340],"GPU total":[4346,4747,4932]},
+  {"trial":"study","build":"final","CPU record":[140,184,755],"Draw preparation":[20,34,48],"Queued frame":[5841,6367,6719],"GPU total":[4381,4923,5030]},
+  {"trial":"instances100k","build":"firstPass","CPU record":[2682,3654,4017],"Draw preparation":[1571,2327,3453],"Queued frame":[6971,8526,9861],"GPU total":[1458,1880,1935]},
+  {"trial":"instances100k","build":"final","CPU record":[1315,1993,2555],"Draw preparation":[1517,2736,3595],"Queued frame":[5548,7258,9186],"GPU total":[1394,1782,1942]},
+  {"trial":"instances-taa","build":"firstPass","CPU record":[414,666,890],"Draw preparation":[139,247,407],"Queued frame":[2397,3069,3625],"GPU total":[782,983,1099]},
+  {"trial":"instances-taa","build":"final","CPU record":[400,603,792],"Draw preparation":[163,268,295],"Queued frame":[2331,2944,3146],"GPU total":[709,895,1018]}
+]

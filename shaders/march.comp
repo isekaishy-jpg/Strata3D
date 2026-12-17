@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WRITE_MASKS
+#include "lights.glsl"
+#include "lighting/media.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+void main(){
+    uvec4 size=uvec4(mediumRow(0u));
+    uvec2 xy=gl_GlobalInvocationID.xy;
+    if(any(greaterThanEqual(xy,size.xy))) return;
+    vec2 ndc=(vec2(xy)+.5)*2./vec2(size.xy)-1.;
+    float factor=length(vec3(ndc.x/camera.right.w,ndc.y/camera.vertical.w,1.));
+    vec3 range=mediumRow(1u).xyz;
+    uint src=volumeStart()+uint(mediumRow(10u).w)*size.w;
+    uint dst=volumeStart()+2u*size.w;
+    vec3 T=vec3(1.),L=vec3(0.);
+    float a=range.x;
+    for(uint k=0u;k<size.z;k++){
+        uint idx=volumeIndex(uvec3(xy,k),size.xyz);
+        float b=boundary(float(k+1u)/float(size.z),range);
+        float lengthM=(b-a)*factor;
+        MediumPair v=decodeMedium(src+idx);
+        vec3 optical=v.t*lengthM;
+        vec3 transmittance=exp(-optical);
+        vec3 distanceM=mix((1.-transmittance)/max(vec3(1e-12),v.t),
+            lengthM*(1.-.5*optical),lessThan(optical,vec3(1e-4)));
+        L+=T*v.s*distanceM;
+        T*=transmittance;
+        storeMedium(dst+idx,MediumPair(L,T,v.diagnostic,v.shadow));
+        a=b;
+    }
+}

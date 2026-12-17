@@ -1,0 +1,68 @@
+//! Feedback from completed GPU submissions. One controller per view.
+//! Scale changes affect only scene rasterization, never UI or allocation.
+use kit.strata3d.gpu.timing
+use std.math as m
+
+up type Policy={
+    target_us:i64=8333,hold:i64=24,step:i64=5,minimum:i64=50,maximum:i64=100,
+    deadband:f64=0.08,
+}
+up fn Policy.valid(p:Policy) -> bool {
+    return p.minimum>=50 && p.maximum<=100 && p.maximum>=p.minimum && p.step>0 && p.step<=25 &&
+        p.hold>=2 && p.hold<=3600 && p.target_us>=250 && p.target_us<=1000000 && p.deadband>=0.02 && p.deadband<=0.4
+}
+up type Controller={
+    policy:Policy=Policy {},scale:i64=100,elapsed:i64=0,pressure:i64=0,
+    last:u64=0,device:u64=0,view:u64=0,average:f64=0.0,changes:i64=0,
+    width:u32=0,height:u32=0,started:bool=false,
+}
+up fn Controller.reset(c:*Controller) {
+    c.elapsed=0;c.pressure=0;c.average=0.0
+}
+up fn Controller.observe(c:*Controller,s:*timing.FrameStats,visible:bool) -> bool {
+    let p=c.policy
+    if !p.valid() || !visible || s.timing!=timing.Availability.Ready || s.gpu_us<=0 ||
+        s.display_w==0 || s.display_h==0 || s.view!=c.view || (c.started && c.device==s.device && s.frame<=c.last) {return false}
+    if !c.started || c.device!=s.device || c.width!=s.display_w || c.height!=s.display_h {
+        c.reset();c.device=s.device;c.width=s.display_w;c.height=s.display_h;c.started=true
+    }
+    c.last=s.frame
+    let t=s.gpu_us as f64
+    c.average=if c.average==0.0 {t} else {0.84*c.average+0.16*t}
+    let ratio=c.average/p.target_us as f64
+    let delta=if ratio>1.0+p.deadband {-1} else if ratio<1.0-p.deadband {1} else {0}
+    if delta==0 || delta*c.pressure<0 {c.pressure=0}
+    c.pressure=m.max_i64(-8,m.min_i64(8,c.pressure+delta))
+    c.elapsed=m.min_i64(p.hold,c.elapsed+1)
+    if c.elapsed<p.hold || (c.pressure<4 && c.pressure> -4) {return false}
+    let next=m.max_i64(p.minimum,m.min_i64(p.maximum,c.scale+p.step*delta))
+    if next==c.scale {return false}
+    c.scale=next;c.changes+=1;c.reset()
+    return true
+}
+
+up type Raster={
+    initial:u32=0,enabled:bool=false,automatic:bool=false,debug:u32=0,
+    feedback:Controller=Controller {},active:bool=false,
+    width:u32=0,height:u32=0,
+}
+up fn Raster.select(r:*Raster,t:*timing.Timeline,eligible:bool,w:u32,h:u32) {
+    r.active=(r.enabled || r.debug!=0) && eligible && r.feedback.scale>=50 && r.feedback.scale<=100
+    r.width=w;r.height=h
+    if !r.active {return}
+    if r.automatic {
+        r.feedback.view=t.view
+        loop i in 0..t.frames.len {
+            var s=t.recent(i)
+            if s==null {break}
+            if s.view==t.view && s.display_w==w && s.display_h==h && s.settings==t.settings {
+                var sample:timing.FrameStats=s
+                _=r.feedback.observe(&sample,true);break
+            }
+        }
+    }
+    let percent=if r.enabled {r.feedback.scale as u32} else {100 as u32}
+    r.width=(w*percent+99)/100;r.height=(h*percent+99)/100
+}
+up type Push={valid:u32,w:u32,h:u32,debug:u32,offset:[4]f32}
+

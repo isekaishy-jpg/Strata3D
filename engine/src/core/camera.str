@@ -42,6 +42,8 @@ up type Camera = {
     forward: v.Vec3 = v.Vec3 { z: 1.0 },
     focal: f64 = 1.0, // focal length in units of image height
     near: f64 = 0.2,
+    // Optional world horizontal half-space for reflected cameras only.
+    reflection_height:?f64=null,
 }
 
 up fn look_at(eye: v.Vec3, target: v.Vec3, focal: f64) -> Camera {

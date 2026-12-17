@@ -70,6 +70,179 @@ fn skip(s: *system.AudioSystem, frames: i64) {
     render_into(s, buf, frames)
 }
 
+fn peak_window(s: *system.AudioSystem, frames: i64) -> f64 {
+    let buf = mem.alloc_array[f32](&mem.heap, frames * 2)
+    defer mem.free_array[f32](&mem.heap, buf, frames * 2)
+    render_into(s, buf, frames)
+    var peak = 0.0
+    loop i in 0..frames * 2 { peak = math.max_f64(peak, math.abs_f64(buf[i] as f64)) }
+    return peak
+}
+
+test "stop cancels pending bar starts and every audible crossfade voice" {
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let beat = music.Tempo { bpm: 120.0, beats_per_bar: 4 }
+    let a = m.clip(&s, tone(300.0, 0.3, 1), beat)
+    let b = m.clip(&s, tone(500.0, 0.3, 1), beat)
+    loop mode in 0..4 {
+        let start = s.now()
+        assert(m.play(&s, a, 0.0, music.Sync.Now) == start)
+        let first = m.voice
+        skip(&s, 4800)
+        let at = m.play(&s, b, 0.2, music.Sync.Bar)
+        let second = m.voice
+        assert(at == start + 96000)
+        if mode == 1 { skip(&s, at + 2400 - s.now()) }
+        if mode == 2 {
+            m.stop(&s, 0.0, music.Sync.Bar)
+            assert(peak_window(&s, 4800) > 0.1)
+            skip(&s, at - s.now())
+        } else {
+            m.stop(&s, if mode == 3 { 0.05 } else { 0.0 }, music.Sync.Now)
+            if mode == 3 {
+                assert(peak_window(&s, 480) > 0.1)
+                skip(&s, 1920)
+            }
+        }
+        assert(m.playing(&s) == -1)
+        assert(peak_window(&s, 105600) < 0.000001)
+        assert(!s.playing(first) && !s.playing(second))
+    }
+}
+
+// A constant signal makes each rendered sample a direct measurement of gain.
+fn level_clip() -> music.Clip {
+    let clip = tone(0.0, 0.0, 1)
+    let data = clip.data
+    if data != null {
+        loop i in 0..SR*2 { data[i] = 0.25 }
+    }
+    return clip
+}
+
+fn check_level(buf: *f32, frame: i64, expected: f64) {
+    loop ch in 0..2 { assert(math.abs_f64(buf[frame*2 + ch] as f64 - expected) < 0.000001) }
+}
+
+test "scheduled switches and stops preserve the running fade until the exact frame" {
+    loop mode in 0..3 {
+        var s = started()
+        defer s.free()
+        var m = music.Music {}
+        let beat = music.Tempo { bpm: 120.0, beats_per_bar: 4 }
+        let a = m.clip(&s, level_clip(), beat)
+        let b = m.clip(&s, tone(0.0, 0.0, 1), beat)
+        let n = 100801
+        let buf = mem.alloc_array[f32](&mem.heap, n*2)
+        defer mem.free_array[f32](&mem.heap, buf, n*2)
+        assert(m.play(&s, a, 1.0, music.Sync.Now) == 0)
+        render_into(&s, buf, 7200)
+        if mode == 1 {
+            m.stop(&s, 0.1, music.Sync.Bar)
+        } else {
+            assert(m.play(&s, b, 0.1, music.Sync.Bar) == 96000)
+        }
+        if mode == 2 { assert(m.play(&s, a, 0.0, music.Sync.Now) == 7200) }
+        // Offset the subsequent blocks so the bar falls inside a render.
+        render_into(&s, &buf[14400], 37)
+        render_into(&s, &buf[14474], n - 7237)
+        check_level(buf, 7199, 0.25*7199.0/48000.0)
+        check_level(buf, 7200, 0.0375)
+        check_level(buf, 24000, 0.125)
+        check_level(buf, 96000, 0.25)
+        check_level(buf, 98400, if mode == 2 { 0.25 } else { 0.125 })
+        check_level(buf, 100800, if mode == 2 { 0.25 } else { 0.0 })
+    }
+}
+
+test "a queued return finishes the outgoing fade and can itself be superseded" {
+    loop mode in 0..4 {
+        var s = started()
+        defer s.free()
+        var m = music.Music {}
+        let beat = music.Tempo { bpm: 120.0, beats_per_bar: 4 }
+        let a = m.clip(&s, level_clip(), beat)
+        let b = m.clip(&s, tone(0.0, 0.0, 1), beat)
+        let n = 105601
+        let buf = mem.alloc_array[f32](&mem.heap, n*2)
+        defer mem.free_array[f32](&mem.heap, buf, n*2)
+        assert(m.play(&s, a, 0.0, music.Sync.Now) == 0)
+        render_into(&s, buf, 4800)
+        assert(m.play(&s, b, 0.2, music.Sync.Now) == 4800)
+        render_into(&s, &buf[9600], 2400)
+        assert(m.play(&s, a, if mode == 3 { 0.0 } else { 0.1 }, music.Sync.Bar) == 100800)
+        render_into(&s, &buf[14400], 1537)
+        if mode == 1 { assert(m.play(&s, b, 0.1, music.Sync.Now) == 8737) }
+        if mode == 2 { m.stop(&s, 0.0, music.Sync.Bar) }
+        render_into(&s, &buf[17474], n - 8737)
+        check_level(buf, 7200, 0.1875)
+        check_level(buf, 24000, 0.0)
+        check_level(buf, 100799, 0.0)
+        check_level(buf, 100800, if mode == 3 { 0.25 } else { 0.0 })
+        check_level(buf, 103200, if mode == 0 { 0.125 } else if mode == 3 { 0.25 } else { 0.0 })
+        check_level(buf, 105600, if mode == 0 || mode == 3 { 0.25 } else { 0.0 })
+    }
+}
+
+test "a stop queued before rendering starts fades from the interpolated gain" {
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let a = m.clip(&s, level_clip(), music.Tempo { bpm: 120.0 })
+    assert(m.play(&s, a, 1.0, music.Sync.Now) == 0)
+    s.stop_at(m.voice, 28813, 0.1)
+    let n = 28814
+    let buf = mem.alloc_array[f32](&mem.heap, n*2)
+    defer mem.free_array[f32](&mem.heap, buf, n*2)
+    render_into(&s, buf, n)
+    let gain = 0.25*24013.0/48000.0
+    check_level(buf, 12000, 0.0625)
+    check_level(buf, 24013, gain)
+    check_level(buf, 26413, gain*0.5)
+    check_level(buf, 28813, 0.0)
+}
+
+test "a third choice cancels the queued track and can retain the original clock" {
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let beat = music.Tempo { bpm: 120.0, beats_per_bar: 4 }
+    let a = m.clip(&s, tone(300.0, 0.3, 1), beat)
+    let b = m.clip(&s, tone(500.0, 0.3, 1), beat)
+    let c = m.clip(&s, tone(700.0, 0.0, 1), beat)
+    assert(m.play(&s, a, 0.0, music.Sync.Now) == 0)
+    let original = m.voice
+    skip(&s, 4800)
+    assert(m.play(&s, b, 0.1, music.Sync.Bar) == 96000)
+    let queued = m.voice
+    assert(m.play(&s, a, 0.0, music.Sync.Now) == 4800)
+    assert(m.started == 0 && m.next(&s, music.Sync.Beat) == 24000)
+    skip(&s, 105600)
+    assert(s.playing(original) && !s.playing(queued))
+    assert(peak_window(&s, 4800) > 0.1)
+    let bar = m.play(&s, b, 0.1, music.Sync.Bar)
+    let pending = m.voice
+    assert(bar == 192000)
+    assert(m.play(&s, c, 0.0, music.Sync.Now) == s.now())
+    assert(peak_window(&s, 105600) < 0.000001)
+    assert(!s.playing(original) && !s.playing(pending) && m.playing(&s) == c)
+}
+
+test "a stop during three overlapping tracks also stops the oldest fade" {
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    loop i in 0..3 {
+        let t = m.clip(&s, tone(300.0 + 100.0 * i as f64, 0.2, 1), music.Tempo {})
+        assert(m.play(&s, t, if i == 0 { 0.0 } else { 0.4 }, music.Sync.Now) == s.now())
+        skip(&s, 2400)
+    }
+    m.stop(&s, 0.0, music.Sync.Now)
+    assert(peak_window(&s, 24000) < 0.000001)
+}
+
 test "a crossfade starts on the next bar, exactly, and is click-free" {
     var s = started()
     defer s.free()
@@ -221,13 +394,37 @@ test "a live score plays exactly as kit.music renders it offline" {
     assert(loud > 0.05 && worst < 1e-6)
 }
 
+test "a finite score keeps the release tail, ends and can play again" {
+    var piece = little_score()
+    defer piece.free()
+    var q = music.sequence(&piece, SR, false)
+    defer q.free()
+    assert(q.total_frames() == piece.tick_to_frame(piece.total_ticks(), SR) + SR*5/2)
+    var s = started()
+    defer s.free()
+    var m = music.Music {}
+    let t = m.score(&s, &piece, false)
+    assert(t >= 0 && m.play(&s, t, 0.0, music.Sync.Now) == 0)
+    skip(&s, q.total_frames() - 4800)
+    assert(m.playing(&s) == t)
+    skip(&s, 9600)
+    assert(m.playing(&s) == -1)
+    let now = s.now()
+    assert(m.play(&s, t, 0.0, music.Sync.Now) == now)
+    var data = [0.0 as f32; 9600]
+    render_into(&s, &data[0], 4800)
+    var peak = 0.0
+    loop i in 0..9600 { peak = math.max_f64(peak, math.abs_f64(data[i] as f64)) }
+    assert(peak > 0.001 && m.playing(&s) == t)
+}
+
 test "a looping score goes round at the end of its last bar" {
     var piece = little_score()
     defer piece.free()
     var q = music.sequence(&piece, SR, true)
     defer q.free()
     // Three beats of notes round up to one bar of 4/4 at 120 bpm: 2 s.
-    assert(q.length == 96000 && q.count == 16)
+    assert(q.total_frames() == -1 && q.length == 96000 && q.count == 16)
     var buf: [960]f32 = [0.0; 960]
     var first = 0.0
     var again = 0.0
@@ -457,4 +654,68 @@ test "cached production keeps live score controls and rejects stale prints befor
     var peak=0.0
     loop i in 0..8192{peak=math.max_f64(peak,math.abs_f64(data[i] as f64))}
     assert(peak>0.001 && peak<1.1)
+}
+
+test "track follows meter and tempo" {
+    var s = started()
+    defer s.free()
+    var m=music.Music{}
+    var song=score.Score.init(&mem.heap,"Clock",120.0,6,8)
+    let _=song.add_track("Keys",0,0,1.0,0.0)
+    song.add_tempo(2880,60.0)
+    song.add_meter(5760,3,4)
+    song.add_marker(2880,"Break")
+    song.add_marker(5760,"Return")
+    song.add_note(score.NoteEvent{track:0,start_tick:0,dur_tick:10000,pitch:60})
+    let doc=project.create(&mem.heap,song)
+    defer doc.free()
+    doc.end_tick=11520
+    var issue=values.Problem{}
+    let track=m.production(&s,doc,perf.Bank{},true,&issue)
+    assert(track>=0)
+    let _=m.play(&s,track,0.0,music.Sync.Now)
+    skip(&s,30000)
+    assert(m.next(&s,music.Sync.Beat)==36000)
+    assert(m.next(&s,music.Sync.Bar)==72000)
+    skip(&s,42000)
+    assert(m.next(&s,music.Sync.Bar)==72000)
+    skip(&s,8000)
+    assert(m.next(&s,music.Sync.Beat)==96000)
+    assert(m.next(&s,music.Sync.Bar)==216000)
+    assert(m.section(&s,0))
+    skip(&s,140000)
+    // 4,000 frames into a repeat of the 6/8 section at 60 BPM.
+    assert(m.next(&s,music.Sync.Beat)==240000)
+    assert(m.next(&s,music.Sync.Bar)==360000)
+    skip(&s,144000)
+    assert(m.next(&s,music.Sync.Beat)==408000)
+    assert(m.next(&s,music.Sync.Bar)==504000)
+    skip(&s,288000)
+    assert(m.next(&s,music.Sync.Beat)==660000)
+}
+fn voice_level(s:*system.AudioSystem)->f64{
+    skip(s,4800)
+    var out=[0.0 as f32;9600]
+    render_into(s,&out[0],4800)
+    var sum=0.0
+    loop i in 0..9600{sum+=out[i] as f64*out[i] as f64}
+    return math.sqrt(sum/9600.0)
+}
+test "slot reuse" {
+    var s=started()
+    defer s.free()
+    var event=effects.Event{duration:800.0,tail:100.0}
+    assert(event.add(effects.Cue{kind:13,hz:350.0,ms:0.0,gain:0.3}))
+    let id=procedural.register_event(&s,event,".",false,1)
+    let a=s.play_asset(id,v.Vec3{})
+    let actual=voice_level(&s)
+    s.occlude(a,1.0)
+    let behind=voice_level(&s)
+    skip(&s,48000)
+    s.tick(1.0)
+    let b=s.play_asset(id,v.Vec3{})
+    assert(b.valid() && !s.playing(a))
+    let later=voice_level(&s)
+    assert(behind<actual*0.5 && actual>0.01)
+    assert(math.abs_f64(later-actual)<0.000001)
 }

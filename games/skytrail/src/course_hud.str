@@ -4,6 +4,8 @@ use kit.strata3d.ui.layer as layer
 use kit.ui.draw as ui
 use kit.ui.controls as ctl
 use kit.text.font
+use std.fmt
+use std.mem
 use flight
 use settings
 
@@ -15,29 +17,29 @@ let HELP: i64 = 4
 let FLASH: i64 = 5
 let SETTINGS: i64 = 6
 let WARNING: i64 = 7
-let HINT: i64 = 8
-up let SLOTS: i64 = 9
+up let HINT: i64 = 8
+up let SLOTS: i64 = 22
 
 let SHADOW: u32 = 0x302239
 
 /// Where the canvas sits in the layer: origin and size in layer units.
 up type View = { x: i32 = 0, y: i32 = 0, width: i32 = 0, height: i32 = 0 }
 
-fn spec(size: f64, weight: i32) -> font.Spec { return font.Spec { size: size, weight: weight } }
+up fn spec(size: f64, weight: i32) -> font.Spec { return font.Spec { size: size, weight: weight } }
 
-fn fill(l: *layer.Layer, v: View, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
+up fn fill(l: *layer.Layer, v: View, x: i32, y: i32, w: i32, h: i32, rgb: u32) {
     l.list.push_solid(ctl.rect(v.x + x, v.y + y, w, h), ui.color(rgb, 255))
 }
 
 // Measures and paints one label at a canvas position, optionally over a drop shadow.
-fn text(l: *layer.Layer, v: View, slot: i64, s: str, f: font.Spec, x: i32, y: i32, ink: u32, shadow: bool) -> bool {
+up fn text(l: *layer.Layer, v: View, slot: i64, s: str, f: font.Spec, x: i32, y: i32, ink: u32, shadow: bool) -> bool {
     if l.measure(slot, s, f) == null { return false }
     if shadow && !l.paint(slot, v.x + x + 1, v.y + y + 2, SHADOW) { return false }
     return l.paint(slot, v.x + x, v.y + y, ink)
 }
 
 // Centred horizontally on the canvas; `y` is the label's top.
-fn centered(l: *layer.Layer, v: View, slot: i64, s: str, f: font.Spec, y: i32, ink: u32, shadow: bool) -> bool {
+up fn centered(l: *layer.Layer, v: View, slot: i64, s: str, f: font.Spec, y: i32, ink: u32, shadow: bool) -> bool {
     let m = l.measure(slot, s, f)
     if m == null { return false }
     let x = (v.width - m.width as i32) / 2
@@ -46,52 +48,83 @@ fn centered(l: *layer.Layer, v: View, slot: i64, s: str, f: font.Spec, y: i32, i
 }
 
 // Vertically centred in a `top`..`top+h` band.
-fn middle(l: *layer.Layer, slot: i64, s: str, f: font.Spec, top: i32, h: i32) -> i32 {
+up fn middle(l: *layer.Layer, slot: i64, s: str, f: font.Spec, top: i32, h: i32) -> i32 {
     let m = l.measure(slot, s, f)
     if m == null { return top }
     return top + (h - m.height as i32) / 2
 }
 
-fn play(l: *layer.Layer, v: View, hot: bool, stripe: bool) {
-    let b = settings.button(v.width, v.height, settings.PLAY)
-    fill(l, v, b.x, b.y, b.w, b.h, if hot { 0x54375e as u32 } else { 0x241e3b as u32 })
-    if stripe { fill(l, v, b.x, b.y, 4, b.h, 0xffb142) }
+up fn banner(l: *layer.Layer, v: View, x: i32, y: i32, w: i32, h: i32) {
+    l.list.push_solid(ctl.rect(v.x+x,v.y+y,w,h),ui.color(0x11162d,218))
 }
 
-up fn draw(l: *layer.Layer, v: View, g: *flight.Flight, hot: bool) -> bool {
-    fill(l, v, 17, 16, 4, 15, 0xff7948)
-    let title = spec(19.0, 700)
-    if !text(l, v, TITLE, "Skytrail", title, 28, middle(l, TITLE, "Skytrail", title, 16, 15), 0xffefd1, true) { return false }
-    let x = v.width - 254
-    loop i in 0..flight.TOTAL {
-        var color: u32 = 0x554468
-        if i < g.passed {
-            color = if g.collected[i] { 0xffdc64 as u32 } else { 0xe77775 as u32 }
-        } else if i == g.passed { color = 0xfff7de }
-        fill(l, v, x + i as i32 * 16, 20, 12, 6, color)
-    }
-    let b = settings.button(v.width, v.height, settings.PLAY)
-    if g.finished() {
-        if !centered(l, v, BIG, "Flight complete", spec(34.0, 700), 52, 0xfff2cc, true) { return false }
-        // Two labels would share one baseline; one "n/8" string keeps the score a single run.
-        let score = ["0/8","1/8","2/8","3/8","4/8","5/8","6/8","7/8","8/8"]
-        if !centered(l, v, SCORE, score[g.score], spec(28.0, 700), 98, 0xffe75c, true) { return false }
-        play(l, v, hot, false)
-        let f = spec(18.0, 700)
-        return centered(l, v, ACTION, "Fly again", f, middle(l, ACTION, "Fly again", f, b.y, b.h), 0xfff7da, false)
-    }
+up fn draw(l: *layer.Layer, v: View, g: *flight.Flight, hot: bool, marker: bool) -> bool {
+    var bytes = [0 as u8; 4096]
+    var arena = mem.FixedArena.new(bytes[0..4096])
+    let cx = v.width/2
     if !g.active {
-        let action = if g.pos.z > 0.0 { "Resume   /   Space" } else { "Fly   /   Space" }
-        play(l, v, hot, true)
-        let f = spec(17.0, 700)
-        if !centered(l, v, ACTION, action, f, middle(l, ACTION, action, f, b.y, b.h), 0xffea9f, false) { return false }
-        return centered(l, v, HELP, "Mouse or WASD   /   Left Alt releases the mouse   /   F1 settings",
-            spec(12.0, 400), v.height - 26, 0xffffff, true)
+        let b = settings.button(v.width,v.height,settings.PLAY)
+        var action = "TAKE OFF    /    SPACE"
+        var help = "Mouse or WASD to steer      /      Left Alt releases mouse      /      F1 settings"
+        if g.finished() {
+            action = "FLY AGAIN    /    SPACE"
+            banner(l,v,cx-224,20,448,98)
+            let title = fmt.format(&arena,"RANK {}    /    {} PTS",g.rank(),g.points)
+            if !centered(l,v,TITLE,title,spec(28.0,800),23,0xffdd7a,false) { return false }
+            let stats = fmt.format(&arena,"{} / 64 gates      {} perfect      {} aces      {} best streak",g.score,g.perfect,g.aces,g.longest)
+            if !centered(l,v,BIG,stats,spec(13.0,600),65,0xffffff,false) { return false }
+            help = fmt.format(&arena,"Track best    /    {} PTS",g.best)
+        } else if g.ticks>0 {
+            action = "RESUME    /    SPACE"
+            if !centered(l,v,TITLE,"PAUSED",spec(36.0,900),24,0xfff8e2,true) { return false }
+            help = "Space to resume      /      R to restart      /      F1 settings"
+        } else {
+            if !centered(l,v,TITLE,"SKYTRAIL",spec(58.0,900),10,0xfff9df,true) { return false }
+            if !centered(l,v,BIG,"A F T E R I M A G E",spec(15.0,800),81,0xffefa6,true) { return false }
+            loop k in 0..3 {
+                let len = 55-k as i32*11
+                fill(l,v,cx-82-len,86+k as i32*5,len,3,0xffeda6)
+                fill(l,v,cx+82,86+k as i32*5,len,3,0xffeda6)
+            }
+        }
+        fill(l,v,b.x,b.y+3,b.w,b.h,0x261d3e)
+        fill(l,v,b.x,b.y,b.w,b.h,if hot { 0xfff7ce as u32 } else { 0xffce58 as u32 })
+        let f = spec(15.0,800)
+        if !centered(l,v,ACTION,action,f,middle(l,ACTION,action,f,b.y,b.h),0x201e38,false) { return false }
+        if g.finished() {
+            return centered(l,v,HELP,help,spec(13.0,600),89,0x72f7ef,false)
+        }
+        return centered(l,v,HELP,help,spec(12.0,600),v.height-26,0xffffff,true)
     }
-    if g.flash > 0.0 && g.passed > 0 {
-        let hit = g.collected[g.passed - 1]
-        return centered(l, v, FLASH, if hit { "Perfect" } else { "Missed" }, spec(18.0, 700), 44,
-            if hit { 0xffec72 as u32 } else { 0xffc5ae as u32 }, true)
+    banner(l,v,16,10,190,57)
+    fill(l,v,16,10,3,57,0xffbc51)
+    let sector = fmt.format(&arena,"0{}    /    {}",flight.sector(g.passed)+1,flight.region(g.passed))
+    if !text(l,v,TITLE,sector,spec(16.0,700),27,13,0xfff4da,false) { return false }
+    let info = fmt.format(&arena,"GATE  {} / 64       {} km/h",g.passed+1,(flight.speed(g.passed)*3.6+0.5) as i64)
+    if !text(l,v,BIG,info,spec(12.0,600),27,34,0xd6eafd,false) { return false }
+    loop i in 0..16 {
+        let k = flight.sector(g.passed)*16+i
+        var color: u32 = 0x535671
+        if k<g.passed { color = if g.collected[k] { 0xffc556 as u32 } else { 0xec5362 as u32 } }
+        if k==g.passed { color = 0xffffff }
+        fill(l,v,28+i as i32*10,56,8,4,color)
+    }
+    let score = fmt.format(&arena,"{} PTS     x{}",g.points,g.multiplier())
+    if !centered(l,v,SCORE,score,spec(22.0,800),11,0xfffae6,true) { return false }
+    if g.flash>0.0 {
+        var s = "MISS"
+        if g.award>0 {
+            let kind = if g.last_ace { "ACE" } else { if g.bull { "PERFECT" } else { "CLEAR" } }
+            s = fmt.format(&arena,"{}  +{}",kind,g.award)
+        }
+        if !centered(l,v,FLASH,s,spec(17.0,800),41+(g.flash*10.0) as i32,
+            if g.award>0 { 0xffe881 as u32 } else { 0xff9d89 as u32 },true) { return false }
+    }
+    if flight.fork(g.passed) {
+        return centered(l,v,9,"CYAN    /    ACE ROUTE",spec(14.0,700),v.height-39,0x80fffd,true)
+    }
+    if g.passed<3 {
+        return centered(l,v,9,if marker { "Line up the dot with the gold ring" } else { "Fly through the gold ring" },spec(14.0,600),v.height-39,0xffe599,true)
     }
     return true
 }

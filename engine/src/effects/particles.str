@@ -1,0 +1,121 @@
+//! Seeded fixed-step reference. Dense alive prefix, stable compaction and
+//! deterministic drop-new policy. All storage is reserved during creation.
+use std.mem
+use std.vec
+use std.math as m
+use kit.math.linalg as v
+
+up type Curve = {start:f64=1.0,middle:f64=1.0,end:f64=0.0}
+up fn Curve.at(c:*Curve,t:f64) -> f64 {
+    let u=m.max_f64(0.0,m.min_f64(t,1.0))*2.0
+    return if u<1.0 {c.start+(c.middle-c.start)*u} else {c.middle+(c.end-c.middle)*(u-1.0)}
+}
+up type Emitter = {
+    origin:v.Vec3=v.Vec3 {},velocity:v.Vec3=v.Vec3 {},spread:f64=1.0,
+    local:bool=false,rate:f64=0.0,lifetime:f64=1.0,remainder:f64=0.0,
+    radius:Curve=Curve {start:0.02,middle:0.075,end:0.1},alpha:Curve=Curve {},
+    colour:v.Vec3=v.vec3(1.0,0.5,0.1),mode:i64=1,soft:f64=0.15,
+    force:v.Vec3=v.vec3(0.0,-9.81,0.0),drag:f64=0.2,rebound:f64=0.32,
+}
+up type Particle = {
+    pos:v.Vec3,previous:v.Vec3,velocity:v.Vec3,emitter:i64,age:f64=0.0,life:f64,
+}
+up type Pool = {
+    items:vec.Vec[Particle],sources:[32]Emitter=[Emitter {};32],count:i64=0,
+    seed:u32,limit:i64,budget:i64,dropped:i64=0,bounces:i64=0,
+    wind:v.Vec3=v.Vec3 {},floor:f64= -1e12,
+    lo:v.Vec3=v.Vec3 {},hi:v.Vec3=v.Vec3 {},
+}
+up fn Pool.new(alloc:mem.Allocator,seed:u32,capacity:i64) -> Pool {
+    var pool=Pool {items:vec.Vec.new[Particle](alloc),seed:seed,limit:capacity,budget:capacity}
+    assert(capacity>=0 && capacity<=1048576)
+    pool.items.reserve(capacity)
+    return pool
+}
+up fn Pool.destroy(p:*Pool) {p.items.free()}
+up fn Pool.add(p:*Pool,source:Emitter) -> i64 {
+    if p.count==32 || source.lifetime<=0.0 {return -1}
+    p.sources[p.count]=source
+    p.count+=1
+    return p.count-1
+}
+fn Pool.random(p:*Pool) -> f64 {
+    p.seed=p.seed*%1664525+%1013904223
+    return (p.seed>>8) as f64/8388608.0-1.0
+}
+up fn Pool.world(p:*Pool,idx:i64,local:v.Vec3) -> v.Vec3 {
+    let e=&p.sources[idx]
+    return if e.local {local.add(e.origin)} else {local}
+}
+fn Pool.include(p:*Pool,q:v.Vec3,r:f64) {
+    p.lo=v.vec3(m.min_f64(p.lo.x,q.x-r),m.min_f64(p.lo.y,q.y-r),m.min_f64(p.lo.z,q.z-r))
+    p.hi=v.vec3(m.max_f64(p.hi.x,q.x+r),m.max_f64(p.hi.y,q.y+r),m.max_f64(p.hi.z,q.z+r))
+}
+up fn Pool.burst(p:*Pool,idx:i64,n:i64) -> i64 {
+    if idx<0 || idx>=p.count || n<=0 {return 0}
+    let e=&p.sources[idx]
+    let bound=if p.budget<p.limit {p.budget} else {p.limit}
+    var spawn=bound-p.items.len
+    if spawn<0 {spawn=0}
+    if spawn>n {spawn=n}
+    p.dropped+=n-spawn
+    let origin=if e.local {v.Vec3 {}} else {e.origin}
+    if spawn>0 {
+        if p.items.len==0 {p.lo=e.origin; p.hi=e.origin}
+        p.include(e.origin,m.abs_f64(e.radius.start)*1.415)
+    }
+    loop i in 0..spawn {
+        let x=p.random(); let y=p.random(); let z=p.random()
+        let vel=e.velocity.add(v.vec3(x,y,z).scale(e.spread))
+        p.items.push(Particle {pos:origin,previous:origin,velocity:vel,life:e.lifetime,emitter:idx})
+    }
+    return spawn
+}
+up fn Pool.tick(p:*Pool,dt:f64) {
+    if dt<=0.0 {return}
+    var decay=[0.0;32]
+    loop i in 0..p.count {decay[i]=m.exp(-dt*m.max_f64(0.0,p.sources[i].drag))}
+    var count=0
+    loop i in 0..p.items.len {
+        var a=p.items.ptr[i]
+        a.age+=dt
+        if a.age>=a.life {continue}
+        let e=&p.sources[a.emitter]
+        a.previous=a.pos
+        let fade=decay[a.emitter]
+        a.velocity=p.wind.add(a.velocity.sub(p.wind).scale(fade)).add(e.force.scale(dt))
+        a.pos=a.pos.add(a.velocity.scale(dt))
+        var q=p.world(a.emitter,a.pos)
+        if q.y<p.floor {
+            a.pos.y+=p.floor-q.y; q.y=p.floor
+            if a.velocity.y<0.0 {a.velocity.y= -a.velocity.y*m.min_f64(1.0,m.max_f64(0.0,e.rebound)); p.bounces+=1}
+        }
+        if count==0 {p.lo=q; p.hi=q}
+        let radius=m.abs_f64(e.radius.at(a.age/a.life))*1.415
+        p.include(q,radius); p.include(p.world(a.emitter,a.previous),radius)
+        p.items.ptr[count]=a; count+=1
+    }
+    p.items.len=count
+    loop i in 0..p.count {
+        let e=&p.sources[i]
+        e.remainder+=m.max_f64(0.0,e.rate)*dt
+        let n=m.floor(e.remainder)
+        e.remainder-=n
+        _=p.burst(i,m.min_f64(n,2147483647.0) as i64)
+    }
+}
+test "bounded emissions, collision, local motion and reproducible compaction" {
+    var a=Pool.new(&mem.heap,1337,16); defer a.destroy()
+    var b=Pool.new(&mem.heap,1337,16); defer b.destroy()
+    loop i in 0..2 {
+        let p=if i==0 {&a} else {&b}
+        p.floor=0.0
+        let idx=p.add(Emitter {rate:30.0,local:true,lifetime:0.3})
+        assert(p.burst(idx,22)==16 && p.dropped==6)
+        p.sources[0].origin.x=4.0
+        loop j in 0..80 {p.tick(1.0/60.0)}
+        assert(p.lo.x>3.0 && p.hi.x<5.0 && p.bounces>0 && p.items.len>=8)
+    }
+    assert(a.seed==b.seed && a.items.len==b.items.len)
+    loop i in 0..a.items.len {assert(a.items.ptr[i].pos.sub(b.items.ptr[i].pos).length()==0.0)}
+}

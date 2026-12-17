@@ -1,41 +1,349 @@
 // Optional GPU timestamps, read only when the owning frame is already complete.
 use kit.vk.api as vk
 use kit.strata3d.gpu.vkprocs
+use std.mem
+use std.vec
+use std.fmt
+use std.fs
+
+up type Availability = | Disabled | Unsupported | Pending | Ready | Failed | Software
+// Logical input instance counts. Indirect execution counts *submitted*
+// candidates. The GPU survivor count requires a separate statistics run.
+up type PathCounts={
+    eligible:i64=0,indirect:i64=0,indexed:i64=0,copied:i64=0,direct:i64=0,
+    specialist:i64=0,reason:i64=0,
+}
+up let GENERAL_PIPELINE:u32=512
+up let FIELD_LIMIT:u32=1024
+up let VOLUME_LIMIT:u32=2048
+up let COLOR=0
+up let SOURCE=1
+up let MOTION=2
+up let CASTER=3
+up let CAPTURE=4
+up let DISABLED=1
+up let SHORT=2
+up let CAPABILITY=3
+up let CAPACITY=4
+up let INSPECTION=5
+up let ADAPTIVE=6
+up let LOD=7
+up let LIGHT_FRUSTUM=8
+up let NO_CULL=9
+up let PARTITION=10
+up fn PathCounts.count(c:*PathCounts,n:i64,mode:i64,separate:bool,reason:i64) {
+    if separate {c.specialist+=n;return}
+    c.reason=reason
+    if reason!=CAPACITY && reason!=INSPECTION && reason!=ADAPTIVE && reason!=LIGHT_FRUSTUM && reason!=LOD && reason!=PARTITION {c.eligible+=n}
+    if mode==3 {c.indirect+=n} else if mode==2 {c.indexed+=n} else if mode==1 {c.copied+=n} else {c.direct+=n}
+}
+up type FrameStats = {
+    paths:[5]PathCounts=[PathCounts {};5],blockers:i64=0,pyramid_bytes:u64=0,
+    skin_us:i64=0,skin_bytes:u64=0,skin_vertices:u64=0,skin_runs:u64=0,
+    parent:u64=0,submission:u64=0,history:bool=false,worker_ns:i64=0,parallel_ns:i64=0,upload_wait_ns:i64=0,
+    capture:u64=0,capture_kind:i64=0,capture_us:i64=0,capture_timing:Availability=Availability.Disabled,
+    woody_draws:i64=0,woody_instances:i64=0,families:[6]i64=[0;6],invocations:bool=false,fragments:u64=0,vertices:u64=0,
+    passes:i64=0,read_bytes:u64=0,write_bytes:u64=0,stream_us:i64=0,fallback:u32=0,
+    frame:u64=0, device:u64=0, settings:u64=0, view:u64=0, plan:u32=0,
+    timing:Availability=Availability.Disabled, width:u32=0,height:u32=0, samples:u32=1,
+    presented:bool=false, simulation_us:i64=0, extraction_us:i64=0, pacing_us:i64=0,
+    record_us:i64=0, visibility_us:i64=0, submit_us:i64=0, acquire_us:i64=0,
+    present_us:i64=0, fence_us:i64=0, readback_us:i64=0, upload_us:i64=0,
+    gpu_us:i64=0, edits_us:i64=0, cluster_us:i64=0, atlas_us:i64=0, motion_us:i64=0,
+    source_us:i64=0, hierarchy_us:i64=0, horizon_us:i64=0, denoise_us:i64=0,
+    hybrid:bool=false,seeded:bool=false,forward_us:i64=0,depth_seed_us:i64=0,
+    family_valid:bool=false,family_us:[6]i64=[0;6],
+    foam_us:i64=0,compose_us:i64=0,water_us:i64=0,sky_us:i64=0,
+    ui_upload_us:i64=0, world_us:i64=0, signs_us:i64=0, taa_us:i64=0,
+    display_us:i64=0, overlay_us:i64=0, alpha_us:i64=0,lens_us:i64=0,meter_us:i64=0,bloom_us:i64=0,alpha_sort_us:i64=0,alpha_bytes:u64=0,
+    submitted:i64=0, rejected:i64=0, mesh_draws:i64=0, draws:i64=0,
+    dispatches:i64=0, pipelines:i64=0, bindings:i64=0, triangles:u64=0,
+    volume_bytes:u64=0,inject_us:i64=0,march_us:i64=0,cloud_us:i64=0,
+    lights:u32=0,light_rejections:u32=0,mask_pages:i64=0,missing_profiles:i64=0,
+    shadow_triangles:u64=0, shadow_pixels:i64=0, projections:i64=0, unshadowed:i64=0,
+    textures:u64=0, attachments:u64=0, reserved:u64=0, retired:i64=0,
+    cached_attachments:u64=0, remap_bytes:u64=0, pose_bytes:u64=0, parked_bytes:u64=0, retired_bytes:u64=0, pending_uploads:i64=0,
+    display_w:u32=0, display_h:u32=0, hud_w:u32=0, hud_h:u32=0,
+    flat_vertices:u32=0, sign_vertices:i64=0, canvas_vertices:u32=0, overlays:bool=false,
+    mesh_bytes:u64=0, material_bytes:u64=0, texture_bytes:u64=0, ui_bytes:u64=0,
+    instance_bytes:u64=0, material_hits:u64=0, heap_peak:u64=0, evictions:i64=0,
+}
+
+up type Timeline = {
+    interval_ids:[4]u64=[0;4],interval_us:[4]i64=[0;4],
+    interval_states:[4]Availability=[Availability.Disabled;4],
+    trace:vec.Vec[FrameStats],limit:i64=0,dropped:u64=0,
+    submission:u64=0,parent:u64=0,wait_ns:i64=0,stream_us:i64=0,fallback:u32=0,
+    frames:vec.Vec[FrameStats], next:i64=0, serial:u64=0, settings:u64=0, view:u64=0,
+    last_mesh:u64=0, last_hits:u64=0, last_upload:i64=0, last_eviction:i64=0,
+    simulation_us:i64=0, extraction_us:i64=0,
+}
+up fn Timeline.new() -> Timeline {
+    return Timeline {trace:vec.Vec.new[FrameStats](&mem.heap),frames:vec.Vec.new[FrameStats](&mem.heap)}
+}
+up fn Timeline.free(t:*Timeline) {t.trace.free();t.frames.free()}
+// Long recordings are opt-in. Preallocate outside the timed section.
+up fn Timeline.record(t:*Timeline,count:i64) -> bool {
+    if count<0 || count>262144 {return false}
+    t.trace.len=0;t.trace.reserve(count);t.limit=count;t.dropped=0
+    return true
+}
+up fn Timeline.publish(t:*Timeline,s:FrameStats) {
+    if t.limit>0 {
+        if t.trace.len<t.limit {t.trace.push(s)} else {t.dropped+=1}
+    }
+    if t.frames.len<180 { t.frames.push(s) } else { t.frames.ptr[t.next]=s }
+    t.next=(t.next+1)%180
+}
+up fn Timeline.recent(t:*Timeline,age:i64) -> ?FrameStats {
+    if age<0 || age>=t.frames.len { return null }
+    return t.frames.ptr[(t.next+179-age)%180]
+}
+// Nearest-rank percentiles of completed GPU samples only. Read on demand.
+up fn Timeline.percentile(t:*Timeline,percent:i64) -> ?i64 {
+    if percent<1 || percent>100 { return null }
+    var sorted=[0 as i64;180]
+    var n=0
+    loop i in 0..t.frames.len {
+        let s=&t.frames.ptr[i]
+        if s.timing!=Availability.Ready { continue }
+        var j=n
+        loop j>0 && sorted[j-1]>s.gpu_us { sorted[j]=sorted[j-1]; j-=1 }
+        sorted[j]=s.gpu_us; n+=1
+    }
+    if n==0 { return null }
+    return sorted[(n*percent+99)/100-1]
+}
+up fn Timeline.export_csv(t:*Timeline,path:str) -> bool {
+    let nrows=if t.limit>0 {t.trace.len} else {t.frames.len}
+    if nrows==0 || (t.limit>0 && t.dropped!=0) { return false }
+    var a=mem.Arena.pages(32768); defer a.destroy()
+    var bytes=vec.Vec.new[u8](&a)
+    let header="frame,device,settings,plan,width,height,samples,gpu_valid,gpu_us,record_us,simulation_us,extraction_us,acquire_us,fence_us,submit_us,present_us,pacing_us,readback_us,source_us,horizon_us,draws,triangles,reserved_bytes,view,presented,visibility_us,upload_us,edits_us,cluster_us,atlas_us,motion_us,hierarchy_us,denoise_us,ui_upload_us,world_us,signs_us,taa_us,display_us,overlay_us,submitted,rejected,mesh_draws,dispatches,pipelines,bindings,shadow_triangles,shadow_pixels,projections,unshadowed,textures,attachments,cached_attachments,retired,retired_bytes,pending_uploads,mesh_bytes,material_bytes,texture_bytes,ui_bytes,instance_bytes,material_hits,heap_peak,evictions,display_w,display_h,hud_w,hud_h,flat_vertices,sign_vertices,canvas_vertices,overlays,remap_bytes,pose_bytes,parked_bytes,alpha_sort_us,alpha_bytes,alpha_us,lens_us,meter_us,bloom_us,parent,submission,history,worker_ns,parallel_ns,upload_wait_ns,capture,capture_kind,capture_us,capture_timing,invocations,fragments,vertices,passes,read_bytes,write_bytes,stream_us,fallback,masked,layered,standard,coat,advanced,unlit,skin_us,skin_bytes,skin_vertices,skin_runs,lights,light_rejections,mask_pages,missing_profiles,volume_bytes,inject_us,march_us,cloud_us,foam_us,compose_us,water_us,sky_us,hybrid,seeded,depth_seed_us,forward_us,family_valid,masked_us,layered_us,standard_us,coat_us,advanced_us,unlit_us,woody_draws,woody_instances\n"
+    loop i in 0..header.len { bytes.push(header.ptr[i]) }
+    loop i in 0..nrows {
+        let s:?FrameStats=if t.limit>0 {t.trace.ptr[i]} else {t.recent(t.frames.len-1-i)}
+        if s==null { return false }
+        let line=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            s.frame,s.device,s.settings,s.plan,s.width,s.height,s.samples,s.timing==Availability.Ready,
+            s.gpu_us,s.record_us,s.simulation_us,s.extraction_us,s.acquire_us,s.fence_us,s.submit_us,
+            s.present_us,s.pacing_us,s.readback_us,s.source_us,s.horizon_us,s.draws,s.triangles,s.reserved)
+        loop j in 0..line.len { bytes.push(line.ptr[j]) }
+        let part0=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            s.view,s.presented,s.visibility_us,s.upload_us,s.edits_us,s.cluster_us,s.atlas_us,s.motion_us,s.hierarchy_us,s.denoise_us,s.ui_upload_us,s.world_us,s.signs_us,s.taa_us)
+        loop j in 0..part0.len { bytes.push(part0.ptr[j]) }
+        let part14=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            s.display_us,s.overlay_us,s.submitted,s.rejected,s.mesh_draws,s.dispatches,s.pipelines,s.bindings,s.shadow_triangles,s.shadow_pixels,s.projections,s.unshadowed,s.textures,s.attachments)
+        loop j in 0..part14.len { bytes.push(part14.ptr[j]) }
+        let part28=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            s.cached_attachments,s.retired,s.retired_bytes,s.pending_uploads,s.mesh_bytes,s.material_bytes,s.texture_bytes,s.ui_bytes,s.instance_bytes,s.material_hits,s.heap_peak,s.evictions,s.display_w,s.display_h)
+        loop j in 0..part28.len { bytes.push(part28.ptr[j]) }
+        let part42=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            s.hud_w,s.hud_h,s.flat_vertices,s.sign_vertices,s.canvas_vertices,s.overlays,s.remap_bytes,s.pose_bytes,s.parked_bytes,s.alpha_sort_us,s.alpha_bytes,s.alpha_us,s.lens_us,s.meter_us,s.bloom_us)
+        loop j in 0..part42.len { bytes.push(part42.ptr[j]) }
+        let more0=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},",
+            s.parent,s.submission,s.history,s.worker_ns,s.parallel_ns,s.upload_wait_ns,s.capture,s.capture_kind,s.capture_us,s.capture_timing as i64,s.invocations,s.fragments)
+        loop j in 0..more0.len { bytes.push(more0.ptr[j]) }
+        let more1=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            s.vertices,s.passes,s.read_bytes,s.write_bytes,s.stream_us,s.fallback,s.families[0],s.families[1],s.families[2],s.families[3],s.families[4],s.families[5],s.skin_us,s.skin_bytes,s.skin_vertices,s.skin_runs)
+        loop j in 0..more1.len { bytes.push(more1.ptr[j]) }
+        let energy=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},",s.lights,s.light_rejections,s.mask_pages,s.missing_profiles,s.volume_bytes,s.inject_us,s.march_us,s.cloud_us,s.foam_us,s.compose_us,s.water_us,s.sky_us)
+        loop j in 0..energy.len {bytes.push(energy.ptr[j])}
+        let detail=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{}\n",s.hybrid,s.seeded,s.depth_seed_us,s.forward_us,s.family_valid,
+            s.family_us[0],s.family_us[1],s.family_us[2],s.family_us[3],s.family_us[4],s.family_us[5],s.woody_draws,s.woody_instances)
+        loop j in 0..detail.len {bytes.push(detail.ptr[j])}
+    }
+    let n=fs.write_file(path,bytes.ptr[0..bytes.len]) catch {return false}
+    return n==bytes.len
+}
+// Long form so frame CSV columns and earlier readers remain stable.
+up fn Timeline.export_routes(t:*Timeline,path:str) -> bool {
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    var bytes=vec.Vec.new[u8](&mem.heap);defer bytes.free()
+    let header="frame,submission,view,pass,face,eligible,indirect,indexed,copied,direct,specialist,reason,blockers,pyramid_bytes\n"
+    loop j in 0..header.len {bytes.push(header.ptr[j])}
+    let labels=["color","source","motion","shadow","capture"]
+    let reasons=["ok","disabled","short","capability","capacity","inspection","adaptive","lod","light_frustum","no_cull","partition"]
+    let n=if t.limit>0 {t.trace.len} else {t.frames.len}
+    loop j in 0..n {
+        let s:?FrameStats=if t.limit>0 {t.trace.ptr[j]} else {t.recent(n-1-j)}
+        if s==null {return false}
+        loop i in 0..5 {
+            let c=s.paths[i]
+            if c.direct+c.copied+c.indexed+c.indirect+c.specialist==0 {continue}
+            let line=fmt.format(&a,"{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",s.frame,
+                if i==CAPTURE {s.capture} else {s.submission},s.view,labels[i],if i==CAPTURE {s.capture_kind} else {0},
+                c.eligible,c.indirect,c.indexed,c.copied,c.direct,c.specialist,reasons[c.reason],
+                if i==COLOR {s.blockers} else {0},if i==COLOR {s.pyramid_bytes} else {0 as u64})
+            loop k in 0..line.len {bytes.push(line.ptr[k])}
+        }
+    }
+    let written=fs.write_file(path,bytes.ptr[0..bytes.len]) catch {return false}
+    return written==bytes.len
+}
+test "telemetry is bounded and incomplete queries never become zero-time samples" {
+    var t=Timeline.new(); defer t.free()
+    t.publish(FrameStats {timing:Availability.Unsupported})
+    assert(t.percentile(99)==null)
+    loop i in 0..200 { t.publish(FrameStats {frame:i as u64,timing:Availability.Ready,gpu_us:i}) }
+    let p=t.percentile(50); let last=t.recent(0); let first=t.recent(179)
+    assert(t.recent(180)==null && p!=null && p==109 && last!=null && last.frame==199 && first!=null && first.frame==20)
+}
+
 up type Profile = {
+    commands:i64=0, dispatches:i64=0, pipelines:i64=0, sets:i64=0,
+    material_bytes:u64=0,
+    projections:[32]i64=[0;32],
+    threads:i64=0, parallel_ns:i64=0, worker_ns:i64=0,
+    thread_ids:[65]u32=[0;65], active_ns:[65]i64=[0;65], tasks:[65]i64=[0;65],
+    // Invocation stats are opt-in. Run timing trials without query overhead.
+    family_timing:bool=false,supported:bool=false, statistics:bool=false, stats_valid:bool=false,
+    primitives:u64=0, vertices:u64=0, fragments:u64=0,
+    pipeline_us:i64=0, workers:i64=0, groups:i64=0, woody_draws:i64=0,woody_instances:i64=0,families:[6]i64=[0;6],
+    fence_us:i64=0, acquire_us:i64=0, submit_us:i64=0, present_us:i64=0,
+    record_us:i64=0, visibility_us:i64=0, upload_us:i64=0,
+    upload_bytes:u64=0, allocations:u64=0, resident_bytes:u64=0, attachment_bytes:u64=0,
+    draws:i64=0, switches:i64=0, bindings:i64=0, shadow_triangles:u64=0,
+    shadow_views:i64=0, shadow_pixels:i64=0, partial_tiles:i64=0, triangles:u64=0,
+
     period_ns: f64 = 0.0,
     mask: u64 = 0,
     enabled: bool = false,
     samples: i64 = 0,
     lights_us: i64 = 0,
     incident_us: i64 = 0,
+    shadow_us:i64=0, motion_us:i64=0, radiance_us:i64=0,
+    hierarchy_us:i64=0, horizon_us:i64=0, temporal_us:i64=0,
     forward_us: i64 = 0,
     display_us: i64 = 0,
 }
 
+// The pool supports 64 workers plus a helping submitter. Accumulate
+// after joining, so jobs never contend on a shared counter.
+up fn Profile.busy(p:*Profile,id:u32,ns:i64) {
+    var i=0
+    loop i<p.threads && p.thread_ids[i]!=id { i+=1 }
+    if i>=65 { return }
+    if i==p.threads {
+        p.threads+=1; p.thread_ids[i]=id; p.active_ns[i]=0; p.tasks[i]=0
+    }
+    p.tasks[i]+=1; p.active_ns[i]+=ns; p.worker_ns+=ns
+}
+
 up type Queries = {
+    captured:FrameStats=FrameStats {},
+    runs:u32=0, categories:[256]u8=[0;256], overflow:bool=false,
+    faces:[32]i64=[0;32], count:u32=0,
+    stats:vk.VkQueryPool=null, measuring:bool=false,
     pool: vk.VkQueryPool = null,
-    pending: bool = false,
+    pending: bool = false, finishing:bool=false,
+    // A debug label (VK_EXT_debug_utils) is open on the command buffer; see `mark`.
+    labelled: bool = false,
 }
 
 up fn Queries.destroy(q: *Queries, d: *u8, f: *vkprocs.Procs) {
     if q.pool != null { f.destroyQueryPool(d,q.pool,null) }
+    if q.stats!=null { f.destroyQueryPool(d,q.stats,null) }
     q.* = Queries {}
 }
 
+// The pass that starts at timestamp slot `index`, as a NUL-terminated debug label ("" for slots
+// that do not start a pass). Slot 4 ends the frame.
+fn pass_label(index: u32) -> str {
+    if index == 18 { return "Prepare\0" }
+    if index == 28 { return "Deformation\0" }
+    if index == 1 { return "Shadow atlas\0" }
+    if index == 5 { return "Media and motion\0" }
+    if index == 6 { return "Surface shading\0" }
+    if index == 7 { return "Depth reduction\0" }
+    if index == 8 { return "Horizon\0" }
+    if index == 19 { return "Denoise\0" }
+    if index == 2 { return "UI upload\0" }
+    if index == 20 { return "World\0" }
+    if index == 64 { return "Foam\0" }
+    if index == 65 { return "Compose\0" }
+    if index == 66 { return "Water\0" }
+    if index == 67 { return "Sky\0" }
+    if index == 21 { return "Signs\0" }
+    if index == 3 { return "Temporal\0" }
+    if index == 9 { return "Transparency\0" }
+    if index == 24 { return "Lens\0" }
+    if index == 25 { return "Exposure\0" }
+    if index == 26 { return "Bloom\0" }
+    if index == 27 { return "Display\0" }
+    if index == 22 { return "Overlay\0" }
+    return ""
+}
+
+fn Queries.label(q: *Queries, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, name: str) {
+    let begin = f.modern.cmdBeginDebugUtilsLabel
+    let end = f.modern.cmdEndDebugUtilsLabel
+    if begin == null || end == null { return }
+    if q.labelled { end(cmd); q.labelled = false }
+    if name.len == 0 { return }
+    var info = vk.VkDebugUtilsLabelEXT { pLabelName: name.ptr }
+    begin(cmd, &info)
+    q.labelled = true
+}
+
+/// Closes the open pass label. Call before ending the command buffer.
+up fn Queries.close_labels(q: *Queries, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer) {
+    q.label(f, cmd, "")
+}
+
 up fn Queries.begin(q: *Queries, d: *u8, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, p: *Profile) {
-    q.pending = false
+    q.labelled = false
+    q.label(f, cmd, "Edits and uploads\0")
+    q.pending = false; q.finishing=false; q.runs=0; q.overflow=false
+    q.captured=FrameStats {timing:if !p.enabled {Availability.Disabled} else if p.period_ns<=0.0 {Availability.Unsupported} else {Availability.Failed}}
+    p.commands=0; p.dispatches=0; p.pipelines=0; p.sets=0
     if !p.enabled || p.period_ns <= 0.0 { return }
     if q.pool == null {
-        var info = vk.VkQueryPoolCreateInfo { queryType: vk.VK_QUERY_TYPE_TIMESTAMP, queryCount: 5 }
+        var info = vk.VkQueryPoolCreateInfo { queryType: vk.VK_QUERY_TYPE_TIMESTAMP, queryCount: 326 }
         if f.createQueryPool(d,&info,null,&q.pool) != 0 { return }
     }
-    f.cmdResetQueryPool(cmd,q.pool,0,5)
+    q.count=0
+    f.cmdResetQueryPool(cmd,q.pool,0,326)
     f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,q.pool,0)
     q.pending = true
+    q.captured.timing=Availability.Pending
+    q.measuring=false
+    if p.statistics && p.supported {
+        if q.stats==null {
+            var counters=vk.VkQueryPoolCreateInfo { queryType:vk.VK_QUERY_TYPE_PIPELINE_STATISTICS,queryCount:1,
+                pipelineStatistics:vk.VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+                    vk.VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                    vk.VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT }
+            if f.createQueryPool(d,&counters,null,&q.stats)!=0 { return }
+        }
+        f.cmdResetQueryPool(cmd,q.stats,0,1)
+        f.cmdBeginQuery(cmd,q.stats,0,0)
+        q.measuring=true
+    }
 }
 
 up fn Queries.mark(q: *Queries, f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, index: u32) {
+    if q.pending && q.measuring && index==4 { f.cmdEndQuery(cmd,q.stats,0) }
     if q.pending { f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,q.pool,index) }
+    // The same boundaries name the passes in RenderDoc / Nsight.
+    let name = pass_label(index)
+    if name.len > 0 || index == 4 { q.label(f, cmd, name) }
+}
+
+// Optional per-run timestamps. Never reorder draws or change coplanar ties.
+up fn Queries.category(q:*Queries,f:*vkprocs.Procs,cmd:vk.VkCommandBuffer,kind:i64) {
+    if !q.pending || q.overflow {return}
+    if q.runs!=0 && q.categories[q.runs-1]==kind as u8 {return}
+    if q.runs>=256 {q.overflow=true;return}
+    q.mark(f,cmd,69+q.runs)
+    q.categories[q.runs]=kind as u8
+    q.runs+=1
+}
+up fn Queries.projection(q:*Queries,f:*vkprocs.Procs,cmd:vk.VkCommandBuffer,id:i64) {
+    if !q.pending || !q.measuring || q.count>=32 { return }
+    q.faces[q.count]=id
+    q.mark(f,cmd,29+q.count)
+    q.count+=1
 }
 
 fn elapsed(p: *Profile, start: u64, stop: u64) -> i64 {
@@ -45,14 +353,137 @@ fn elapsed(p: *Profile, start: u64, stop: u64) -> i64 {
     return (ticks as f64*p.period_ns/1000.0+0.5) as i64
 }
 
-up fn Queries.collect(q: *Queries, d: *u8, f: *vkprocs.Procs, p: *Profile) {
+up fn Queries.collect(q: *Queries, d: *u8, f: *vkprocs.Procs, p: *Profile,t:*Timeline) {
+    if q.captured.frame==0 { return }
+    if q.captured.capture_timing==Availability.Pending {
+        let i=q.captured.capture%4
+        if t.interval_ids[i]==q.captured.capture {
+            q.captured.capture_us=t.interval_us[i]
+            q.captured.capture_timing=t.interval_states[i]
+        }
+    }
+    defer { t.publish(q.captured); q.captured.frame=0 }
     if !q.pending { return }
+    q.captured.timing=Availability.Failed
     q.pending = false
-    var times: [5]u64 = [0;5]
-    if f.getQueryPoolResults(d,q.pool,0,5,40,&times[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT) != 0 { return }
+    p.stats_valid=false
+    if q.measuring {
+        var values=[0 as u64;3]
+        if f.getQueryPoolResults(d,q.stats,0,1,24,&values[0] as *u8,24,vk.VK_QUERY_RESULT_64_BIT)==0 {
+            p.primitives=values[0]; p.vertices=values[1]; p.fragments=values[2]
+            p.stats_valid=true
+            q.captured.invocations=true;q.captured.vertices=p.vertices;q.captured.fragments=p.fragments
+        }
+    }
+    var times: [10]u64 = [0;10]
+    if f.getQueryPoolResults(d,q.pool,0,10,80,&times[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT) != 0 { return }
+    p.projections=[0;32]
+    if q.count>0 {
+        var spans=[0 as u64;32]
+        if f.getQueryPoolResults(d,q.pool,29,q.count,256,&spans[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)==0 {
+            var start=times[1]
+            loop i in 0..(q.count as i64) {
+                p.projections[q.faces[i]]=elapsed(p,start,spans[i])
+                start=spans[i]
+            }
+        }
+    }
     p.lights_us = elapsed(p,times[0],times[1])
     p.incident_us = elapsed(p,times[1],times[2])
     p.forward_us = elapsed(p,times[2],times[3])
     p.display_us = elapsed(p,times[3],times[4])
+    p.shadow_us=elapsed(p,times[1],times[5])
+    p.motion_us=elapsed(p,times[5],times[6])
+    p.radiance_us=elapsed(p,times[6],times[7])
+    p.hierarchy_us=elapsed(p,times[7],times[8])
+    p.horizon_us=elapsed(p,times[8],times[2])
+    p.temporal_us=elapsed(p,times[3],times[9])
+    var extra=[0 as u64;10]
+    let marks=if q.finishing {10 as u32} else {6 as u32}
+    if f.getQueryPoolResults(d,q.pool,18,marks,80,&extra[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)!=0 { return }
+    if !q.finishing {loop i in 6..10 {extra[i]=times[9]}}
+    let s=&q.captured
+    if s.volume_bytes!=0 {
+        var markers=[0 as u64;3]
+        if f.getQueryPoolResults(d,q.pool,61,3,24,&markers[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)!=0 {return}
+        s.inject_us=elapsed(p,times[5],markers[0])
+        s.march_us=elapsed(p,markers[0],markers[1])
+        s.cloud_us=elapsed(p,markers[1],markers[2])
+        p.motion_us=elapsed(p,markers[2],times[6])
+    }
+    s.timing=Availability.Ready; s.gpu_us=elapsed(p,times[0],times[4])
+    var clustered=extra[0]
+    if s.skin_runs>0 {
+        if f.getQueryPoolResults(d,q.pool,28,1,8,&clustered as *u8,8,vk.VK_QUERY_RESULT_64_BIT)!=0 {
+            s.timing=Availability.Failed
+            return
+        }
+        s.skin_us=elapsed(p,extra[0],clustered)
+    }
+    s.edits_us=elapsed(p,times[0],extra[0]); s.cluster_us=elapsed(p,clustered,times[1])
+    s.atlas_us=p.shadow_us; s.motion_us=p.motion_us; s.source_us=p.radiance_us; s.hierarchy_us=p.hierarchy_us
+    s.horizon_us=elapsed(p,times[8],extra[1]); s.denoise_us=elapsed(p,extra[1],times[2])
+    s.ui_upload_us=elapsed(p,times[2],extra[2]); s.world_us=elapsed(p,extra[2],extra[3])
+    var split=[0 as u64;4]
+    if f.getQueryPoolResults(d,q.pool,64,4,32,&split[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)==0 {
+        s.foam_us=elapsed(p,split[0],split[1]);if s.hybrid {s.compose_us=elapsed(p,split[1],split[2])} else {s.forward_us=elapsed(p,split[1],split[2])}
+        s.water_us=elapsed(p,split[2],split[3]);s.sky_us=elapsed(p,split[3],extra[3])
+    }
+    if s.seeded {
+        var stamp:u64=0
+        if f.getQueryPoolResults(d,q.pool,68,1,8,&stamp as *u8,8,vk.VK_QUERY_RESULT_64_BIT)==0 {
+            // Hybrid seeds in the source pass, forward at the start of its scene span.
+            s.depth_seed_us=elapsed(p,if s.hybrid {times[6]} else {split[1]},stamp)
+        }
+    }
+    if q.runs>0 && !q.overflow {
+        var spans=[0 as u64;257]
+        if f.getQueryPoolResults(d,q.pool,69,q.runs+1,2056,&spans[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)==0 {
+            loop i in 0..(q.runs as i64) {s.family_us[q.categories[i]]+=elapsed(p,spans[i],spans[i+1])}
+            s.family_valid=true
+        }
+    }
+    s.signs_us=elapsed(p,extra[3],times[3]); s.taa_us=p.temporal_us
+    s.alpha_us=elapsed(p,times[9],extra[6]); s.lens_us=elapsed(p,extra[6],extra[7])
+    s.meter_us=elapsed(p,extra[7],extra[8]); s.bloom_us=elapsed(p,extra[8],extra[9])
+    s.display_us=elapsed(p,extra[9],extra[4]); s.overlay_us=elapsed(p,extra[4],extra[5])+elapsed(p,extra[5],times[4])
     p.samples += 1
 }
+
+test "long trace survives UI ring wrap, reports overflow and stops on demand" {
+    var t=Timeline.new();defer t.free()
+    assert(t.record(1024))
+    loop i in 0..1025 {t.publish(FrameStats {submission:i as u64})}
+    assert(t.frames.len==180 && t.trace.len==1024 && t.dropped==1)
+    assert(t.trace.ptr[1023].submission==1023 && t.trace.ptr[0].submission==0)
+    assert(t.record(0) && !t.record(-1))
+}
+// One small interval on the auxiliary queue submission. Results are only
+// fetched after its fence signals. No graphics-pipeline statistics here.
+up type Interval={
+    pool:vk.VkQueryPool=null, state:Availability=Availability.Disabled,
+    submission:u64=0, kind:i64=0, us:i64=0,
+}
+up fn Interval.begin(c:*Interval,d:*u8,f:*vkprocs.Procs,cmd:vk.VkCommandBuffer,p:*Profile,kind:i64) {
+    c.kind=kind;c.us=0;c.state=Availability.Disabled
+    if !p.enabled {return}
+    c.state=Availability.Unsupported
+    if p.period_ns<=0.0 {return}
+    if c.pool==null {
+        var info=vk.VkQueryPoolCreateInfo {queryType:vk.VK_QUERY_TYPE_TIMESTAMP,queryCount:2}
+        if f.createQueryPool(d,&info,null,&c.pool)!=0 {c.state=Availability.Failed;return}
+    }
+    f.cmdResetQueryPool(cmd,c.pool,0,2)
+    f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,c.pool,0)
+    c.state=Availability.Pending
+}
+up fn Interval.end(c:*Interval,f:*vkprocs.Procs,cmd:vk.VkCommandBuffer) {
+    if c.state==Availability.Pending {f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,c.pool,1)}
+}
+up fn Interval.collect(c:*Interval,d:*u8,f:*vkprocs.Procs,p:*Profile) {
+    if c.state!=Availability.Pending {return}
+    var data=[0 as u64;2]
+    if f.getQueryPoolResults(d,c.pool,0,2,16,&data[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)!=0 {c.state=Availability.Failed;return}
+    c.us=elapsed(p,data[0],data[1]);c.state=Availability.Ready
+}
+

@@ -3,6 +3,25 @@
 // and emissive materials (with KHR_materials_emissive_strength for HDR emission),
 // multiple meshes/primitives, node hierarchies with transforms, and embedded binary buffers
 // (both GLB 2.0 binary container and standalone .gltf with base64 data URI).
+use kit.strata3d.assets.gltf_motion as motion
+use kit.anim.skin
+use kit.strata3d.assets.gltf_access as access
+use kit.strata3d.assets.gltf_access.COMP_UNSIGNED_BYTE
+use kit.strata3d.assets.gltf_access.COMP_UNSIGNED_SHORT
+use kit.strata3d.assets.gltf_access.COMP_UNSIGNED_INT
+use kit.strata3d.assets.gltf_access.COMP_FLOAT
+up use kit.strata3d.assets.gltf_access.GltfErr
+use kit.strata3d.assets.gltf_access.BufferViewDesc
+use kit.strata3d.assets.gltf_access.JVal
+use kit.strata3d.assets.gltf_access.j_get
+use kit.strata3d.assets.gltf_access.j_as_f64
+use kit.strata3d.assets.gltf_access.j_as_i64
+use kit.strata3d.assets.gltf_access.j_as_str
+use kit.strata3d.assets.gltf_access.read_u16_le_at
+use kit.strata3d.assets.gltf_access.read_u32_le_at
+use kit.strata3d.assets.gltf_access.read_f32_le_at
+use kit.strata3d.assets.gltf_access.type_components
+use kit.strata3d.assets.gltf_access.comp_byte_size
 use kit.strata3d.assets.asset
 use kit.strata3d.core.affine
 use kit.strata3d.core.geometry
@@ -28,25 +47,11 @@ up let GLB_VERSION: u32 = 2 as u32
 up let CHUNK_JSON: u32 = 0x4E4F534A as u32     // "JSON"
 up let CHUNK_BIN: u32 = 0x004E4942 as u32      // "BIN\0"
 
-let COMP_UNSIGNED_BYTE: i64 = 5121
-let COMP_UNSIGNED_SHORT: i64 = 5123
-let COMP_UNSIGNED_INT: i64 = 5125
-let COMP_FLOAT: i64 = 5126
-
 let TARGET_ARRAY_BUFFER: i64 = 34962
 let TARGET_ELEMENT_ARRAY_BUFFER: i64 = 34963
 
-up type GltfErr =
-    | IoError
-    | Truncated
-    | BadMagic
-    | UnsupportedVersion
-    | InvalidJson
-    | MissingBuffer
-    | InvalidAccessor
-    | InvalidIndex
-
 up type Primitive = {
+    shape:?*motion.Shape=null,
     mesh: geometry.Mesh,
     material_index: i64 = -1,
 }
@@ -68,6 +73,7 @@ up type NodeDef = {
 }
 
 up type Scene = {
+    animation:?*motion.Library=null,
     materials: vec.Vec[material.Surface],
     meshes: vec.Vec[MeshDef],
     nodes: vec.Vec[NodeDef],
@@ -152,6 +158,8 @@ up fn Scene.new() -> Scene {
 }
 
 up fn Scene.destroy(self: *Scene) {
+    let animation=self.animation
+    if animation!=null {animation.destroy();self.animation=null}
     loop i in 0..self.meshes.len {
         let md = &self.meshes.ptr[i]
         loop j in 0..md.primitives.len {
@@ -313,12 +321,6 @@ fn bits_f32(x: f32) -> u32 {
     return p.*
 }
 
-fn from_bits_f32(u: u32) -> f32 {
-    var u_local = u
-    let p = (&u_local) as *f32
-    return p.*
-}
-
 fn write_f32_le(w: *bin.Writer, x: f32) {
     var val = x
     if val != val { val = 0.0 as f32 }
@@ -349,13 +351,6 @@ fn sanitize_vertex(vx: geometry.Vertex) -> geometry.Vertex {
     let tw: f32 = if vx.tangent[3] < 0.0 as f32 { -1.0 as f32 } else { 1.0 as f32 }
     out.tangent = [tu.x as f32, tu.y as f32, tu.z as f32, tw]
     return out
-}
-
-type BufferViewDesc = {
-    byte_offset: i64,
-    byte_length: i64,
-    byte_stride: i64,
-    target: i64,
 }
 
 type AccessorDesc = {
@@ -947,14 +942,6 @@ up fn save_gltf(path: str, sc: *Scene) -> i64 ! GltfErr {
 // Float-Capable JSON Parser (Arena-backed) for glTF 2.0 Import
 // ===========================================================================
 
-type JVal =
-    | Null
-    | Bool(bool)
-    | Num(f64)
-    | Str(str)
-    | Arr([]*JVal)
-    | Obj([]str, []*JVal)
-
 type JParser = {
     src: str,
     pos: i64,
@@ -1146,73 +1133,6 @@ fn j_parse_val(p: *JParser) -> *JVal ! GltfErr {
     return err(GltfErr.InvalidJson)
 }
 
-fn j_get(obj: *JVal, key: str) -> ?*JVal {
-    match obj.* {
-        JVal.Obj(keys, vals) => {
-            loop i in 0..keys.len {
-                if sutil.eq(keys[i], key) { return vals[i] }
-            }
-            return null
-        }
-        _ => return null,
-    }
-}
-
-fn j_as_f64(v_node: ?*JVal, def: f64) -> f64 {
-    if v_node == null { return def }
-    match v_node.* {
-        JVal.Num(n) => return n,
-        _ => return def,
-    }
-}
-
-fn j_as_i64(v_node: ?*JVal, def: i64) -> i64 {
-    if v_node == null { return def }
-    match v_node.* {
-        JVal.Num(n) => return n as i64,
-        _ => return def,
-    }
-}
-
-fn j_as_str(v_node: ?*JVal) -> ?str {
-    if v_node == null { return null }
-    match v_node.* {
-        JVal.Str(s) => return s,
-        _ => return null,
-    }
-}
-
-// ===========================================================================
-// glTF 2.0 / GLB Decoder
-// ===========================================================================
-
-fn read_u16_le_at(buf: []u8, off: i64) -> u16 {
-    return (buf[off] as u16) | ((buf[off + 1] as u16) << 8)
-}
-
-fn read_u32_le_at(buf: []u8, off: i64) -> u32 {
-    return (buf[off] as u32) | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) | ((buf[off + 3] as u32) << 24)
-}
-
-fn read_f32_le_at(buf: []u8, off: i64) -> f32 {
-    return from_bits_f32(read_u32_le_at(buf, off))
-}
-
-fn type_components(kind: str) -> i64 {
-    if sutil.eq(kind, "SCALAR") { return 1 }
-    if sutil.eq(kind, "VEC2") { return 2 }
-    if sutil.eq(kind, "VEC3") { return 3 }
-    if sutil.eq(kind, "VEC4") { return 4 }
-    return 0
-}
-
-fn comp_byte_size(ct: i64) -> i64 {
-    if ct == COMP_UNSIGNED_BYTE { return 1 }
-    if ct == COMP_UNSIGNED_SHORT { return 2 }
-    if ct == COMP_UNSIGNED_INT || ct == COMP_FLOAT { return 4 }
-    return 0
-}
-
 type GltfImageRec = {
     is_external: bool = false,
     uri: str = "",
@@ -1277,7 +1197,7 @@ fn import_gltf_texture(
     return ok(tc.add_embedded_encoded(img.uri, img.bytes, 0, 0, cs, samp))
 }
 
-fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! GltfErr {
+fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str,policy:skin.InfluencePolicy) -> Scene ! GltfErr {
     var arena = mem.Arena.new(&mem.heap)
     defer arena.destroy()
     var parser = JParser { src: json_text, pos: 0, arena: &arena, depth: 0 }
@@ -1285,30 +1205,42 @@ fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! Glt
     j_skip_ws(&parser)
     if parser.pos != parser.src.len { return err(GltfErr.InvalidJson) }
 
-    // Resolve binary buffer (either GLB BIN chunk or embedded base64 data URI)
-    var bin_slice = ext_bin
-    if bin_slice.len == 0 {
-        let buffers_v = j_get(root, "buffers")
-        if buffers_v != null {
-            match buffers_v.* {
-                JVal.Arr(arr) => {
-                    if arr.len > 0 {
-                        let uri = j_as_str(j_get(arr[0], "uri"))
-                        if uri != null {
-                            let comma = sutil.index_of(uri, ",")
-                            if comma != null && comma + 1 < uri.len {
-                                let b64_part = uri[(comma + 1)..uri.len]
-                                bin_slice = codec.base64_decode(b64_part, &arena) catch {
-                                    return err(GltfErr.MissingBuffer)
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+    let asset=j_get(root,"asset")
+    if asset!=null {
+        let version=j_as_str(j_get(asset,"version"))
+        if version==null || !sutil.eq(version,"2.0") {return err(GltfErr.UnsupportedVersion)}
+    }
+    let required=j_get(root,"extensionsRequired")
+    if required!=null {
+        let names=access.array(required)
+        if names==null {return err(GltfErr.InvalidJson)}
+        loop i in 0..names.len {
+            let name=j_as_str(names[i])
+            if name==null || (!sutil.eq(name,"KHR_texture_transform") &&
+                !sutil.eq(name,"KHR_materials_emissive_strength")) {return err(GltfErr.UnsupportedExtension)}
         }
     }
+    // The in-memory importer accepts one self-contained buffer. Neither
+    // container padding nor trailing base64 bytes are addressable by views.
+    var bin_slice=ext_bin
+    let buffers=j_get(root,"buffers")
+    if buffers!=null {
+        let list=access.array(buffers)
+        if list==null || list.len!=1 {return err(GltfErr.UnsupportedBuffer)}
+        let size=access.number(j_get(list[0],"byteLength"),0)
+        if size<=0 {return err(GltfErr.InvalidAccessor)}
+        let uri_node=j_get(list[0],"uri")
+        if uri_node!=null {
+            let uri=j_as_str(uri_node)
+            if uri==null || ext_bin.len!=0 || (!sutil.starts_with(uri,"data:application/octet-stream;base64,") &&
+                !sutil.starts_with(uri,"data:application/gltf-buffer;base64,")) {return err(GltfErr.UnsupportedBuffer)}
+            let comma=sutil.index_of(uri,",")
+            if comma==null {return err(GltfErr.MissingBuffer)}
+            bin_slice=codec.base64_decode(uri[(comma+1)..uri.len],&arena) catch {return err(GltfErr.MissingBuffer)}
+        }
+        if size>bin_slice.len || (ext_bin.len>0 && ext_bin.len-size>3) {return err(GltfErr.Truncated)}
+        bin_slice=bin_slice[0..size]
+    } else if ext_bin.len>0 {return err(GltfErr.MissingBuffer)}
 
     // Parse bufferViews
     var bvs = vec.Vec.new[BufferViewDesc](&mem.heap)
@@ -1323,8 +1255,8 @@ fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! Glt
                     let bl = j_as_i64(j_get(bv, "byteLength"), 0)
                     let bs = j_as_i64(j_get(bv, "byteStride"), 0)
                     let tg = j_as_i64(j_get(bv, "target"), 0)
-                    if j_as_i64(j_get(bv,"buffer"),0) != 0 || bo < 0 || bl < 0 || bo > bin_slice.len ||
-                       bl > bin_slice.len-bo || bs < 0 || bs > 252 {
+                    if j_as_i64(j_get(bv,"buffer"),-1) != 0 || bo < 0 || bl <= 0 || bo > bin_slice.len ||
+                       bl > bin_slice.len-bo || bs < 0 || bs > 252 || bs%4!=0 {
                         return err(GltfErr.Truncated)
                     }
                     bvs.push(BufferViewDesc {
@@ -1336,40 +1268,17 @@ fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! Glt
         }
     }
 
-    // Parse accessors
-    var accs = vec.Vec.new[AccessorDesc](&mem.heap)
+    var accs=vec.Vec.new[access.Stream](&mem.heap)
     defer accs.free()
-    let accs_v = j_get(root, "accessors")
-    if accs_v != null {
-        match accs_v.* {
-            JVal.Arr(arr) => {
-                loop i in 0..arr.len {
-                    let a = arr[i]
-                    let bvi = j_as_i64(j_get(a, "bufferView"), -1)
-                    let bo = j_as_i64(j_get(a, "byteOffset"), 0)
-                    let ct = j_as_i64(j_get(a, "componentType"), 0)
-                    let cnt = j_as_i64(j_get(a, "count"), 0)
-                    let ks = j_as_str(j_get(a, "type"))
-                    let kind = if ks != null { ks } else { "" }
-                    if bvi < 0 || bvi >= bvs.len || cnt < 1 || bo < 0 {
-                        return err(GltfErr.InvalidAccessor)
-                    }
-                    let view = bvs.ptr[bvi]
-                    let width = comp_byte_size(ct)*type_components(kind)
-                    let stride = if view.byte_stride == 0 { width } else { view.byte_stride }
-                    // An accessor must fit its own view, even inside a larger buffer.
-                    if width <= 0 || stride < width || bo > view.byte_length-width ||
-                       cnt-1 > (view.byte_length-width-bo)/stride {
-                        return err(GltfErr.InvalidAccessor)
-                    }
-                    accs.push(AccessorDesc {
-                        buffer_view: bvi, byte_offset: bo, component_type: ct,
-                        count: cnt, kind: kind, has_minmax: false,
-                        min_v: [0.0; 3], max_v: [0.0; 3],
-                    })
-                }
-            }
-            _ => {}
+    var sparse_limit=268435456
+    let accs_v=j_get(root,"accessors")
+    if accs_v!=null {
+        let list=access.array(accs_v)
+        if list==null {return err(GltfErr.InvalidAccessor)}
+        loop i in 0..list.len {
+            let stream=access.decode(bin_slice,bvs.slice(),list[i],&arena,&sparse_limit)
+            if stream==null {return err(GltfErr.InvalidAccessor)}
+            accs.push(stream)
         }
     }
 
@@ -1635,7 +1544,7 @@ fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! Glt
                                     let mat_i = j_as_i64(j_get(po, "material"), -1)
 
                                     let pos_acc = accs.ptr[pos_i]
-                                    if pos_acc.component_type != COMP_FLOAT || type_components(pos_acc.kind) != 3 {
+                                    if pos_acc.component_type != COMP_FLOAT || pos_acc.width != 3 || pos_acc.count>4000000 {
                                         return err(GltfErr.InvalidAccessor)
                                     }
                                     let nv = pos_acc.count
@@ -1648,117 +1557,54 @@ fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! Glt
                                         if id == -1 { continue }
                                         if id < 0 || id >= accs.len { return err(GltfErr.InvalidAccessor) }
                                         let attr = accs.ptr[id]
-                                        if attr.count != nv || attr.component_type != COMP_FLOAT || type_components(attr.kind) != sizes[ci] {
+                                        let uv=ci==2 && attr.normalized && (attr.component_type==5121 || attr.component_type==5123)
+                                        if attr.count!=nv || (attr.component_type!=COMP_FLOAT && !uv) || attr.width!=sizes[ci] {
                                             return err(GltfErr.InvalidAccessor)
                                         }
                                     }
                                     if idx_i >= 0 {
                                         let ia = accs.ptr[idx_i]
-                                        if ia.count%3 != 0 || type_components(ia.kind) != 1 || ia.component_type == COMP_FLOAT {
+                                        if ia.count%3 != 0 || ia.width!=1 || ia.normalized || ia.count>12000000 || (ia.component_type!=5121 && ia.component_type!=5123 && ia.component_type!=5125) {
                                             return err(GltfErr.InvalidAccessor)
                                         }
                                     } else if nv%3 != 0 { return err(GltfErr.InvalidAccessor) }
                                     var mesh = geometry.Mesh.new()
-                                    let pos_bv = bvs.ptr[pos_acc.buffer_view]
-                                    let pos_stride = if pos_bv.byte_stride > 0 { pos_bv.byte_stride } else { 12 }
-                                    if pos_bv.byte_offset + pos_acc.byte_offset + (nv - 1) * pos_stride + 12 > bin_slice.len {
-                                        mesh.destroy()
-                                        return err(GltfErr.Truncated)
-                                    }
-
+                                    mesh.vertices.reserve(nv)
                                     loop vi in 0..nv {
-                                        let p_off = pos_bv.byte_offset + pos_acc.byte_offset + vi * pos_stride
-                                        var vx = geometry.Vertex {
-                                            position: [
-                                                read_f32_le_at(bin_slice, p_off),
-                                                read_f32_le_at(bin_slice, p_off + 4),
-                                                read_f32_le_at(bin_slice, p_off + 8),
-                                            ],
-                                            normal: [0.0 as f32, 1.0 as f32, 0.0 as f32],
-                                            tangent: [1.0 as f32, 0.0 as f32, 0.0 as f32, 1.0 as f32],
-                                            uv: [0.0 as f32, 0.0 as f32],
+                                        var vx=geometry.Vertex {position:[0.0;3],normal:[0.0,1.0,0.0],tangent:[1.0,0.0,0.0,1.0],uv:[0.0;2]}
+                                        loop c in 0..3 {
+                                            vx.position[c]=pos_acc.get(vi,c) as f32
+                                            if nrm_i>=0 {vx.normal[c]=accs.ptr[nrm_i].get(vi,c) as f32}
                                         }
-                                        if nrm_i >= 0 && nrm_i < accs.len {
-                                            let na = accs.ptr[nrm_i]
-                                            let nbv = bvs.ptr[na.buffer_view]
-                                            let ns = if nbv.byte_stride > 0 { nbv.byte_stride } else { 12 }
-                                            let off = nbv.byte_offset + na.byte_offset + vi * ns
-                                            if off + 12 <= bin_slice.len {
-                                                vx.normal = [
-                                                    read_f32_le_at(bin_slice, off),
-                                                    read_f32_le_at(bin_slice, off + 4),
-                                                    read_f32_le_at(bin_slice, off + 8),
-                                                ]
-                                            }
-                                        }
-                                        if tan_i >= 0 && tan_i < accs.len {
-                                            let ta = accs.ptr[tan_i]
-                                            let tbv = bvs.ptr[ta.buffer_view]
-                                            let ts = if tbv.byte_stride > 0 { tbv.byte_stride } else { 16 }
-                                            let off = tbv.byte_offset + ta.byte_offset + vi * ts
-                                            if off + 16 <= bin_slice.len {
-                                                vx.tangent = [
-                                                    read_f32_le_at(bin_slice, off),
-                                                    read_f32_le_at(bin_slice, off + 4),
-                                                    read_f32_le_at(bin_slice, off + 8),
-                                                    read_f32_le_at(bin_slice, off + 12),
-                                                ]
-                                            }
-                                        }
-                                        if uv_i >= 0 && uv_i < accs.len {
-                                            let ua = accs.ptr[uv_i]
-                                            let ubv = bvs.ptr[ua.buffer_view]
-                                            let us = if ubv.byte_stride > 0 { ubv.byte_stride } else { 8 }
-                                            let off = ubv.byte_offset + ua.byte_offset + vi * us
-                                            if off + 8 <= bin_slice.len {
-                                                vx.uv = [
-                                                    read_f32_le_at(bin_slice, off),
-                                                    read_f32_le_at(bin_slice, off + 4),
-                                                ]
-                                            }
-                                        }
+                                        if tan_i>=0 {loop c in 0..4 {vx.tangent[c]=accs.ptr[tan_i].get(vi,c) as f32}}
+                                        if uv_i>=0 {loop c in 0..2 {vx.uv[c]=accs.ptr[uv_i].get(vi,c) as f32}}
                                         mesh.vertices.push(vx)
                                     }
-
-                                    // Indices (or sequential if non-indexed)
-                                    if idx_i >= 0 && idx_i < accs.len {
-                                        let ia = accs.ptr[idx_i]
-                                        let ibv = bvs.ptr[ia.buffer_view]
-                                        let csz = comp_byte_size(ia.component_type)
-                                        if csz == 0 {
-                                            mesh.destroy()
-                                            return err(GltfErr.InvalidAccessor)
-                                        }
-                                        let istride = if ibv.byte_stride > 0 { ibv.byte_stride } else { csz }
-                                        let base_off = ibv.byte_offset + ia.byte_offset
-                                        if ia.count > 0 && base_off + (ia.count - 1) * istride + csz > bin_slice.len {
-                                            mesh.destroy()
-                                            return err(GltfErr.Truncated)
-                                        }
-                                        loop ii in 0..ia.count {
-                                            let off = base_off + ii * istride
-                                            var idx_val: u32 = 0 as u32
-                                            if ia.component_type == COMP_UNSIGNED_INT {
-                                                idx_val = read_u32_le_at(bin_slice, off)
-                                            } else if ia.component_type == COMP_UNSIGNED_SHORT {
-                                                idx_val = read_u16_le_at(bin_slice, off) as u32
-                                            } else if ia.component_type == COMP_UNSIGNED_BYTE {
-                                                idx_val = bin_slice[off] as u32
-                                            }
-                                            if (idx_val as i64) >= nv {
-                                                mesh.destroy()
-                                                return err(GltfErr.InvalidIndex)
-                                            }
-                                            mesh.indices.push(idx_val)
-                                        }
-                                    } else {
-                                        loop vi in 0..nv { mesh.indices.push(vi as u32) }
+                                    let count=if idx_i>=0 {accs.ptr[idx_i].count} else {nv}
+                                    mesh.indices.reserve(count)
+                                    loop ii in 0..count {
+                                        let index=if idx_i>=0 {accs.ptr[idx_i].get(ii,0) as i64} else {ii}
+                                        if index>=nv {mesh.destroy();return err(GltfErr.InvalidIndex)}
+                                        mesh.indices.push(index as u32)
                                     }
 
-                                    if nrm_i < 0 { meshopt.generate_normals(&mesh, 60.0) }
-                                    if tan_i < 0 { meshopt.generate_tangents(&mesh) }
+                                    errdefer mesh.destroy()
+                                    var shape:?*motion.Shape=null
+                                    if motion.dynamic(po,attrs) {
+                                        if sc.animation==null {sc.animation=motion.Library.new()}
+                                        let lib=sc.animation
+                                        if lib==null {return err(GltfErr.InvalidSkin)}
+                                        let original=mem.alloc_array[u32](&arena,count)
+                                        mem.copy_bytes(original as *u8,mesh.indices.ptr as *u8,count*4)
+                                        if nrm_i<0 {motion.flat(&mesh)}
+                                        if tan_i<0 {meshopt.generate_tangents(&mesh)}
+                                        shape=try lib.shape(&mesh,po,attrs,accs.slice(),nv,original[0..count],policy)
+                                    } else {
+                                        if nrm_i<0 {meshopt.generate_normals(&mesh,60.0)}
+                                        if tan_i<0 {meshopt.generate_tangents(&mesh)}
+                                    }
                                     meshopt.recompute_aabb(&mesh)
-                                    md.primitives.push(Primitive { mesh: mesh, material_index: mat_i })
+                                    md.primitives.push(Primitive {mesh:mesh,material_index:mat_i,shape:shape})
                                 }
                             }
                             _ => {}
@@ -1778,6 +1624,7 @@ fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! Glt
             JVal.Arr(narr) => {
                 loop ni in 0..narr.len {
                     let no = narr[ni]
+                    if j_get(no,"skin")!=null && sc.animation==null {sc.animation=motion.Library.new()}
                     var nd = NodeDef {
                         mesh: j_as_i64(j_get(no, "mesh"), -1),
                         parent: -1,
@@ -1867,11 +1714,16 @@ fn decode_gltf_core(json_text: str, ext_bin: []u8, base_dir: str) -> Scene ! Glt
         }
     }
 
+    if sc.animation==null && (j_get(root,"skins")!=null || j_get(root,"animations")!=null) {
+        sc.animation=motion.Library.new()
+    }
+    let animation=sc.animation
+    if animation!=null { _=try animation.link(&sc,root,accs.slice()) }
     return ok(sc)
 }
 
 // Decodes a binary GLB 2.0 buffer into a Scene.
-up fn decode_glb(data: []u8) -> Scene ! GltfErr {
+up fn decode_glb_policy(data: []u8,policy:skin.InfluencePolicy) -> Scene ! GltfErr {
     if data.len < 20 { return err(GltfErr.Truncated) }
     let magic = read_u32_le_at(data, 0)
     if magic != GLB_MAGIC { return err(GltfErr.BadMagic) }
@@ -1892,6 +1744,7 @@ up fn decode_glb(data: []u8) -> Scene ! GltfErr {
         let size = read_u32_le_at(data,offset) as i64
         let kind = read_u32_le_at(data,offset+4)
         if size%4 != 0 || size > total_len-offset-8 { return err(GltfErr.Truncated) }
+        if kind==CHUNK_JSON {return err(GltfErr.InvalidJson)}
         if kind == CHUNK_BIN {
             if offset != 20+json_len { return err(GltfErr.InvalidAccessor) }
             bin_slice = data[(offset+8)..(offset+8+size)]
@@ -1899,13 +1752,20 @@ up fn decode_glb(data: []u8) -> Scene ! GltfErr {
         offset += 8+size
     }
 
-    return decode_gltf_core(json_str, bin_slice, "")
+    return decode_gltf_core(json_str, bin_slice, "",policy)
+}
+
+up fn decode_glb(data: []u8) -> Scene ! GltfErr {
+    return decode_glb_policy(data,skin.InfluencePolicy.Strict)
+}
+up fn decode_gltf_policy(json_text:str,policy:skin.InfluencePolicy) -> Scene ! GltfErr {
+    let empty:?*u8=null
+    return decode_gltf_core(json_text,mem.view(empty,0),"",policy)
 }
 
 // Decodes a standalone .gltf JSON string (with embedded base64 buffer) into a Scene.
 up fn decode_gltf(json_text: str) -> Scene ! GltfErr {
-    let empty: ?*u8 = null
-    return decode_gltf_core(json_text, mem.view(empty, 0), "")
+    return decode_gltf_policy(json_text,skin.InfluencePolicy.Strict)
 }
 
 // Loads a .glb or .gltf file from disk (auto-detecting GLB magic and resolving external image paths).
@@ -1917,5 +1777,5 @@ up fn load(path_str: str) -> Scene ! GltfErr {
         return decode_glb(data)
     }
     let empty: ?*u8 = null
-    return decode_gltf_core(data[0..data.len], mem.view(empty, 0), path.dirname(path_str))
+    return decode_gltf_core(data[0..data.len], mem.view(empty, 0), path.dirname(path_str),skin.InfluencePolicy.Strict)
 }

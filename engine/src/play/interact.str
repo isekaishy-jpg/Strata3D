@@ -23,7 +23,9 @@ up fn Focus.find(f: *Focus, sc: *scene.Scene, eye: v.Vec3, dir: v.Vec3) -> bool 
     f.body = -1
     f.collider = -1
     var best = f.reach
-    let hit = sc.rigid.raycast(spatial.Ray.new(eye, dir), f.reach, f.mask)
+    // Never the object being carried: it sits right in front of the eye.
+    let held = sc.rigid.grab.body_index
+    let hit = sc.rigid.raycast_except(spatial.Ray.new(eye, dir), f.reach, f.mask, if held != null { held } else { -1 as i32 })
     if hit.body_index >= 0 && hit.distance <= best {
         best = hit.distance
         f.body = hit.body_index

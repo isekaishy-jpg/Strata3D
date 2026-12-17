@@ -1,0 +1,92 @@
+use kit.strata3d.core.shadow
+use kit.strata3d.core.shadow_layout as layout
+use kit.strata3d.core.lighting
+use kit.math.linalg as v
+use std.math as m
+
+fn validate(a:*shadow.Atlas,w:u32,h:u32) {
+    let n=a.config[0] as i64
+    var total=0
+    loop i in 0..256 {
+        let r=a.ranges[i]
+        if r==0 {continue}
+        let count=(r>>8) as i64
+        assert(count>0 && (count<=4 || count==6) && (r&255) as i64+count<=n)
+        total+=count
+    }
+    assert(total==n && n<=32)
+    loop i in 0..n {
+        let p=a.tiles[i]
+        assert(p[0]>=p[3] && p[1]>=p[3] && p[0]+p[2]+p[3]<=w && p[1]+p[2]+p[3]<=h)
+        loop j in 0..i {
+            let q=a.tiles[j]
+            assert(p[0]+p[2]+p[3]<=q[0]-q[3] || p[1]+p[2]+p[3]<=q[1]-q[3] ||
+                   q[0]+q[2]+q[3]<=p[0]-p[3] || q[1]+q[2]+q[3]<=p[1]-p[3])
+        }
+    }
+}
+test "two suns, guarded cubes and variable size survive priority and source reordering" {
+    let white=v.vec3(1.0,1.0,1.0)
+    var rig=lighting.Rig {}
+    assert(rig.directional(white,white) && rig.directional(v.vec3(-1.0,1.0,0.0),white))
+    assert(rig.point(white,6.0,white) && rig.spot(white,white,10.0,white,0.9,0.65))
+    var s=shadow.Selection {width:2048,height:1024,limit:16,suns:2,guard:3}
+    s.stable[2]=1001;s.stable[3]=1002;s.requested[2]=128;s.requested[3]=256
+    // The point first, as submitted: without a priority, importance (F5) would rank the longer-reaching spot first.
+    s.priority[2]=1
+    var prev=layout.Placement {}
+    let a=shadow.allocate(&rig,white,50.0,3,512,&s,&prev)
+    validate(&a,2048,1024)
+    assert(prev.count==13 && a.ranges[0]==768 && a.ranges[1]==771 && a.ranges[2]==1542 && a.ranges[3]==268)
+    assert(a.tiles[0][2]==506 && a.tiles[6][2]==122 && a.tiles[12][2]==250)
+    let swap=rig.lights[2];rig.lights[2]=rig.lights[3];rig.lights[3]=swap
+    s.stable[2]=1002;s.stable[3]=1001;s.requested[2]=256;s.requested[3]=128;s.priority[2]=1
+    let b=shadow.allocate(&rig,white,50.0,3,512,&s,&prev)
+    validate(&b,2048,1024)
+    assert(b.ranges[2]==262 && b.ranges[3]==1543)
+    loop i in 0..6 {assert(a.tiles[i+6][0]==b.tiles[i+7][0] && a.tiles[i+6][1]==b.tiles[i+7][1])}
+    rig.count=3
+    let d=shadow.allocate(&rig,white,50.0,3,512,&s,&prev)
+    assert(prev.count==7 && d.ranges[3]==0)
+}
+test "projected priority, pressure, high indices and rollback leave no partial cubes" {
+    let white=v.vec3(1.0,1.0,1.0)
+    var s=shadow.Selection {width:512,height:512,limit:32,adaptive:true}
+    var rig=lighting.Rig {}
+    loop i in 0..255 {assert(rig.point(v.vec3(0.0,0.0,100.0),3.0,white))}
+    assert(rig.spot(white,white,6.0,white,0.9,0.6))
+    let a=shadow.prioritized(&rig,white,3.0,1,512,&s)
+    assert(a.ranges[255]==256 && a.config[0]==1.0)
+    s.priority[0]=1
+    let b=shadow.prioritized(&rig,white,3.0,1,512,&s)
+    assert(b.ranges[0]==1536 && b.ranges[255]==262 && b.tiles[6][2]==256)
+    validate(&b,512,512)
+    s.pixels=5*128*128
+    let c=shadow.prioritized(&rig,white,3.0,1,512,&s)
+    assert(c.ranges[0]==0 && c.ranges[255]==256)
+    var prior=layout.Placement {}
+    var space=layout.Space.new(512,512,-1,32,&prior)
+    assert(!space.claim(&prior,0,0,6,256) && space.budget==512*512 && space.next.count==0)
+    assert(space.claim(&prior,0,0,1,512))
+}
+test "mixed moving set, resize and starvation" {
+    var prev=layout.Placement {}
+    var rig=lighting.Rig {}
+    let v1=v.vec3(1.0,1.0,1.0)
+    loop i in 0..55 {
+        if i%4==0 {assert(rig.point(v1,8.0,v1))} else {assert(rig.spot(v1,v1,5.0,v1,0.9,0.6))}
+    }
+    var s=shadow.Selection {limit:32,adaptive:true,guard:2}
+    loop k in 0..80 {
+        s.width=(4+k%13)*128;s.height=(4+k%17)*128
+        loop i in 0..55 {
+            s.stable[i]=i as u64+1000
+            s.priority[i]=((i+k*3)%12) as u32
+            s.disabled[i]=(i+k)%7==0
+            rig.lights[i].source[0]=(i-k) as f32
+        }
+        let a=shadow.allocate(&rig,v1,80.0,2,512,&s,&prev)
+        validate(&a,s.width as u32,s.height as u32)
+        assert(a.config[0]>0.0)
+    }
+}

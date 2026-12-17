@@ -1,0 +1,147 @@
+//! Vertex-only measurement. Identical source and order, no fragments.
+//! Compare applying the same morph and four-bone palette at every draw
+//! with the engine's two-pose compute stream consumed by subsequent draws.
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.gpu.deformation as def
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.anim.skin
+use kit.math.linalg as v
+use kit.vk.api as vk
+use std.mem
+use std.fs
+use std.fmt
+
+fn create(g:*vulkan.Gpu,name:str,layout:vk.VkPipelineLayout,out:*vk.VkPipeline) -> bool {
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let bytes=fs.read_file(name,&a) catch {return false}
+    if bytes.len==0 || bytes.len%4!=0 {return false}
+    var cs=vk.VkShaderModuleCreateInfo {codeSize:bytes.len as u64,pCode:bytes.ptr as *u32}
+    var module:vk.VkShaderModule=null
+    if g.f.createShaderModule(g.d,&cs,null,&module)!=0 {return false}
+    defer g.f.destroyShaderModule(g.d,module,null)
+    var vs=vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_VERTEX_BIT,module:module,pName:"main\0".ptr}
+    var input=vk.VkPipelineVertexInputStateCreateInfo {}
+    var assembly=vk.VkPipelineInputAssemblyStateCreateInfo {topology:vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST}
+    var raster=vk.VkPipelineRasterizationStateCreateInfo {lineWidth:1.0,rasterizerDiscardEnable:1}
+    var info=vk.VkGraphicsPipelineCreateInfo {stageCount:1,pStages:&vs,pVertexInputState:&input,
+        pInputAssemblyState:&assembly,pRasterizationState:&raster,layout:layout}
+    g.pass.pipeline(&info)
+    return g.f.createGraphicsPipelines(g.d,g.f.cache,1,&info,null,out)==0
+}
+
+fn trial(g:*vulkan.Gpu,id:i64) -> bool {
+    let mesh=&g.meshes.ptr[id];let job=&g.skins.jobs.ptr[mesh.skin_id]
+    let f=&g.f;let d=g.d
+    let ssbo=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;let stage=vk.VK_SHADER_STAGE_VERTEX_BIT
+    var bindings=[vk.VkDescriptorSetLayoutBinding {descriptorType:ssbo,descriptorCount:1,stageFlags:stage};2]
+    bindings[1].binding=1
+    var desc=vk.VkDescriptorSetLayoutCreateInfo {bindingCount:2,pBindings:&bindings[0]}
+    var sets:vk.VkDescriptorSetLayout=null
+    if f.createDescriptorSetLayout(d,&desc,null,&sets)!=0 {return false}
+    defer f.destroyDescriptorSetLayout(d,sets,null)
+    var pool:vk.VkDescriptorPool=null
+    var n=vk.VkDescriptorPoolSize {type_:ssbo,descriptorCount:2}
+    var setup=vk.VkDescriptorPoolCreateInfo {maxSets:1,poolSizeCount:1,pPoolSizes:&n}
+    if f.createDescriptorPool(d,&setup,null,&pool)!=0 {return false}
+    defer f.destroyDescriptorPool(d,pool,null)
+    var set:vk.VkDescriptorSet=null
+    var alloc=vk.VkDescriptorSetAllocateInfo {descriptorPool:pool,descriptorSetCount:1,pSetLayouts:&sets}
+    if f.allocateDescriptorSets(d,&alloc,&set)!=0 {return false}
+    var buffers=[vk.VkDescriptorBufferInfo {buffer:mesh.storage.handle,offset:job.offset,range:mesh.storage.size-job.offset},
+        vk.VkDescriptorBufferInfo {buffer:mesh.storage.handle,range:job.count as u64*96}]
+    var writes=[vk.VkWriteDescriptorSet {dstSet:set,descriptorCount:1,descriptorType:ssbo,pBufferInfo:&buffers[0]},
+        vk.VkWriteDescriptorSet {dstSet:set,dstBinding:1,descriptorCount:1,descriptorType:ssbo,pBufferInfo:&buffers[1]}]
+    f.updateDescriptorSets(d,2,&writes[0],0,null)
+    var constants=vk.VkPushConstantRange {stageFlags:stage,size:16}
+    var opts=vk.VkPipelineLayoutCreateInfo {pushConstantRangeCount:1,pPushConstantRanges:&constants,
+        setLayoutCount:1,pSetLayouts:&sets}
+    var layout:vk.VkPipelineLayout=null
+    if f.createPipelineLayout(d,&opts,null,&layout)!=0 {return false}
+    defer f.destroyPipelineLayout(d,layout,null)
+    let names=["VERTEX-DEPTH.spv","VERTEX-COLOR.spv","VERTEX-MOTION.spv","REUSE-DEPTH.spv","REUSE-COLOR.spv","REUSE-MOTION.spv"]
+    var pipes:[6]vk.VkPipeline=[null;6]
+    defer {loop i in 0..6 {if pipes[i]!=null {f.destroyPipeline(d,pipes[i],null)}}}
+    loop i in 0..6 {if !create(g,names[i],layout,&pipes[i]) {return false}}
+    var qp:vk.VkQueryPool=null
+    var qi=vk.VkQueryPoolCreateInfo {queryType:vk.VK_QUERY_TYPE_TIMESTAMP,queryCount:2}
+    if f.createQueryPool(d,&qi,null,&qp)!=0 {return false}
+    defer f.destroyQueryPool(d,qp,null)
+    let cmd=g.cmd
+    var begin=vk.VkCommandBufferBeginInfo {flags:vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}
+    var submit=vk.VkSubmitInfo {commandBufferCount:1,pCommandBuffers:&g.cmd}
+    var clear=[vk.VkClearValue {};2]
+    let area=vk.VkRect2D {extent:vk.VkExtent2D {width:64,height:64}}
+    var args=[job.count as u32,(job.words.len/2) as u32,job.targets as u32,(mesh.prior_offset/4) as u32]
+    var fence=vk.VkMemoryBarrier {srcAccessMask:vk.VK_ACCESS_TRANSFER_WRITE_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT,
+        dstAccessMask:vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_INDEX_READ_BIT}
+    // Colour, velocity, common depth, three cascades and mirror.
+    let schedule=[1,2,0,0,0,0,1]
+    loop level in 0..3 {
+        let draws=if level==0 {1} else if level==1 {3} else {7}
+        loop k in 0..288 {
+            let mode=(k%2)^(k/2%2)
+            if f.resetCommandPool(d,g.pool,0)!=0 || f.beginCommandBuffer(cmd,&begin)!=0 {return false}
+            f.cmdResetQueryPool(cmd,qp,0,2)
+            f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,qp,0)
+            if mode==1 {
+                let b=&g.skins
+                f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,b.pipe)
+                f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,b.layout,0,1,&job.set,0,null)
+                f.cmdPushConstants(cmd,b.layout,vk.VK_SHADER_STAGE_COMPUTE_BIT,0,16,&args[0] as *u8)
+                f.cmdDispatch(cmd,(job.count as u32+63)/64,1,1)
+            }
+            f.cmdPipelineBarrier(cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT|vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                vk.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|vk.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,0,1,&fence,0,null,0,null)
+            g.begin_rendering(cmd,&g.pass,&g.framebuffer,area,&clear[0])
+            f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&set,0,null)
+            f.cmdPushConstants(cmd,layout,stage,0,16,&args[0] as *u8)
+            f.cmdBindIndexBuffer(cmd,mesh.storage.handle,mesh.index_offset,vk.VK_INDEX_TYPE_UINT32)
+            loop i in 0..draws {
+                f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,pipes[3*mode+schedule[i]])
+                f.cmdDrawIndexed(cmd,mesh.index_count,1,0,0,0)
+            }
+            g.end_rendering(cmd)
+            f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,qp,1)
+            if f.endCommandBuffer(cmd)!=0 || f.queueSubmit(g.queue,1,&submit,null)!=0 || f.queueWaitIdle(g.queue)!=0 {return false}
+            var times=[0 as u64;2]
+            if f.getQueryPoolResults(d,qp,0,2,16,&times[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)!=0 {return false}
+            let ns=(((times[1]-%times[0])&g.profile.mask) as f64*g.profile.period_ns) as i64
+            fmt.println("{},{},{},{},{}",job.count,draws,mode,k/2,ns)
+        }
+    }
+    return true
+}
+fn run(g:*vulkan.Gpu,res:i64) -> bool {
+    var a=mem.Arena.pages(4194304);defer a.destroy()
+    var mesh=geometry.sphere(res,res*2);defer mesh.destroy()
+    let n=mesh.vertices.len
+    let rows=mem.alloc_array[skin.SkinVertex](&a,n)
+    let deltas=mem.alloc_array[skin.MorphDelta](&a,n)
+    loop i in 0..n {
+        let p=mesh.vertices.ptr[i].point()
+        rows[i]=skin.SkinVertex {pos:p,normal:p,weights:[0.11,0.41,0.23,0.25],joints:[0,1,2,3]}
+        deltas[i]=skin.MorphDelta {pos:p.scale(0.12),normal:v.vec3(0.0,0.04,0.0)}
+    }
+    let slot=def.create(g,&mesh,rows[0..n],deltas[0..n],4,false)
+    if slot==null {return false}
+    var bones=[v.Mat4.identity();4]
+    loop j in 0..4 {bones[j].m[1]=j as f64*0.37;bones[j].m[7]=j as f64*0.03}
+    var weights=[0.28,0.47]
+    if !def.update(g,slot,def.Sample {palette:bones[0..4],weights:weights[0..1]},
+        def.Sample {palette:bones[0..4],weights:weights[1..2]}) {return false}
+    var item=[material.Instance {}]
+    g.draws.len=0;g.instances.len=0;g.layer_ids.len=0
+    var pixels=[0 as u32;4096]
+    if !g.enqueue(slot,item[0..1]) || g.stream(0)==null || !g.submit(0,&pixels[0]) {return false}
+    return trial(g,slot)
+}
+up fn main() -> i64 {
+    let device=vulkan.open(64,64,null,1)
+    if device==null {return 1}
+    let g=device;defer g.destroy()
+    if !g.compute || g.profile.mask==0 {return 2}
+    fmt.println("vertices,draws,reuse,sample,ns")
+    if !run(g,16) || !run(g,128) {return 3}
+    return 0
+}

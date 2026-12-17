@@ -162,7 +162,7 @@ test "GPU mesh and instance layout, UV sphere winding, seam and index validation
     assert(sizeof(material.Surface) == 80 && sizeof(material.Instance) == 128)
     assert(offsetof(material.Surface,flags) == 72 && offsetof(material.Surface,maps) == 76)
     assert(offsetof(geometry.Vertex,tangent) == 24 && offsetof(geometry.Vertex,uv) == 40)
-    assert(sizeof(lighting.Scene) == 6192 && offsetof(lighting.Scene,lights) == 48)
+    assert(sizeof(lighting.Rig) == 16448 && offsetof(lighting.Rig,lights) == 64)
     assert(offsetof(material.Instance,surface) == 48)
     var mesh = geometry.sphere(8,16)
     defer mesh.destroy()
@@ -902,6 +902,13 @@ fn rejected_scene(data: str) -> bool {
     return false
 }
 
+test "glTF rejects unsupported required extensions, external buffers, fractional indices and padding" {
+    assert(rejected_scene("{\"nodes\":[{\"mesh\":0.4}]}"))
+    assert(rejected_scene("{\"extensionsRequired\":[\"unsupported\"]}"))
+    assert(rejected_scene("{\"buffers\":[{\"uri\":\"side.bin\",\"byteLength\":4}]}"))
+    assert(rejected_scene("{\"buffers\":[{\"byteLength\":1,\"uri\":\"data:application/octet-stream;base64,AAAAAA==\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":4}]}"))
+}
+
 test "glTF rejects cyclic hierarchies, unknown nodes and accessor reads outside the view" {
     assert(rejected_scene("{\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}"))
     assert(rejected_scene("{\"nodes\":[{\"children\":[3]}]}"))
@@ -926,8 +933,8 @@ test "light capacity, directional prefix and bounded cluster storage" {
     s.studio()
     assert(s.count == 2 && s.distant == 2)
     assert(lighting.tile_size(1920,1080) == 16)
-    assert(lighting.storage_size(17,17) == 6192 + 4*24*16)
-    assert(lighting.storage_size(7680,4320) <= 16777216 + 6192)
+    assert(lighting.storage_size(17,17) == 16448 + 4*24*16)
+    assert(lighting.storage_size(7680,4320) <= 16777216 + 16448)
 }
 
 test "texture sizes and packing grayscale channels into linear ORM" {
@@ -1157,6 +1164,107 @@ test "glTF/GLB textured PBR round-trip preserves maps, color spaces, alpha MASK 
     assert(rejected_scene("{\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":5}}}]}"))
     assert(rejected_scene("{\"images\":[{\"bufferView\":9}],\"textures\":[{\"source\":0}]}"))
     assert(rejected_scene("{\"images\":[{\"uri\":\"a.png\"}],\"textures\":[{\"source\":0,\"sampler\":3}]}"))
+}
+
+test "scene clear never revives the previous occupant" {
+    var w=world.World.new(); defer w.destroy()
+    let old=w.spawn("old")
+    w.clear()
+    let next=w.spawn("new")
+    assert(!w.alive(old) && w.alive(next))
+}
+test "mesh edit on an intermediate node cannot hide inherited motion" {
+    var w=world.World.new(); defer w.destroy()
+    let root=w.spawn("root")
+    let mid=w.spawn("mid")
+    let leaf=w.spawn("leaf")
+    assert(w.set_parent(mid,root) && w.set_parent(leaf,mid))
+    _=w.update_transforms()
+    assert(w.set_mesh(mid,world.MeshComponent {asset_id:3}))
+    assert(w.set_position(root,v.vec3(8.0,0.0,0.0)))
+    _=w.update_transforms()
+    assert(w.world_position(leaf).x==8.0)
+    assert(w.set_position(root,v.vec3(3.0,0.0,0.0)))
+    assert(w.set_mesh(mid,world.MeshComponent {asset_id:2}))
+    _=w.update_transforms()
+    assert(w.world_position(leaf).x==3.0)
+}
+test "world spatial synchronization removes hidden mesh and restores membership" {
+    var w=world.World.new(); defer w.destroy()
+    var b=spatial.Bvh.new(); defer b.destroy()
+    let item=w.spawn("item")
+    assert(w.set_mesh(item,world.MeshComponent {asset_id:1}))
+    _=w.update_transforms()
+    b.build_from_world(&w)
+    assert(b.items.len==1)
+    assert(w.set_visible(item,false))
+    b.refit_from_world(&w)
+    assert(b.items.len==0)
+    assert(w.set_visible(item,true))
+    b.refit_from_world(&w)
+    assert(b.items.len==1)
+}
+
+test "world revisions have independent cursors, bounded replay and world identity" {
+    var w=world.World.new(); defer w.destroy()
+    var other=world.World.new(); defer other.destroy()
+    let a=w.spawn("first")
+    let foreign=other.spawn("other")
+    assert(!w.alive(foreign))
+    assert(w.destroy_entity(a))
+    let b=w.spawn("reused")
+    assert(!w.alive(a))
+    _=w.update_transforms()
+    let slow=w.cursor()
+    assert(w.update_transforms()==0 && w.visited==0)
+    loop j in 0..(world.CAPACITY+2) {
+        let reader=w.cursor()
+        assert(w.set_position(b,v.vec3(j as f64,0.0,0.0)))
+        assert(w.update_transforms()==1 && w.incremental(reader))
+        assert(w.change_at(reader.revision).flags==world.TRANSFORM)
+    }
+    assert(!w.incremental(slow))
+    w.slots.ptr[b.index].generation=4294967295
+    let last=w.entity_at(b.index as i32)
+    assert(w.destroy_entity(last))
+    let c=w.spawn("after exhaustion")
+    assert(c.index!=last.index && !w.alive(last))
+    w.clear()
+    _=w.spawn("reloaded")
+    assert(!w.alive(b) && !w.alive(a))
+}
+test "seeded transforms and bounds match independent full traversal" {
+    var w=world.World.new(); defer w.destroy()
+    let bounds=meshopt.Bounds {lo:v.vec3(-1.0,-1.0,-1.0),hi:v.vec3(1.0,1.0,1.0),extents:v.vec3(1.0,1.0,1.0)}
+    loop j in 0..96 {
+        let e=w.spawn("node")
+        assert(w.set_mesh(e,world.MeshComponent {local_bounds:bounds}))
+        if j>0 { assert(w.set_parent(e,w.entity_at(((j-1)/2) as i32))) }
+    }
+    var seed:u32=17521
+    var matrices=[world.identity_mat4();96]
+    loop pass in 0..100 {
+        loop k in 0..9 {
+            seed=seed*%1664525+%1013904223
+            let i=(seed%96) as i32
+            let e=w.entity_at(i)
+            if k==0 && i>0 {assert(w.set_parent(e,w.entity_at(((seed>>12)%(i as u32)) as i32)))}
+            if k==1 {assert(w.set_scale(e,v.vec3(-1.0,1.1,0.8)))}
+            if k==2 {assert(w.set_mesh(e,world.MeshComponent {local_bounds:bounds}))}
+            if k==3 {assert(w.set_rotation(e,world.quat_from_euler(0.3,-0.6,0.0)))}
+            if k>=4 {assert(w.set_position(e,v.vec3(0.25,pass as f64,0.0)))}
+        }
+        _=w.update_transforms()
+        loop j in 0..96 {
+            let s=&w.slots.ptr[j]
+            let local=world.transform_to_mat4(s.local)
+            matrices[j]=if s.parent>=0 {world.mat4_mul(matrices[s.parent],local)} else {local}
+            loop k in 0..16 {assert(s.world[k]==matrices[j][k])}
+            let expected=world.transform_bounds(bounds,matrices[j])
+            assert(s.world_bounds.lo.x==expected.lo.x && s.world_bounds.hi.y==expected.hi.y)
+        }
+        assert(w.update_transforms()==0 && w.visited==0)
+    }
 }
 
 test "scene world supports generational handles, hierarchy, dirty propagation and prefabs" {

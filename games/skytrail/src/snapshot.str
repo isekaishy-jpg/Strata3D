@@ -1,5 +1,8 @@
 use kit.strata3d.render.render
 use game
+use flight
+use menu
+use pilots
 use std.mem
 use std.fs
 use kit.media.png
@@ -10,10 +13,33 @@ fn save(path: str, page: i64) -> i64 {
     defer r.destroy()
     var g = game.Skytrail {}
     defer g.free()
-    if page != 0 { g.options() }
+    if page==0 || page>=8 {
+        var n = pilots.Name {}
+        let call = "ROOK"
+        loop i in 0..call.len { _ = n.append(call.ptr[i] as u32) }
+        _ = g.desk.book.add(n)
+        g.desk.home()
+        if page==8 { g.desk.pages.show(menu.RACER,3,1) }
+        if page==9 { g.desk.pages.show(menu.CREATE,1,0) }
+        if page==10 { g.desk.pages.show(menu.COURSE,2,0) }
+        g.desk.pages.age = 4.0
+        g.desk.pages.elapsed = if page==0 { 6.81 } else { 1.5 }
+    } else if page>=3 {
+        let gates = [3,20,39,62,64]
+        let n = gates[page-3]
+        g.flight.toggle()
+        loop i in 0..(n*flight.BAR+96) {
+            if g.flight.finished() { break }
+            let diff = flight.gate(g.flight.passed).sub(g.flight.pos)
+            let x = if diff.x>0.0 { 1.0 } else { -1.0 }
+            let y = if diff.y>0.0 { 1.0 } else { -1.0 }
+            g.flight.tick(x,y)
+        }
+    } else if page != 0 { g.options() }
     g.panel.window_tab = page == 2
     g.win.size = 1280
     g.draw(&r)
+    if !g.ui_ok { return 5 }
     var arena = mem.Arena.pages(16777216)
     defer arena.destroy()
     let count = 800 * 450
@@ -30,6 +56,13 @@ fn save(path: str, page: i64) -> i64 {
 }
 
 up fn main() -> i64 {
+    fs.mkdir_all("docs") catch {}
+    if save("docs/hangar.png",8)!=0 || save("docs/new.png",9)!=0 || save("docs/route.png",10)!=0 { return 6 }
+    let shots = ["docs/fork.png","docs/wind.png","docs/harbor.png","docs/reach.png","docs/results.png"]
+    loop k in 0..5 {
+        let result = save(shots[k],3+k)
+        if result!=0 { return result }
+    }
     let code = save("docs/skytrail.png", 0)
     if code != 0 { return code }
     let settings = save("docs/settings.png", 1)

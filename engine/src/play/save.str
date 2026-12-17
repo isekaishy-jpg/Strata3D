@@ -1,0 +1,88 @@
+//! Versioned small save slots. Two alternating generations survive a torn write.
+//! The caller owns the payload schema and the directory string.
+use std.bin
+use std.mem
+use std.fs
+use std.path
+use std.env
+
+up fn directory(game: str, a: mem.Allocator) -> str {
+    let root = env.get("LOCALAPPDATA",a) catch { return "" }
+    if root==null || root.len==0 { return "" }
+    return path.join(root,game,a)
+}
+
+fn hash(bytes: str) -> u32 {
+    var h: u32 = 2166136261
+    loop i in 0..bytes.len { h = (h ^ (bytes.ptr[i] as u32))*%16777619 }
+    return h
+}
+
+up type Slot = {
+    root: str = "", version: u32 = 1, generation: u64 = 0,
+    recovered: bool = false, blocked: bool = false,
+}
+
+fn file(s: *Slot, n: u64, a: mem.Allocator) -> str {
+    return path.join(s.root,if n%2==0 { "save.0" } else { "save.1" },a)
+}
+
+// Allow the application to reject an unknown newer schema without overwriting it.
+up fn Slot.load(s: *Slot, a: mem.Allocator) -> ?str {
+    var best: ?str = null
+    var schema: u32 = 0
+    var exists = false
+    s.generation = 0
+    s.recovered = false
+    s.blocked = s.root.len==0
+    if s.blocked { return null }
+    loop i in 0..2 {
+        let name = file(s,i as u64,a)
+        if !fs.exists(name) { continue }
+        exists = true
+        let size = fs.file_size(name) catch { -1 }
+        if size<21 || size>1048576 { s.recovered = true continue }
+        let data = fs.read_file(name,a) catch { "" }
+        var b = bin.Reader.from_str(data)
+        let digest = b.read_u32_le() catch { 0 as u32 }
+        let magic = b.read_u32_le() catch { 0 as u32 }
+        let ver = b.read_u32_le() catch { 0 as u32 }
+        let seq = b.read_u64_le() catch { 0 as u64 }
+        if data.len!=size || magic!=0x53415645 || seq==0 || seq%2!=i as u64 || hash(data[4..data.len])!=digest {
+            s.recovered = true
+            continue
+        }
+        if seq>s.generation {
+            best = data[20..data.len]
+            s.generation = seq
+            schema = ver
+        }
+    }
+    s.blocked = exists && (best==null || schema!=s.version)
+    if s.blocked { return null }
+    return best
+}
+
+up fn Slot.commit(s: *Slot, data: str) -> bool {
+    if s.blocked || s.root.len==0 || data.len==0 || data.len>1048556 { return false }
+    var a = mem.Arena.pages(65536)
+    defer a.destroy()
+    fs.mkdir_all(s.root) catch { return false }
+    let seq = s.generation+1
+    var w = bin.Writer.new(&a,20+data.len)
+    w.write_u32_le(0)
+    w.write_u32_le(0x53415645)
+    w.write_u32_le(s.version)
+    w.write_u64_le(seq)
+    w.write_str(data)
+    let b = w.bytes()
+    let h = hash(b.ptr[4..b.len])
+    loop i in 0..4 { b.ptr[i] = (h>>(i*8)) as u8 }
+    let temp = path.join(s.root,"save.tmp",&a)
+    let count = fs.write_file(temp,b.ptr[0..b.len]) catch { return false }
+    if count!=b.len { return false }
+    fs.rename_file(temp,file(s,seq,&a)) catch { return false }
+    s.generation = seq
+    s.recovered = false
+    return true
+}

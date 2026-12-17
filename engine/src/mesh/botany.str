@@ -1,0 +1,222 @@
+//! Seeded maritime vegetation. Metre scale, ground plane at local Y=0.
+//! All levels derive from the same branch axes and size distribution.
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.core.texture
+use kit.strata3d.mesh.model
+use kit.random.key
+use kit.math.linalg as v
+use std.mem
+use std.math as m
+
+up let SCREE=0
+up let GRASS=1
+up let SHRUB=2
+up let TRUNK=3
+up let CROWN=4
+up let DEBRIS=5
+fn p(x:f64,y:f64,z:f64) -> v.Vec3 {return v.vec3(x,y,z)}
+fn rad(a:f64) -> v.Vec3 {return p(m.cos(a),0.0,m.sin(a))}
+fn unit(s:u64,j:i64) -> f64 {return (key.mix64(s+%j as u64)>>40) as f64/16777216.0}
+fn branch(mesh:*geometry.Mesh,a:v.Vec3,b:v.Vec3,r:f64,t:f64,n:i64) {
+    let profile=[v.vec2(r,0.0),v.vec2(t,b.sub(a).length())]
+    model.lathe(mesh,a,b.sub(a),profile[0..2],n)
+}
+// U runs across the frond. V runs from base to tip.
+fn blade(mesh:*geometry.Mesh,a:v.Vec3,b:v.Vec3,axis:v.Vec3,width:f64,tip:f64) {
+    let t=axis.normalize()
+    let n=t.cross(b.sub(a)).normalize()
+    let left=t.scale(width);let right=t.scale(tip)
+    let i=mesh.add(a.sub(left),n,t,0.0,0.0)
+    _=mesh.add(a.add(left),n,t,1.0,0.0)
+    _=mesh.add(b.add(right),n,t,1.0,1.0)
+    _=mesh.add(b.sub(right),n,t,0.0,1.0)
+    mesh.face(i,i+1,i+2)
+    if tip>0.0 {mesh.face(i,i+2,i+3)}
+}
+// The same whorls, apical leader and prevailing wind shape all LODs.
+// Even distant trees have radial boughs, so the crown reads from above.
+fn pine(mesh:*geometry.Mesh,s:u64,trunk:bool,level:i64,habit:i64) {
+    let spire=habit==0
+    let coast=habit==2
+    let height=(if spire {9.6} else if coast {6.6} else {7.8})+unit(s,1)*2.3
+    let lean=rad(unit(s,2)*6.2831853).scale((if coast {1.16} else {0.26})+unit(s,3)*0.56)
+    let up_axis=p(0.0,1.0,0.0)
+    let tip=up_axis.scale(height).add(lean)
+    let bend=lean.scale(if coast {-0.22} else {-0.09})
+    let waist=tip.scale(0.39).add(bend)
+    let low=if coast {0.37+0.12*unit(s,7)} else {0.115+0.14*unit(s,7)}
+    let width=if spire {1.58} else if coast {2.61} else {2.19}
+    if trunk {
+        let sides=if level==0 {10} else if level==1 {6} else {4}
+        branch(mesh,p(0.0,-0.54,0.0),waist,0.235,0.139,sides)
+        branch(mesh,waist.sub(up_axis.scale(0.07)),tip,0.14,0.016,sides)
+        if level==0 {
+            loop j in 0..5 {
+                let root=rad(j as f64*1.25664).scale(0.51+unit(s,j+5)*0.32)
+                branch(mesh,waist.scale(0.155),root.sub(p(0.0,0.18,0.0)),0.13,0.037,5)
+            }
+        }
+    }
+    let rings=if coast {9} else if spire {14} else {11}
+    loop tier in 0..rings {
+        let k=64+tier*97
+        let u=tier as f64/rings as f64
+        let phase=unit(s,k)*6.2831853
+        let count=if coast {6} else {5}
+        loop limb in 0..count {
+            let key=k+1+limb*12
+            if level>=2 && limb>=3 {continue}
+            let t=low+(0.97-low)*(u+(unit(s,key)-0.35)*0.61/rings as f64)
+            let start=if t<0.39 {waist.scale(t/0.39)} else {waist.lerp(tip,(t-0.39)/0.61)}
+            let angle=phase+limb as f64*2.399963+unit(s,key+1)*0.42
+            let out=rad(angle);let side=out.cross(up_axis)
+            let fullness=if coast {m.sqrt(1.0-u)*(0.74+0.25*m.sin(u*3.14))} else {1.0-u*0.92}
+            let span=(0.21+width*fullness)*(0.67+0.51*unit(s,key+2))
+            let lift=if coast {0.16} else {-0.27}
+            let rise=span*(lift+0.32*u+0.28*(unit(s,key+3)-0.5))
+            let end=start.add(out.scale(span)).add(up_axis.scale(rise+0.18)).add(lean.scale(0.15*fullness))
+            let fork=start.lerp(end,0.54).sub(up_axis.scale(0.15*span))
+            if trunk {
+                if level==0 {
+                    branch(mesh,start,fork,0.048,0.024,4)
+                    branch(mesh,fork,end,0.027,0.005,3)
+                } else if level==1 && tier<rings-3 {branch(mesh,start,fork,0.044,0.016,3)}
+                continue
+            }
+            let wide=(0.13+span*0.245)*(if level>=2 {1.47} else {1.0})
+            let root=start.lerp(fork,0.21)
+            let bud=end.add(out.scale(0.15)).add(up_axis.scale(0.12))
+            // Two angled sprays avoid a flat silhouette or a vertical cut card.
+            let sign=if limb%2==0 {1.0} else {-1.0}
+            blade(mesh,root,bud,side.add(up_axis.scale(sign*0.53)),wide*0.83,wide*0.61)
+            if level<2 || tier%2==0 {
+                blade(mesh,root.lerp(fork,0.18),bud.add(up_axis.scale(wide*0.27)),
+                    side.sub(up_axis.scale(sign*1.38)),wide*0.76,wide*0.52)
+            }
+            if level==0 || (level==1 && tier%2==0) {
+                loop j in 0..(if level==0 {4} else {2}) {
+                    let d=if j%2==0 {-1.0} else {1.0}
+                    let o=fork.lerp(end,0.31*(j/2) as f64)
+                    let twig=out.scale(0.54).add(side.scale(d*0.92)).add(up_axis.scale(unit(s,key+4+j)-0.34))
+                    blade(mesh,o,o.add(twig.scale(wide*1.46)),twig.cross(up_axis),wide*0.56,wide*0.29)
+                }
+            }
+        }
+    }
+    if !trunk {
+        loop j in 0..3 {blade(mesh,waist.lerp(tip,0.85),tip.add(up_axis.scale(0.26)),rad(j as f64*1.0472),0.37,0.09)}
+    }
+}
+up fn build(kind:i64,seed:u64,level:i64) -> geometry.Mesh {
+    var mesh=geometry.Mesh.new()
+    let s=key.mix64(seed);let up_axis=p(0.0,1.0,0.0)
+    if kind==TRUNK || kind==CROWN {pine(&mesh,s,kind==TRUNK,level,(seed%3) as i64);return mesh}
+    if kind==SCREE {
+        let count=if level==0 {5} else {1}
+        loop j in 0..count {
+            let r=if j==0 {0.29} else {0.05+unit(s,j)*0.084}
+            let at=rad(2.4*j as f64).scale(if j==0 {0.0} else {0.3+unit(s,j+6)*0.16})
+            let profile=[v.vec2(r*0.88,-0.45*r),v.vec2(r,0.26*r),v.vec2(r*0.47,0.74*r),v.vec2(0.0,0.79*r)]
+            model.lathe(&mesh,at,p(unit(s,j+22)-0.5,1.0,unit(s,j+12)-0.5),profile[0..4],5+j%3)
+        }
+    } else if kind==DEBRIS {
+        branch(&mesh,p(-0.31,-0.04,-0.19),p(0.38,0.11,0.21),0.054,0.028,6)
+        branch(&mesh,p(0.02,0.035,0.0),p(0.11,0.075,-0.15),0.032,0.005,4)
+    } else {
+        let grass=kind==GRASS
+        let count=if grass {if level==0 {29} else {10}} else if level==0 {21} else {7}
+        loop j in 0..count {
+            let angle=j as f64*2.399963+unit(s,j)*0.43
+            let axis=rad(angle);let t=axis.cross(up_axis)
+            let f=unit(s,j+78)
+            let height=if grass {0.19+f*0.35} else {0.46+f*0.6}
+            let a=axis.scale(0.18*unit(s,j+39)).sub(p(0.0,0.052,0.0))
+            let tip=a.add(axis.scale((1.18-f)*(if grass {0.24} else {0.56}))).add(p(0.0,height,0.0))
+            if grass {
+                let mid=a.lerp(tip,0.59).add(up_axis.scale(0.052))
+                let w=if level==0 {0.023} else {0.058}
+                blade(&mesh,a,mid,t,w,w*0.74)
+                blade(&mesh,mid,tip,t,w*0.74,0.0)
+            } else {
+                let w=if level==0 {0.155} else {0.207}
+                blade(&mesh,a,tip,t,w,w*0.81)
+                blade(&mesh,a.lerp(tip,0.17),tip.add(t.scale(0.09)),axis,w,w*0.78)
+            }
+        }
+    }
+    return mesh
+}
+up fn finish(kind:i64,tone:f64) -> material.Surface {
+    var s=material.Surface {specular_roughness:0.81}
+    if kind==SCREE {s.base_color=[0.21,0.194,0.172];return s}
+    if kind==TRUNK || kind==DEBRIS {
+        s.base_color=[0.131,0.076,0.051]
+        if kind==TRUNK {s.flags=material.FLEX|material.WOODY}
+        return s
+    }
+    s.flags=material.LEAF|material.FLEX|material.TWO_SIDED
+    if kind==CROWN {
+        s.flags=s.flags|material.WOODY
+        s.base_color=[(0.033+tone*0.065) as f32,(0.097+tone*0.095) as f32,(0.071-tone*0.027) as f32]
+    } else if kind==GRASS {s.base_color=[(0.19+tone*0.24) as f32,0.35,0.092]} else {s.base_color=[(0.082+tone*0.13) as f32,0.275,0.104]}
+    return s
+}
+// Feathered silhouette of a compound leaf, or a crown made of tiers.
+// Four subsamples per texel, generated in linear coverage.
+up fn mask(alloc:mem.Allocator,size:i64,crown:bool) -> texture.Pixels {
+    assert(size>0 && size<=2048)
+    let rgba=mem.alloc_array[u8](alloc,size*size*4)
+    loop j in 0..size {
+        loop i in 0..size {
+            var opacity=0
+            loop sample in 0..4 {
+                let x=(i as f64+0.25+(sample%2) as f64*0.5)/size as f64*2.0-1.0
+                let y=(j as f64+0.25+(sample/2) as f64*0.5)/size as f64
+                let a=m.abs_f64(x+0.036*m.sin(y*13.0))
+                let t=y*(if crown {14.0} else {9.0})-a*(if crown {0.34} else {1.64})+x*0.2
+                let rib=t-m.floor(t)
+                let limit=if crown {(1.0-y*0.94)*(1.0-0.53*rib)*(0.91+0.12*m.sin(79.0*y))}
+                    else {m.min_f64(1.0,0.16+3.9*y)*m.sqrt(1.0-y)*(0.88+0.11*m.sin(t*18.0))}
+                if a<0.046*(1.0-0.75*y) || (a<limit && (if crown {
+                    let needles=m.sin(361.0*x+581.0*y)+0.63*m.sin(237.0*y-78.0*a)
+                    rib<0.735+0.26*needles-0.19*a
+                } else {m.abs_f64(rib-0.5)<0.413-a*0.16})) {opacity+=1}
+            }
+            let k=(j*size+i)*4;let value=(178+75*j/size) as u8
+            rgba[k]=value;rgba[k+1]=value;rgba[k+2]=value;rgba[k+3]=(opacity*255/4) as u8
+        }
+    }
+    return texture.Pixels {width:size as u32,height:size as u32,rgba:rgba[0..(size*size*4)]}
+}
+
+// A twig with staggered, irregular fans. Alpha is area coverage. The
+// branch interior is shaded cooler than the sunlit new needle tips.
+up fn spray(alloc:mem.Allocator,size:i64,distant:bool) -> texture.Pixels {
+    assert(size>=16 && size<=1024)
+    let bytes=mem.alloc_array[u8](alloc,size*size*4)
+    loop j in 0..size {
+        let v=j as f64/size as f64
+        loop i in 0..size {
+            var live=0
+            let u=i as f64/size as f64
+            loop lane in 0..4 {
+                let x=2.0*(u+(0.25+(lane%2) as f64*0.5)/size as f64)-1.0
+                let y=v+(0.25+(lane/2) as f64*0.5)/size as f64
+                let a=m.abs_f64(x+0.057*m.sin(9.2*y)+0.023*m.cos(19.7*y))
+                let row=8.4*y-2.21*a+0.29*m.sin(11.0*y+3.0*x)+0.41*x
+                let blade=row-m.floor(row)
+                let length=0.73+0.19*m.sin(21.5*y-5.0*x)+0.08*m.cos(42.0*y+x)
+                let outline=length*m.sqrt(1.0-y*y)*(0.54+0.46*m.min_f64(1.0,5.0*y))
+                let tooth=m.sin(145.0*x-212.0*y)*0.057+0.052*m.sin(117.0*y+31.0*x)
+                let width=if distant {0.53} else {0.441}
+                if a<0.091*(1.0-0.79*y) || (a<outline+tooth && m.abs_f64(blade-0.5)<width+tooth-0.17*a) {live+=1}
+            }
+            let k=4*(j*size+i)
+            let light=m.min_f64(1.0,0.61+0.27*v+0.24*m.abs_f64(2.0*u-1.0)+0.053*m.sin(42.0*v+23.0*u))
+            bytes[k]=(light*247.0) as u8;bytes[k+1]=(light*255.0) as u8;bytes[k+2]=(light*228.0) as u8
+            bytes[k+3]=(live*255/4) as u8
+        }
+    }
+    return texture.Pixels {width:size as u32,height:size as u32,rgba:bytes[0..(size*size*4)]}
+}

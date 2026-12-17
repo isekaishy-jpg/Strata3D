@@ -1,0 +1,145 @@
+//! Basalt headlands cut by two continuous galleries. Each bank is
+//! extracted as one negative-inside volume, including the submerged foot.
+use kit.strata3d.terrain.terrain_gen as land
+use kit.strata3d.mesh.model
+use kit.strata3d.mesh.sdf
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.core.texture
+use std.mem
+use kit.math.linalg as v
+use std.math as m
+
+up let WEST=210
+up let EAST=211
+up let CLIFF=20
+let MOSS=21
+let GRIT=22
+let TIDE=23
+let QUARTZ=24
+up fn paint(id:i64) -> material.Surface {
+    var s=material.Surface {flags:material.RELIEF,specular_roughness:0.88}
+    s.base_color=[0.126,0.139,0.15]
+    if id==CLIFF {s.base_color=[1.0;3]}
+    if id==MOSS {s.base_color=[0.145,0.19,0.075]}
+    if id==GRIT {s.base_color=[0.252,0.205,0.153]}
+    if id==TIDE {s.base_color=[0.055,0.071,0.078];s.specular_roughness=0.29}
+    if id==QUARTZ {s.base_color=[0.204,0.204,0.19]}
+    return s
+}
+fn p(x:f64,y:f64,z:f64) -> v.Vec3 {return v.vec3(x,y,z)}
+fn mix(a:f64,b:f64,k:f64) -> f64 {
+    let h=m.max_f64(0.0,k-m.abs_f64(a-b))
+    return m.min_f64(a,b)-0.25*h*h/k
+}
+fn max(a:f64,b:f64) -> f64 {return m.max_f64(a,b)}
+fn abs(x:f64) -> f64 {return m.abs_f64(x)}
+type Bank={east:bool}
+fn Bank.distance(b:*Bank,pos:v.Vec3) -> f64 {
+    let x=if b.east {pos.x} else {-pos.x}
+    let y=pos.y;let z=pos.z
+    if y< -10.0 || y>18.5 {return max(y-17.5,-9.0-y)}
+    let u=x+0.24*z;let t=z-0.16*y
+    let fault=land.noise2(0.28*u,t*0.22,57)
+    let stratum=0.81*y+0.101*u-0.077*z
+    let seam=land.noise2(u*0.48+0.23*y,t*0.42,201)
+    let detail=0.14*land.noise2(u*1.7+0.53*y,stratum*1.51+z,345)
+    let offset=1.34*fault+0.37*seam+detail+0.24*m.sin(stratum*2.45)
+    let shore=if b.east { -11.0-2.0*m.sin(x*0.28)} else { -8.5+1.6*m.sin(x*0.41)}
+    let slope=max(-0.8,m.min_f64(1.0,y*0.21))
+    let lip=m.min_f64(1.0,abs(z)*0.22)
+    let front=15.28+lip*(offset+slope*1.35+0.99*m.sin(z*0.57))-x
+    let outer=x-49.6+offset+slope*1.7
+    let edge= -mix(-front,-outer,2.1)
+    let beach=max(shore-z, z-17.9)+offset+slope*1.2
+    let wall= -mix(-edge,-beach,4.3)
+    let crown=if b.east {
+        max(0.0,m.min_f64(1.0,(z-5.2)*0.21))*(2.1+fault)
+    } else {
+        let spur=max(0.0,m.min_f64(1.0,m.min_f64(x-23.0,41.0-x)*0.27))
+        spur*(6.44+offset+0.98*m.sin(x*0.54))+max(0.0,m.min_f64(1.0,abs(z)*0.29-1.1))*1.8
+    }
+    let top=7.78+crown+m.min_f64(1.0,crown)*(0.64*seam+detail)
+    var rock=max(-8.7-y,-mix(-wall,top-y,1.13))
+    if b.east {
+        // Joined water-level openings. The arch roof supports the hall.
+        let dz=z+5.6
+        let shaft=p((x-30.8+0.37*m.sin(z*0.7))*1.22,y-0.18,0.0).length()-4.35
+        let cove=p(dz*1.32,y+0.12,0.0).length()-3.99
+        let hole=mix(max(shaft,z+4.0),max(cove,29.1-x),1.68)
+        rock=max(rock,-hole+offset*0.27)
+    } else {
+        let vault=p(z,max(0.0,y-9.58),0.0).length()-3.97
+        rock=max(rock,-max(vault,7.53-y))
+    }
+    return rock
+}
+// A small linear-light ramp is addressed by continuous mineral and
+// vegetation weights. Never round the stratum to a triangle material.
+fn sat(t:f64) -> f64 {let k=m.clamp_f64(t,0.0,1.0);return k*k*(3.0-2.0*k)}
+up fn ramp(a:mem.Allocator) -> texture.Pixels {
+    let pixels=mem.alloc_array[u8](a,128*128*4)
+    loop i in 0..16384 {
+        let t=(i%128) as f64/127.0;let moss=(i/128) as f64/127.0
+        // Painter's ramp. Horizontal distance varies mineral/plant tint,
+        // vertical distance moves from saturated rock through scree to heath.
+        let low=p(0.034,0.042,0.057);let high=p(0.32,0.294,0.254)
+        let stone=low.lerp(high,t*t)
+        let drift=p(0.082,0.058,0.043).lerp(p(0.34,0.266,0.168),t*t)
+        let grass=p(0.021,0.048,0.027).lerp(p(0.214,0.243,0.065),t*t)
+        let lichen=p(0.077,0.103,0.048).lerp(p(0.298,0.256,0.095),t*t)
+        let rock=stone.scale(0.45+0.55*sat((moss-0.02)*6.4))
+        let dirt=rock.lerp(drift,sat((moss-0.32)*5.6))
+        let colour=dirt.lerp(lichen,sat((moss-0.5)*6.5)).lerp(grass,sat((moss-0.61)*4.5))
+        pixels[i*4]=(255.0*m.sqrt(colour.x)) as u8
+        pixels[i*4+1]=(255.0*m.sqrt(colour.y)) as u8
+        pixels[i*4+2]=(255.0*m.sqrt(colour.z)) as u8
+        pixels[i*4+3]=255
+    }
+    return texture.Pixels {width:128,height:128,rgba:pixels[0..65536]}
+}
+up fn copy(a:geometry.Vertex,mesh:*geometry.Mesh,normal:v.Vec3) -> u32 {
+    let q=a.point()
+    let n=p(a.normal[0] as f64,a.normal[1] as f64,a.normal[2] as f64).lerp(normal,0.095).normalize()
+    let ref=if abs(n.y)>0.91 {p(0.0,0.0,1.0)} else {p(0.0,1.0,0.0)}
+    let vein=land.noise2(q.x*0.41+q.y*0.19,q.z*0.34,897)
+    let band=q.y+q.x*0.13-q.z*0.07+0.47*vein
+    let line=m.sin(band*2.4)+0.48*m.sin(band*0.85)
+    let soil=land.noise2(q.x*0.086+vein*0.19,q.z*0.107,173)
+    let grain=land.noise2(q.x*0.91+q.y*0.53,q.z*0.84,854)
+    let damp=sat((1.72+0.45*vein-q.y)*0.81)
+    let exposure=sat((n.y-0.49)*2.25+0.14*n.z+0.34*vein+0.2*grain)
+    let turf=exposure*sat((q.y-3.8)*0.48)
+    let t=m.clamp_f64(0.48+line*0.12+0.23*vein+0.11*grain+0.12*n.y+soil*0.26,0.04,0.96)
+    let moss=m.clamp_f64((0.24+0.05*vein+turf*(0.57+0.32*soil+0.24*grain))*(1.0-0.89*damp),0.035,0.96)
+    return mesh.add(q,n,ref.cross(n).normalize(),t,moss)
+}
+up fn sculpt(site:*model.Model,east:bool,cells:i64) {
+    let id=if east {EAST} else {WEST}
+    var b=Bank {east:east}
+    var mesh=sdf.extract_volume(&b,p(if east {8.0} else {-56.0},-14.0,-21.0),48.0/cells as f64,cells,sdf.Fit.Hermite)
+    defer mesh.destroy()
+    let verts=mesh.vertices.ptr;let idx=mesh.indices.ptr
+    loop i in 0..(mesh.indices.len/3) {
+        let u=verts[idx[3*i]];let vtx=verts[idx[3*i+1]];let w=verts[idx[3*i+2]]
+        let a=u.point();let c=vtx.point();let d=w.point()
+        let face=c.sub(a).cross(d.sub(a))
+        if face.length()<1e-10 {continue}
+        let n=face.normalize()
+        let dst=site.part(CLIFF,id)
+        let first=copy(u,dst,n)
+        _=copy(vtx,dst,n);_=copy(w,dst,n)
+        dst.face(first,first+1,first+2)
+    }
+    // A series of low, broken wave-cut platforms below the upper face.
+    loop i in 0..65 {
+        let t=i as f64
+        let x=17.7+0.467*t
+        if east && abs(x-30.8)<5.0 {continue}
+        let z=(if east {-11.4} else {-8.2})+1.63*m.sin(t*0.37)+0.83*m.sin(1.3*t)
+        let h=0.46+0.67*m.sin(t*0.65)+0.37*m.cos(3.8*t)
+        let axis=p(0.18*m.sin(t),1.0,0.27+0.13*m.cos(t))
+        model.drum(site.part(if h>1.0 {QUARTZ} else {TIDE},id),p(if east {x} else {-x},h-2.8,z),axis,
+            0.89+0.61*m.sin(t*1.13),2.85,5+i%4)
+    }
+}

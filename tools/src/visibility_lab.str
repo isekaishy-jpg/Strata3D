@@ -1,0 +1,115 @@
+//! Visibility matrix. Pair each path with an unculled image in the
+//! same process. No game content or present queue required.
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use kit.jobs.pool as jobs
+use std.mem
+use std.fmt
+use std.time
+use std.hash
+use std.env
+
+fn run(r:*render.Renderer,pool:*jobs.Pool,wall:i64,count:i64,total:i64,side:i64,smoke:bool) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let triangles=total/count
+    let rings=if triangles==10 {2} else if triangles==100 {6} else if triangles==1000 {21} else if triangles==10000 {51} else {201}
+    var mesh=geometry.sphere(rings,triangles/(2*(rings-1)));defer mesh.destroy()
+    if mesh.indices.len/3!=triangles {return false}
+    let a=g.upload(&mesh);let b=g.upload(&mesh)
+    if a==null || b==null {return false}
+    let rows=mem.alloc_array[material.Instance](&mem.heap,count)
+    defer mem.free_array[material.Instance](&mem.heap,rows,count)
+    let rates=[0,25,75,95]
+    let paths=["direct","serial","jobs","compute","depth","hint"]
+    loop overlap in 0..2 {
+        let scale=((if overlap==0 {1.6} else {6.0})/side as f64) as f32
+        loop i in 0..count {
+            // Keep a small depth gradient in overlapping rows to avoid
+            // testing an undefined coplanar tie between different objects.
+            let z=6.0+i as f64*0.2/count as f64
+            let x=((i%side) as f64+0.5)/side as f64-0.5
+            let y=((i/side) as f64+0.5)/side as f64-0.5
+            rows[i]=material.Instance {x:[scale,0.0,0.0,(z*x*1.42) as f32],
+                y:[0.0,scale,0.0,(z*y*0.78) as f32],z:[0.0,0.0,scale,z as f32]}
+        }
+        loop k in 0..4 {
+            let rate=rates[k]
+            let edge=(rate as f64/100.0-0.5)*1.42*3.0
+            var cover=[material.Instance {}]
+            cover[0].x[3]=(edge-4.0) as f32;cover[0].z[3]=3.0
+            cover[0].surface.base_color=[0.12,0.15,0.23]
+            loop cameras in 1..3 {
+                var reference=[0 as u64;2]
+                loop path in 0..6 {
+                    if count>262143 && path>=3 {continue}
+                    if path>=3 && (!g.indirect_first || !g.indexed_lighting) {continue}
+                    g.culling=path!=0
+                    g.scene_pool=if path==2 {pool} else {null}
+                    g.batch_opaque=path>0;g.indexed_packets=path>=3;g.compute_packets=path>=3
+                    g.occlude=path>=4;g.hint_occluders=path==5
+                    let frames=if smoke {2} else {5}
+                    loop tick in 0..frames {
+                        loop view in 0..cameras {
+                            let begin=time.now_ns()
+                            if !r.select_view(view as u64,640,360) {return false}
+                            r.begin(render.Camera {eye:v.vec3(view as f64*0.64,0.0,0.0)},0)
+                            g.profile.statistics=tick==0
+                            if !g.enqueue(wall,cover[0..1]) {return false}
+                            let groups=if count==100 {100} else {200}
+                            let batch=count/groups
+                            loop i in 0..groups {
+                                if !g.enqueue(if i%2==0 {a} else {b},rows[(i*batch)..((i+1)*batch)]) {return false}
+                            }
+                            r.finish()
+                            let us=(time.now_ns()-begin)/1000
+                            let frame=g.timeline.recent(0)
+                            let out=g.output_pixels()
+                            if frame==null || out==null || r.failed_gpu || (path>=3 && !g.compact_active) {return false}
+                            let ptr=out as *u8
+                            let digest=hash.fnv1a_64_bytes(ptr[0..921600])
+                            if tick==0 && path==0 {reference[view]=digest}
+                            fmt.println("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",count,total,overlap,
+                                rate,cameras,view,paths[path],tick,us,frame.gpu_us,frame.record_us,frame.visibility_us,
+                                frame.draws,frame.reserved,frame.remap_bytes,g.occluder_draws,if tick==0 {g.profile.primitives} else {0 as u64},
+                                frame.vertices,frame.fragments,digest)
+                            if digest!=reference[view] {fmt.println("DIVERGENCE {}",reference[view]);return false}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let pool=jobs.Pool.new(&mem.heap,4);defer pool.destroy()
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(640,360) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.profile.enabled=true;g.taa=false;g.indirect=false;g.shadows=false
+    var wall=geometry.Mesh.new();defer wall.destroy()
+    loop i in 0..4 {
+        _=wall.add(v.vec3(if i%2==0 {-4.0} else {4.0},if i<2 {-2.0} else {2.0},0.0),
+            v.vec3(0.0,0.0,-1.0),v.vec3(1.0,0.0,0.0),0.0,0.0)
+    }
+    wall.face(0,2,1);wall.face(1,2,3)
+    let id=g.upload(&wall)
+    if id==null || !g.occluder(id,true) {return 3}
+    fmt.println("instances,source,overlap,wall,cameras,view,path,tick,frame_us,gpu_us,record_us,visibility_us,draws,reserved,remap,blockers,primitives,vertices,fragments,hash")
+    let smoke=args.len>1
+    let sizes=[100,10000,100000,1000000]
+    let sides=[10,100,317,1000]
+    loop i in 0..4 {
+        loop k in 0..2 {
+            if i==3 && k==0 {continue}
+            if smoke && (i!=1 || k!=0) {continue}
+            if !run(&r,pool,id,sizes[i],if k==0 {1000000} else {10000000},sides[i],smoke) {return 4}
+        }
+    }
+    return 0
+}

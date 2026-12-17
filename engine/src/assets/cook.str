@@ -1,0 +1,25 @@
+//! Public asset cooker. GPU consumers depend only on the core wire contract.
+up use kit.strata3d.core.cook.Stack
+up use kit.strata3d.core.cook.Ready
+up use kit.strata3d.core.cook.key
+up use kit.strata3d.core.cook.verify
+up use kit.strata3d.core.cook.stack
+up use kit.strata3d.core.cook.VERSION
+test use kit.texture.pages
+test use kit.texture.bake
+test use std.mem
+test "cooked colour preserves packed normal and ORM bytes and rejects stale generations" {
+    var arena=mem.Arena.pages(65536);defer arena.destroy()
+    var source=[33 as u8;176]
+    var plane=[bake.Maps {w:3,h:3,plane:40,data:source[0..160]}]
+    assert(stack(plane[0..1],true,10,&arena)==null)
+    let cooked=stack(plane[0..1],true,2048,&arena)
+    assert(cooked!=null && cooked.valid(cooked.source))
+    let d=pages.open(cooked.files[1],2048)
+    assert(d!=null && d.spec.format==pages.RGBA8)
+    let last=d.page(0,1)
+    assert(last!=null && cooked.files[1][last.offset+3]==33)
+    source[33]=37
+    let changed=key(plane[0..1])
+    assert(changed!=null && !cooked.valid(changed))
+}

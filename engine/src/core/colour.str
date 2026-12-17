@@ -1,0 +1,142 @@
+//! Scene colour in linear RGB. Grade after exposure, before display encoding.
+//! Temperature is an artistic red/blue gain. No chromatic adaptation implied.
+use std.math as m
+use kit.math.linalg as v
+use kit.strata3d.core.units
+
+up type Grade = {
+    saturation:f64=1.0,contrast:f64=1.0,temperature:f64=0.0,vignette:f64=0.0,sharpness:f64=0.0,
+    bloom:f64=0.0,threshold:f64=1.0,focus:f64=5.0,aperture:f64=0.0,shutter:f64=0.0,
+    // Film grain after display encoding (F7): 0 none, 1 heavy; mid-tones most.
+    grain:f64=0.0,
+    // Depth of field (F7): `f_number` > 0 is a physical lens on a 24 mm-tall sensor with the view's
+    // field of view, focused at `focus` metres; otherwise `aperture` is the blur radius in pixels
+    // at infinity. The blur is capped at 2.5 % of the frame height.
+    f_number:f64=0.0,
+}
+up type Finish = {
+    enabled:bool=false,automatic:bool=false,grade:Grade=Grade {},lut:u64=0,
+    low:f64=0.125,high:f64=8.0,seconds:f64=1.0/60.0,rate:f64=2.0,middle:f64=0.18,
+}
+up fn mix(a:Grade,b:Grade,weight:f64) -> Grade {
+    let u=m.max_f64(0.0,m.min_f64(weight,1.0)); let t=1.0-u
+    return Grade {saturation:t*a.saturation+u*b.saturation,contrast:t*a.contrast+u*b.contrast,
+        temperature:t*a.temperature+u*b.temperature,vignette:t*a.vignette+u*b.vignette,
+        sharpness:t*a.sharpness+u*b.sharpness,bloom:t*a.bloom+u*b.bloom,threshold:t*a.threshold+u*b.threshold,
+        focus:t*a.focus+u*b.focus,aperture:t*a.aperture+u*b.aperture,shutter:t*a.shutter+u*b.shutter,
+        grain:t*a.grain+u*b.grain,f_number:t*a.f_number+u*b.f_number}
+}
+up type Volume = {center:v.Vec3,radius:f64,feather:f64,grade:Grade}
+up fn Volume.apply(vol:*Volume,eye:v.Vec3,base:Grade) -> Grade {
+    let t=(vol.radius-eye.sub(vol.center).length())/m.max_f64(vol.feather,0.000001)
+    return mix(base,vol.grade,t)
+}
+/// Automatic exposure adapts between cameras at these EV100 (lower is a brighter exposure, for
+/// darker scenes). Sets `low` and `high`.
+up fn Finish.ev_range(f:*Finish,darkest:f64,brightest:f64) {
+    f.low=units.exposure(m.max_f64(darkest,brightest)); f.high=units.exposure(m.min_f64(darkest,brightest))
+}
+/// Exposure compensation in stops relative to the metered middle grey (0.18).
+up fn Finish.compensate(f:*Finish,stops:f64) {f.middle=0.18*m.pow_f64(2.0,stops)}
+up fn Finish.blend(f:*Finish) -> f64 {
+    return 1.0-m.exp(-m.max_f64(0.0,f.seconds)*m.max_f64(0.0,f.rate))
+}
+up fn filmic(value:f64) -> f64 {
+    let x=m.max_f64(0.0,m.min_f64(value,64.0))
+    return m.min_f64(1.0,(x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14))
+}
+// CPU references for shaders/tone.glsl. Exposed scene-linear Rec.709 in, display-linear out.
+fn mul(c0:v.Vec3,c1:v.Vec3,c2:v.Vec3,x:v.Vec3) -> v.Vec3 {
+    return v.vec3(c0.x*x.x+c1.x*x.y+c2.x*x.z,c0.y*x.x+c1.y*x.y+c2.y*x.z,c0.z*x.x+c1.z*x.y+c2.z*x.z)
+}
+fn agx_channel(value:f64) -> f64 {
+    let low= -12.47393; let high=4.026069
+    let x=(m.max_f64(low,m.min_f64(high,m.ln(m.max_f64(value,1e-10))/m.ln(2.0)))-low)/(high-low)
+    let x2=x*x; let x4=x2*x2
+    return 15.5*x4*x2-40.14*x4*x+31.96*x4-6.868*x2*x+0.4298*x2+0.1191*x-0.00232
+}
+fn agx_linear(x:f64) -> f64 {return m.min_f64(1.0,m.pow_f64(m.max_f64(0.0,x),2.2))}
+up fn agx(colour:v.Vec3) -> v.Vec3 {
+    let c=v.vec3(m.max_f64(0.0,colour.x),m.max_f64(0.0,colour.y),m.max_f64(0.0,colour.z))
+    let i=mul(v.vec3(0.842479062253094,0.0423282422610123,0.0423756549057051),
+        v.vec3(0.0784335999999992,0.878468636469772,0.0784336),
+        v.vec3(0.0792237451477643,0.0791661274605434,0.879142973793104),c)
+    let e=v.vec3(agx_channel(i.x),agx_channel(i.y),agx_channel(i.z))
+    let o=mul(v.vec3(1.19687900512017,-0.0528968517574562,-0.0529716355144438),
+        v.vec3(-0.0980208811401368,1.15190312990417,-0.0980434501171241),
+        v.vec3(-0.0990297440797205,-0.0989611768448433,1.15107367264116),e)
+    return v.vec3(agx_linear(o.x),agx_linear(o.y),agx_linear(o.z))
+}
+up fn neutral(colour:v.Vec3) -> v.Vec3 {
+    let start=0.76; let d=1.0-start
+    var c=v.vec3(m.max_f64(0.0,colour.x),m.max_f64(0.0,colour.y),m.max_f64(0.0,colour.z))
+    let x=m.min_f64(c.x,m.min_f64(c.y,c.z))
+    let offset=if x<0.08 {x-6.25*x*x} else {0.04}
+    c=v.vec3(c.x-offset,c.y-offset,c.z-offset)
+    let peak=m.max_f64(c.x,m.max_f64(c.y,c.z))
+    if peak<start {return c}
+    let compressed=1.0-d*d/(peak+d-start)
+    c=c.scale(compressed/peak)
+    let g=1.0-1.0/(0.15*(peak-compressed)+1.0)
+    return v.vec3(c.x+(compressed-c.x)*g,c.y+(compressed-c.y)*g,c.z+(compressed-c.z)*g)
+}
+up fn encode(linear:f64) -> f64 {
+    let c=m.max_f64(0.0,m.min_f64(1.0,linear))
+    return if c<=0.0031308 {12.92*c} else {1.055*m.pow_f64(c,1.0/2.4)-0.055}
+}
+up type Histogram = {counts:[32]i64=[0;32],sums:[32]f64=[0.0;32],total:i64=0}
+up fn Histogram.add(h:*Histogram,luminance:f64) {
+    let bin=m.max_f64(0.0,m.min_f64(31.0,16.0+m.ln(m.max_f64(1e-5,luminance))*2.8853900817779268)) as i64
+    h.sums[bin]+=m.ln(m.max_f64(1e-5,luminance)); h.counts[bin]+=1; h.total+=1
+}
+up fn Histogram.meter(h:*Histogram,f:*Finish,old:f64,cut:bool) -> f64 {
+    if h.total<1 {return 1.0}
+    var prefix=0; var sum=0.0; var count=0
+    let clip=h.total/10
+    loop i in 0..32 {
+        let left=if prefix>clip {prefix} else {clip}
+        prefix+=h.counts[i]
+        let right=if prefix<h.total-clip {prefix} else {h.total-clip}
+        if right>left {count+=right-left; sum+=(right-left) as f64*h.sums[i]/h.counts[i] as f64}
+    }
+    let target=m.max_f64(f.low,m.min_f64(f.high,f.middle/m.exp(sum/count as f64)))
+    return if cut {target} else {old+(target-old)*f.blend()}
+}
+test "highlight clipping, cuts, grade volumes and exponential adaptation" {
+    var h=Histogram {}
+    loop i in 0..100 {h.add(if i<9 {20000.0} else {0.18})}
+    var f=Finish {}
+    let target=h.meter(&f,4.0,true)
+    let next=h.meter(&f,4.0,false)
+    assert(target>0.9 && target<1.1 && next>target && next<4.0)
+    let vol=Volume {center:v.Vec3 {},radius:10.0,feather:4.0,grade:Grade {bloom:2.0}}
+    assert(vol.apply(v.vec3(8.0,0.0,0.0),Grade {}).bloom==1.0 && filmic(0.0)==0.0 && filmic(24.0)==1.0)
+}
+
+test "display transforms: middle grey, highlights, hue and the EV helpers" {
+    let grey=agx(v.vec3(0.18,0.18,0.18))
+    // AgX puts middle grey near half display brightness, neutral and monotonic.
+    assert(m.abs_f64(encode(grey.x)-0.5)<0.03 && m.abs_f64(grey.x-grey.y)<1e-3 && m.abs_f64(grey.y-grey.z)<1e-3)
+    // Brightness rises monotonically, also for a saturated ramp (whose own channel may dip
+    // slightly once it saturates: the outset moves it towards white).
+    var last=0.0
+    loop i in 0..40 {
+        let y=units.luminance(agx(v.vec3(m.pow_f64(2.0,(i-20) as f64*0.5),0.5,0.5)))
+        assert(y>=last-1e-9); last=y
+    }
+    // Bright saturated red moves towards white instead of clipping one channel.
+    let red=agx(v.vec3(64.0,1.0,1.0))
+    assert(red.x>0.95 && red.y>0.5 && red.z>0.5)
+    assert(agx(v.vec3(0.0,0.0,0.0)).x<1e-3)
+    // Neutral: base colours below the knee pass through (after the black offset).
+    let base=neutral(v.vec3(0.5,0.3,0.2))
+    assert(m.abs_f64(base.x-0.46)<1e-9 && m.abs_f64(base.y-0.26)<1e-9)
+    let hot=neutral(v.vec3(8.0,4.0,2.0))
+    assert(hot.x<=1.0 && hot.x>0.95 && hot.y<hot.x && hot.z<hot.y)
+    assert(encode(0.0)==0.0 && m.abs_f64(encode(1.0)-1.0)<1e-12 && m.abs_f64(encode(0.214)-0.5)<0.002)
+    var f=Finish {}
+    f.ev_range(2.0,16.0)
+    assert(f.low==units.exposure(16.0) && f.high==units.exposure(2.0) && f.low<f.high)
+    f.compensate(1.0)
+    assert(m.abs_f64(f.middle-0.36)<1e-12)
+}

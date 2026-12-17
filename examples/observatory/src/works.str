@@ -1,0 +1,285 @@
+//! Service structures. All coordinates use the bridge centre as datum.
+//! Fixed assembly IDs keep attachment frames independent of tessellation.
+use kit.strata3d.mesh.model
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.math.linalg as v
+use std.math as m
+
+up let PIER=501
+up let MOUNT=502
+up let ROAD=503
+up let PORTAL=504
+up let WEST=505
+up let HALL=506
+up let SHUTTER=507
+up let MAST=508
+up let TRIM=509
+up let DRIVE=510
+up let RED=1
+up let IVORY=2
+up let INK=3
+up let CAST=4
+up let AMBER=5
+up let LIGHT=9
+up let ZINC=13
+up let TEAL=25
+up let TIMBER=26
+up let BLACK=27
+up let BLUE=28
+up let GLOW=29
+up let WHITE=30
+up fn paint(i:i64) -> material.Surface {
+    var s=material.Surface {specular_roughness:0.56}
+    if i==TEAL {s.base_color=[0.022,0.19,0.205];s.base_metalness=0.32}
+    if i==TIMBER {s.base_color=[0.28,0.139,0.068]}
+    if i==BLACK {s.base_color=[0.022,0.029,0.031];s.specular_roughness=0.82}
+    if i==BLUE {s.base_color=[0.037,0.105,0.157];s.base_metalness=0.58}
+    if i==WHITE {s.base_color=[0.74,0.74,0.68];s.specular_roughness=0.81}
+    if i==GLOW {s.emission_color=[0.19,0.73,1.0];s.emission_luminance=3.2}
+    return s
+}
+up fn p(x:f64,y:f64,z:f64) -> v.Vec3 {return v.vec3(x,y,z)}
+up fn box(s:*model.Model,l:i64,i:i64,x:f64,y:f64,z:f64,a:f64,b:f64,c:f64,r:f64) {
+    model.tiled_block(s.part(i,l),p(x,y,z),p(a,b,c),r,if i==CAST || i==TIMBER || i==IVORY || i==TEAL {3.0} else {0.0})
+}
+up fn drum(s:*model.Model,l:i64,i:i64,x:f64,y:f64,z:f64,r:f64,h:f64,n:i64) {
+    model.drum(s.part(i,l),p(x,y,z),p(0.0,1.0,0.0),r,h,n)
+}
+up fn rod(s:*model.Model,l:i64,i:i64,a:v.Vec3,b:v.Vec3,r:f64,n:i64) {
+    model.drum(s.part(i,l),a.lerp(b,0.5),b.sub(a),r,b.sub(a).length()*0.5,n)
+}
+// Posts and parallel rails also follow sloping stringers. End treatments
+// are explicit so adjacent sections never double up at a corner.
+up fn guard(s:*model.Model,l:i64,finish:i64,a:v.Vec3,b:v.Vec3,bays:i64,cap:bool,n:i64) {
+    loop i in 0..(bays+(if cap {1} else {0})) {
+        let q=a.lerp(b,i as f64/bays as f64)
+        box(s,l,INK,q.x,q.y+0.53,q.z,0.035,0.54,0.035,0.004)
+        box(s,l,ZINC,q.x,q.y+0.029,q.z,0.094,0.036,0.09,0.009)
+    }
+    loop j in 0..2 {
+        let h=p(0.0,0.52+j as f64*0.55,0.0)
+        rod(s,l,if j==0 {ZINC} else {finish},a.add(h),b.add(h),if j==0 {0.022} else {0.047},n)
+    }
+}
+fn platform(s:*model.Model,n:i64) {
+    // Azimuth table and radial ribs around the fixed pedestal.
+    let pivot=p(21.0,20.0,8.0).sub(p(-0.76,0.62,-0.21).normalize().scale(3.6))
+    let x=pivot.x;let z=pivot.z
+    drum(s,MOUNT,BLUE,x,11.30,z,3.25,0.174,n*6)
+    drum(s,202,ZINC,x,11.529,z,3.17,0.061,n*6)
+    loop i in 0..32 {
+        let t=i as f64*m.PI/16.0
+        drum(s,202,if i%4==0 {AMBER} else {INK},x+3.02*m.cos(t),11.594,z+3.02*m.sin(t),0.059,0.01,6)
+    }
+    drum(s,MOUNT,INK,x,11.68,z,2.04,0.20,4*n)
+    drum(s,MOUNT,ZINC,x,12.07,z,1.73,0.24,4*n)
+    drum(s,MOUNT,INK,x,16.83,z,1.79,0.17,4*n)
+    drum(s,MOUNT,AMBER,x,17.03,z,1.70,0.052,4*n)
+    loop i in 0..24 {
+        let a=6.283185307*i as f64/24.0
+        let dx=m.cos(a);let dz=m.sin(a)
+        drum(s,MOUNT,ZINC,x+1.87*dx,11.93,z+1.87*dz,0.058,0.063,6)
+        if i%3==0 {
+            rod(s,MOUNT,INK,p(x+1.94*dx,11.8,z+1.94*dz),p(x+1.56*dx,13.3,z+1.56*dz),0.082,n)
+        }
+    }
+    // Raised runway, steel access stairs and drainage scuppers.
+    box(s,MOUNT,INK,21.0,11.36,3.665,4.86,0.078,0.082,0.01)
+    loop i in 0..9 {
+        let q=16.7+i as f64*1.085
+        box(s,MOUNT,BLUE,q,9.76,3.68,0.448,1.29,0.076,0.023)
+        loop j in 0..4 {box(s,MOUNT,ZINC,q,10.22+0.14*j as f64,3.584,0.39,0.029,0.05,0.006)}
+        box(s,MOUNT,INK,q,8.43,3.594,0.39,0.055,0.011,0.0)
+    }
+    loop i in 0..2 {
+        let q=16.32+9.32*i as f64
+        rod(s,MOUNT,TEAL,p(q,7.67,3.49),p(q,11.39,3.49),0.089,n)
+        loop j in 0..4 {drum(s,MOUNT,ZINC,q,8.2+j as f64,3.49,0.106,0.026,n)}
+    }
+    guard(s,MOUNT,AMBER,p(16.24,11.5,3.84),p(27.24,11.5,3.84),7,true,n)
+    guard(s,MOUNT,AMBER,p(16.24,11.5,12.42),p(16.24,11.5,3.84),6,false,n)
+    guard(s,MOUNT,AMBER,p(27.24,11.5,12.42),p(16.24,11.5,12.42),7,false,n)
+    guard(s,MOUNT,AMBER,p(27.24,11.5,6.62),p(27.24,11.5,12.42),4,false,n)
+    box(s,MOUNT,CAST,30.64,7.84,5.19,3.23,0.16,1.94,0.018)
+    loop j in 0..20 {
+        let top=8.175+j as f64*0.175
+        let cx=33.23-j as f64*0.3
+        box(s,MOUNT,INK,cx,top-0.055,5.28,0.147,0.055,1.08,0.006)
+        box(s,MOUNT,ZINC,cx+0.146,top-0.028,5.28,0.015,0.028,1.076,0.0)
+    }
+    loop i in 0..2 {
+        let q=4.23+2.10*i as f64
+        rod(s,MOUNT,BLUE,p(33.39,7.98,q),p(27.36,11.33,q),0.116,n)
+        guard(s,MOUNT,AMBER,p(33.25,8.15,q),p(27.52,11.48,q),5,true,n)
+    }
+}
+fn road(s:*model.Model,n:i64) {
+    // Service vault, segmented cast ribs and paired overhead lamps.
+    loop j in 0..6 {
+        let x= -25.04-j as f64*2.38
+        loop i in 0..2 {
+            let z=if i==0 {3.84} else {-3.84}
+            box(s,PORTAL,CAST,x,8.79,z,0.21,0.85,0.24,0.04)
+            box(s,PORTAL,AMBER,x,8.55,z*0.93,0.17,0.18,0.049,0.012)
+        }
+        loop i in 0..16 {
+            let a=i as f64*m.PI/16.0;let b=a+m.PI/16.0
+            rod(s,PORTAL,CAST,p(x,9.58+3.88*m.sin(a),3.88*m.cos(a)),p(x,9.58+3.88*m.sin(b),3.88*m.cos(b)),0.235,8)
+        }
+        box(s,PORTAL,INK,x,13.11,0.0,0.218,0.13,1.29,0.025)
+        box(s,PORTAL,LIGHT,x,12.968,0.0,0.158,0.035,1.077,0.022)
+    }
+    loop i in 0..2 {
+        let sign=if i==0 {-1.0} else {1.0}
+        loop j in 0..10 {
+            let x=sign*(16.5+3.0*j as f64)
+            box(s,ROAD,AMBER,x,8.007,0.0,0.77,0.008,0.06,0.0)
+            loop k in 0..2 {
+                let z=if k==0 {3.15} else {-3.15}
+                box(s,ROAD,WHITE,x,8.006,z,1.48,0.007,0.044,0.0)
+            }
+        }
+        loop j in 0..10 {
+            let z=sign*2.83
+            let x= -14.39+j as f64*3.19
+            box(s,ROAD,INK,x,8.005,z,0.362,0.008,0.139,0.0)
+            loop k in 0..8 {
+                box(s,ROAD,ZINC,x-0.324+0.093*k as f64,8.016,z,0.021,0.005,0.137,0.0)
+            }
+        }
+        box(s,ROAD,WHITE,0.0,8.006,sign*2.54,14.97,0.007,0.04,0.0)
+        // Tunnel utility cable with insulated mounting collars.
+        rod(s,PORTAL,TEAL,p(-38.0,10.21,sign*3.48),p(-23.92,10.21,sign*3.48),0.098,n)
+        loop k in 0..6 {
+            model.drum(s.part(ZINC,PORTAL),p(-25.04-k as f64*2.38,10.21,sign*3.48),p(1.0,0.0,0.0),0.12,0.05,n)
+        }
+    }
+    guard(s,ROAD,AMBER,p(15.21,8.0,-3.19),p(25.1,8.0,-3.19),7,true,n)
+    // Seal the bridge expansion gaps. Keep the hinge plates proud.
+    loop i in 0..2 {
+        let x=if i==0 { -15.0} else {15.0}
+        box(s,ROAD,INK,x,7.03,0.0,0.54,0.80,3.56,0.085)
+        box(s,ROAD,ZINC,x,8.013,0.0,0.096,0.017,3.04,0.004)
+        box(s,ROAD,CAST,x,1.54,0.0,0.64,5.07,3.62,0.11)
+    }
+    loop i in 0..2 {
+        let z=if i==0 { -4.47} else {4.47}
+        let sign=if i==0 {-1.0} else {1.0}
+        box(s,WEST,TEAL,-18.0,10.13,z,2.76,1.12,0.075,0.014)
+        loop k in 0..15 {box(s,WEST,ZINC,-20.62+k as f64*0.37,10.13,z+0.08*sign,0.02,1.1,0.03,0.0)}
+        box(s,WEST,RED,-18.0,11.84,z+0.22*sign,3.21,0.112,0.11,0.017)
+        box(s,WEST,INK,-14.97,9.74,3.73*sign,0.11,1.81,0.12,0.018)
+        box(s,WEST,LIGHT,-14.85,10.55,3.73*sign,0.038,0.27,0.044,0.024)
+    }
+}
+up fn build(s:*model.Model,n:i64) {
+    platform(s,n)
+    road(s,n)
+}
+
+up fn dock_x(k:i64) -> f64 {return 10.97+k as f64*1.73}
+up fn dock_z(i:i64) -> f64 {return -4.39-i as f64*2.78}
+up fn dock(s:*model.Model,n:i64) {
+    let l=PIER
+    // The east gate on the lift aligns with this landing at bottom dead centre.
+    box(s,l,INK,9.46,1.72,-4.79,3.37,0.16,0.96,0.03)
+    box(s,l,INK,11.83,1.705,-9.49,1.0,0.16,3.74,0.027)
+    loop i in 0..26 {
+        let x=6.22+0.259*i as f64
+        box(s,l,TIMBER,x,1.904,-4.79,0.126,0.046,0.948,0.007)
+    }
+    loop i in 0..29 {
+        let z= -5.88-0.2575*i as f64
+        box(s,l,TIMBER,11.83,1.904,z,0.991,0.046,0.124,0.007)
+    }
+    guard(s,l,IVORY,p(6.17,1.95,-3.94),p(12.72,1.95,-3.94),5,true,n)
+    guard(s,l,IVORY,p(6.17,1.95,-5.65),p(10.95,1.95,-5.65),4,false,n)
+    guard(s,l,IVORY,p(10.95,1.95,-5.65),p(10.95,1.95,-10.12),3,true,n)
+    guard(s,l,IVORY,p(12.72,1.95,-4.07),p(12.72,1.95,-11.05),5,true,n)
+    loop i in 0..4 {
+        let z=dock_z(i)
+        loop k in 0..2 {
+            let x=dock_x(k)
+            drum(s,l,INK,x,-2.43,z,0.16,4.08,n)
+            drum(s,l,ZINC,x,1.39,z,0.22,0.09,n)
+            drum(s,l,TEAL,x,0.23,z,0.205,0.52,n)
+            if i==3 {
+                drum(s,l,AMBER,x,2.106,z,0.122,0.157,n)
+                drum(s,l,INK,x,2.273,z,0.18,0.048,n)
+            }
+        }
+        if i<3 {
+            rod(s,l,ZINC,p(10.97,1.57,z),p(10.97,-0.42,z-2.78),0.068,n)
+            rod(s,l,ZINC,p(12.7,1.57,z),p(12.7,-0.42,z-2.78),0.068,n)
+        }
+    }
+    loop k in 0..2 {
+        let z= -4.15-k as f64*1.29
+        drum(s,l,INK,6.56,-2.04,z,0.154,3.68,n)
+        rod(s,l,ZINC,p(6.56,0.13,z),p(8.85,1.55,z),0.067,n)
+    }
+    loop i in 0..3 {
+        let z= -12.51+0.69*i as f64
+        model.drum(s.part(BLACK,l),p(10.71,1.32,z),p(1.0,0.0,0.0),0.31,0.132,n*2)
+        model.drum(s.part(INK,l),p(10.577,1.32,z),p(1.0,0.0,0.0),0.148,0.014,n)
+    }
+    // Harbour marker and the suspended feeder from the cliff.
+    drum(s,l,WHITE,12.54,3.54,-10.56,0.091,1.61,n)
+    drum(s,l,INK,12.54,5.17,-10.56,0.23,0.076,n)
+    drum(s,l,LIGHT,12.54,5.38,-10.56,0.15,0.156,n)
+    drum(s,l,INK,12.54,5.56,-10.56,0.2,0.046,n)
+    drum(s,l,ZINC,18.5,8.35,-4.73,0.14,2.62,n)
+    loop i in 0..12 {
+        let a=i as f64/12.0;let b=a+1.0/12.0
+        let f=p(12.54,4.95,-10.56);let t=p(18.5,10.81,-4.73)
+        rod(s,l,BLACK,f.lerp(t,a).sub(p(0.0,4.1*a*(1.0-a),0.0)),f.lerp(t,b).sub(p(0.0,4.1*b*(1.0-b),0.0)),0.033,6)
+    }
+}
+up fn instruments(s:*model.Model,n:i64) {
+    // Access hatch, inset equipment cabinets and west ladder.
+    let l=MOUNT
+    box(s,l,TEAL,16.022,9.39,6.56,0.096,1.38,1.26,0.025)
+    box(s,l,INK,15.914,9.19,6.56,0.038,1.19,0.79,0.011)
+    box(s,l,ZINC,15.862,9.67,6.56,0.038,0.276,0.42,0.009)
+    box(s,l,BLUE,15.812,9.67,6.56,0.02,0.228,0.38,0.008)
+    box(s,l,LIGHT,15.85,10.59,6.56,0.14,0.046,0.516,0.018)
+    box(s,l,CAST,15.97,7.88,6.42,0.54,0.12,2.01,0.013)
+    loop i in 0..2 {rod(s,l,AMBER,p(15.91,8.04,8.66+i as f64*0.57),p(15.91,12.15,8.66+i as f64*0.57),0.047,n)}
+    loop i in 0..12 {
+        let y=8.27+0.291*i as f64
+        rod(s,l,ZINC,p(15.91,y,8.66),p(15.91,y,9.23),0.037,n)
+    }
+    // Cable struts terminate on a common rotating hub.
+    let base=p(21.0,20.0,8.0)
+    let axis=p(-0.76,0.62,-0.21).normalize()
+    let u=axis.cross(p(0.0,1.0,0.0)).normalize()
+    let side=axis.cross(u)
+    var lip=[v.vec2(7.91,1.96),v.vec2(8.074,1.96),v.vec2(8.074,2.331),v.vec2(7.91,2.331)]
+    model.lathe(s.part(ZINC,202),base,axis,lip[0..4],n*9)
+    loop j in 0..2 {
+        let q=if j==0 {2.66} else {5.34}
+        let h=q*q*2.3/64.0
+        var plate=[v.vec2(q+0.063,h+0.089),v.vec2(q-0.063,h+0.046)]
+        model.lathe(s.part(ZINC,202),base,axis,plate[0..2],n*9)
+    }
+    loop i in 0..12 {
+        let a=i as f64*m.PI/6.0
+        let line=u.scale(m.cos(a)).add(side.scale(m.sin(a)))
+        let start=base.add(line.scale(7.85)).add(axis.scale(2.13))
+        model.drum(s.part(INK,202),start,axis,0.112,0.243,n)
+        let hub=base.add(line.scale(1.47)).sub(axis.scale(1.64))
+        rod(s,202,TEAL,hub,base.sub(axis.scale(3.53)),0.088,n)
+    }
+    // A radio mast and conductor stays break up the hall roofline.
+    drum(s,MAST,INK,41.02,13.326,-5.34,0.72,0.42,n*2)
+    loop i in 0..6 {
+        let h=13.69+i as f64*1.14
+        drum(s,MAST,if i%2==0 {IVORY} else {RED},41.02,h+0.57,-5.34,0.124-i as f64*0.013,0.573,n)
+        if i%2==1 {rod(s,MAST,INK,p(40.35,h,-5.34),p(41.69,h,-5.34),0.037,n)}
+    }
+    drum(s,MAST,LIGHT,41.02,20.62,-5.34,0.12,0.157,n)
+    rod(s,MAST,ZINC,p(41.02,18.25,-5.34),p(36.82,12.98,-5.34),0.017,6)
+    rod(s,MAST,ZINC,p(41.02,18.25,-5.34),p(41.02,12.98,-9.52),0.017,6)
+}
+

@@ -1,0 +1,76 @@
+//! Renderer-inclusive, deterministic burst and turnover benchmark.
+use kit.strata3d.render.render
+use kit.strata3d.effects.particles
+use kit.strata3d.render.particles as draw
+use kit.math.linalg as v
+use particle_device as gpu_lab
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.core.transparent
+use std.env
+use std.fmt
+use std.time
+use std.mem
+
+fn bench(r:*render.Renderer,n:i64,radius:f64,trial:i64,device:*gpu_lab.Device,path:i64) -> i64 {
+    let g=r.gpu
+    if g==null {return 2}
+    var p=particles.Pool.new(&mem.heap,7471,n);defer p.destroy()
+    p.floor=0.0;p.wind=v.vec3(1.2,0.0,0.6)
+    let e=p.add(particles.Emitter {origin:v.vec3(0.0,1.0,0.0),velocity:v.vec3(0.0,1.0,0.0),
+        spread:2.1,lifetime:1.201,soft:0.0,mode:0,colour:v.vec3(0.28,0.47,0.79),
+        radius:particles.Curve {start:radius,middle:radius*1.4,end:radius*0.5},
+        alpha:particles.Curve {start:0.7,middle:0.4,end:0.01}})
+    let cam=render.Camera {eye:v.vec3(0.0,1.25,-6.0),focal:0.68}
+    var feed=vulkan.QuadTrial {handle:device.storage.handle,vertices:gpu_lab.VERTICES as u64,
+        record:gpu_lab.record,context:device as *u8}
+    var reference=transparent.Batch.new(&mem.heap);defer reference.destroy()
+    if path!=0 {g.quad_trial=feed}
+    defer {if g!=null {g.quad_trial=null}}
+    device.capacity=n as u32;device.radius=radius as f32
+    loop i in 0..144 {
+        let begin=time.now_ns()
+        r.begin(cam,0)
+        let start=time.now_ns()
+        if path!=1 {p.tick(1.0/60.0)}
+        let a=time.now_ns()
+        let requested=if i==0 {n/2} else {n/48}
+        if path!=1 {_=p.burst(e,requested)}
+        if path!=0 {device.reset=i==0;device.births=requested as u32}
+        let b=time.now_ns()
+        if path==0 {draw.sprites(&g.translucent,cam,&p,false,1)}
+        if path==2 {reference.reset();draw.sprites(&reference,cam,&p,false,1)}
+        let c=time.now_ns()
+        if !g.measure_meshes() {return 3}
+        let done=time.now_ns()
+        let f=g.timeline.recent(0)
+        if f==null || f.readback_us!=0 || f.alpha_bytes!=g.translucent.items.len as u64*112 {return 4}
+        if path==2 && !device.compare(&p,&reference) {fmt.println("mismatch {} {} peak={}",n,i,device.peak);return 5}
+        if i>=24 && path!=2 {
+            fmt.println("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",path,trial,n,radius,i,if path==0 {p.items.len} else { -1},if path==0 {p.dropped} else { -1},
+                a-start,b-a,c-b,f.alpha_sort_us,g.alpha_pack_ns,f.alpha_bytes,f.alpha_us,f.gpu_us,f.record_us,done-begin)
+        }
+    }
+    return 0
+}
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(640,360) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.taa=false;g.indirect=false;g.shadows=false;g.profile.enabled=true
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let verify=args.len>1
+    var device=gpu_lab.Device {g:g};defer device.close()
+    if !device.open(verify) {return 8}
+    fmt.println("path,trial,capacity,radius,frame,live,dropped,step_ns,birth_ns,curves_sprites_ns,sort_us,pack_ns,bytes,alpha_us,gpu_us,record_us,wall_ns")
+    loop k in 0..(if verify {1} else {3}) {loop j in 0..4 {
+        let which=(j+k)%4
+        loop route in 0..(if verify {1} else {2}) {
+            let path=if verify {2} else {(k+j+route)%2}
+            let result=bench(&r,if which<2 {512} else {8192},if which%2==0 {0.012} else {0.16},k,&device,path)
+            if result!=0 {return result}
+        }
+    }}
+    if verify {fmt.println("QUADS checked={} near_ties={} peak={}",device.checked,device.ties,device.peak)}
+    return 0
+}

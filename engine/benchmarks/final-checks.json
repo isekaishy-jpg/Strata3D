@@ -1,0 +1,3 @@
+[
+  {"cold":{"pipelineUs":139782,"cacheRead":0,"coldUs":44113},"warm":{"pipelineUs":20634,"cacheRead":2367360,"coldUs":55768},"vsOriginal":[{"peak":1,"changed":77208,"mean":0.00930844907407408,"alpha":0},{"peak":1,"changed":75429,"mean":0.00909396701388889,"alpha":0},{"peak":1,"changed":74590,"mean":0.00899281442901235,"alpha":0}],"vsFirstPass":[{"peak":1,"changed":58,"mean":6.99266975308642e-06,"alpha":0},{"peak":1,"changed":62,"mean":7.47492283950617e-06,"alpha":0},{"peak":1,"changed":49,"mean":5.90760030864198e-06,"alpha":0}]}
+]

@@ -1,0 +1,165 @@
+//! Reproducible, settled route stills. Motion playback does not wait on streaming.
+use kit.window.run
+use tour
+use station
+use snapshot
+use kit.strata3d.render.render
+use std.mem
+use std.fs
+use std.time
+use std.fmt
+
+up fn album(a:*station.Station,r:*render.Renderer,buffers:bool,benchmark:bool) -> i64 {
+    let g=r.gpu
+    if g==null || !g.timeline.record(if benchmark {4000} else {600}) {return 61}
+    var arena=mem.Arena.pages(16384);defer arena.destroy()
+    a.settled=true
+    fmt.println("shot,tick,route,view,x,y,z,tx,ty,tz,elevation,cloud,high,settings,plan,observed,uploads,settle_frames,ready")
+    let cases=[6,11,13,14,0,4,16,19,22,24,29,31]
+    let total=if benchmark {24} else {tour.COUNT}
+    let samples=if benchmark {26} else {8}
+    loop slot in 0..total {
+        let i=if benchmark {cases[if slot<12 {slot} else {23-slot}]} else {slot}
+        if benchmark {fmt.println("block {} {}",slot,a.serial)}
+        a.cut=true;a.occurrences=0
+        let k=tour.key(i)
+        // Initial edits must reach the queue before the stack can be
+        // replaced. Settle on submitted frames, then start a fresh history.
+        var settle_frames=0
+        loop j in 0..120 {
+            settle_frames+=1
+            if !a.draw_frame(r,k) {return 64}
+            if a.ready {break}
+        }
+        if !a.ready {return 65}
+        a.cut=true
+        loop j in 0..samples {
+            if !a.draw_frame(r,k) {fmt.println("failure {} frame {}",k.name,j);return 62}
+        }
+        fmt.println("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",k.name,k.tick,k.route,k.view,
+            k.eye.x,k.eye.y,k.eye.z,k.aim.x,k.aim.y,k.aim.z,a.air.sky.elevation,a.air.sky.coverage,
+            a.high,g.timeline.settings,g.plan.key,a.occurrences,a.uploads,settle_frames,a.ready)
+        if buffers {
+            let hdr=g.linear_pixels();let mv=g.motion_pixels()
+            if hdr==null || mv==null {return 49}
+            let size=r.client_width as i64*r.client_height as i64*8
+            let hc=fs.write_file(fmt.format(&arena,"{}.hdr16",k.name),(hdr as *u8)[0..size]) catch {return 50}
+            let mc=fs.write_file(fmt.format(&arena,"{}.mv16",k.name),(mv as *u8)[0..size]) catch {return 51}
+            if hc!=size || mc!=size {return 52}
+        }
+        if (!benchmark || slot<12) && !snapshot.save_renderer_png(r,fmt.format(&arena,"{}.png",k.name)) {return 63}
+    }
+    if !g.timeline.export_csv("frames.csv") || !g.timeline.export_routes("routes.csv") {return 14}
+    return 0
+}
+
+// Two laps cover 1200 measured frames per leg.
+// Motion inspection instead samples every twelfth tick plus both sides
+// of cuts and state changes. It also keeps hot history across keyframes.
+fn near_transition(t:i64) -> bool {
+    let events=[600,913,1200,1324,1384,1410,1660,1730,1800,2400,2514,2630,2750,3000,3240,3312,3432,3552]
+    loop i in 0..18 {
+        let d=t-events[i]
+        if d>= -4 && d<=4 {return true}
+    }
+    return false
+}
+up fn playback(a:*station.Station,r:*render.Renderer,motion:bool,app:?*run.App,short:bool) -> i64 {
+    let g=r.gpu
+    if g==null {return 80}
+    let frames=if short {64} else if motion {tour.END} else {2*tour.END+24}
+    let drain=if app!=null {2} else {0}
+    if !g.timeline.record(frames+drain) {return 81}
+    a.telemetry=!motion && app==null
+    var arena=mem.Arena.pages(65536);defer arena.destroy()
+    fmt.println("serial,tick,route,view,ready,stream_us,uploaded,elapsed_us,observed,plane_tick,mesh_bytes,texture_bytes,retired_bytes,eye_x,eye_y,eye_z,aim_x,aim_y,aim_z,settings")
+    var ev=run.Event {window:0,mods:0,kind:run.EventKind.RedrawRequested}
+    loop i in 0..(frames+drain) {
+        if app!=null {
+            loop app.poll(&ev) {
+                match ev.kind {
+                    run.EventKind.CloseRequested => {return 85}
+                    run.EventKind.KeyDown(k,scan,repeated) => {if k==run.ESCAPE {return 85}}
+                    _ => {}
+                }
+            }
+        }
+        let t=if short {(i*59)%tour.END} else if motion {i} else if i<24 {0} else {(i-24)%tour.END}
+        let edge=motion && near_transition(t)
+        if motion && !edge && t%12!=0 {continue}
+        let k=tour.sample(t)
+        let begin=time.now_ns()
+        a.occurrences=0
+        let prev=a.uploads
+        if !a.draw_frame(r,k) {fmt.println("Failed at {}",t);return 82}
+        let elapsed=(time.now_ns()-begin)/1000
+        fmt.println("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",a.serial,t,k.route,k.view,a.ready,
+            a.stream_us,a.uploads-prev,elapsed,a.occurrences,g.live.slots[1].published,g.ledger.mesh_bytes,g.texture_bytes,
+            if g.timeline.trace.len>0 {g.timeline.trace.ptr[g.timeline.trace.len-1].retired_bytes} else {0 as u64},k.eye.x,k.eye.y,k.eye.z,k.aim.x,k.aim.y,k.aim.z,g.timeline.settings)
+        if motion && (t%48==0 || edge || (t>=1800 && t<2400)) {
+            if !snapshot.save_renderer_png(r,fmt.format(&arena,"{}-{}.png",k.name,t)) {return 83}
+        }
+    }
+    if !g.timeline.export_csv("frames.csv") || !g.timeline.export_routes("routes.csv") {return 84}
+    return 0
+}
+
+
+// The first section keeps the camera on an impact while the simulation
+// evolves. Follow the moving eye through the displaced surface at 60 Hz.
+up fn inspect_shading(a:*station.Station,r:*render.Renderer) -> i64 {
+    let g=r.gpu
+    if g==null || !g.timeline.record(600) {return 61}
+    var arena=mem.Arena.pages(16384);defer arena.destroy()
+    a.settled=true
+    var impact=false
+    loop i in 0..196 {
+        var k=if i<80 {tour.key(20)} else {tour.sample(2598+i-80)}
+        if i<80 {k.tick=2540+i}
+        if i==0 || i==80 {a.cut=true}
+        if !a.draw_frame(r,k) {return 62}
+        if i<80 && a.foam.items.len>0 {impact=true}
+        if i==26 || i==36 || i==46 || i==64 || (i>=80 && i%6==0) {
+            if !snapshot.save_renderer_png(r,fmt.format(&arena,"water-{}-{}.png",i,k.tick)) {return 63}
+        }
+    }
+    if !impact {return 64}
+    let names=["foam","path","reflection","transmitted","reflected","normal","material","albedo"]
+    loop i in 0..8 {
+        let k=tour.key(if i<5 {20} else {14})
+        a.air.inspection=i+1
+        a.cut=true
+        loop j in 0..5 {if !a.draw_frame(r,k) {return 65}}
+        if !snapshot.save_renderer_png(r,fmt.format(&arena,"inspect-{}.png",names[i])) {return 66}
+    }
+    a.air.inspection=0
+    return if g.timeline.export_csv("frames.csv") {0} else {14}
+}
+
+// Start cold with no horizon resources. Alternate AO, GI, and both across
+// resident views, including a return to direct after temporal history.
+up fn matrix(a:*station.Station,r:*render.Renderer) -> i64 {
+    let g=r.gpu
+    if g==null || !g.timeline.record(800) {return 61}
+    var arena=mem.Arena.pages(16384);defer arena.destroy()
+    let cases=[14,29,19,11]
+    let modes=[0,1,3,2,0,3]
+    a.settled=true
+    loop i in 0..4 {
+        let k=tour.key(cases[i])
+        loop j in 0..6 {
+            a.cut=true;a.trial=modes[j]
+            loop warm in 0..120 {
+                if !a.draw_frame(r,k) {return 62}
+                if a.ready {break}
+            }
+            if !a.ready {return 65}
+            a.cut=true
+            fmt.println("matrix {} {} {} {}",k.name,j,a.trial,a.serial)
+            loop frame in 0..12 {if !a.draw_frame(r,k) {return 64}}
+            if !g.plan.environment_pass || g.plan.reads_indirect()!=(a.trial!=0) {return 66}
+            if !snapshot.save_renderer_png(r,fmt.format(&arena,"{}-{}.png",k.name,j)) {return 63}
+        }
+    }
+    return if g.timeline.export_csv("frames.csv") {0} else {14}
+}

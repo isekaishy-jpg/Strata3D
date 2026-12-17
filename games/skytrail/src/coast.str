@@ -1,0 +1,330 @@
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use kit.strata3d.render.canvas
+use std.math
+use flight
+use festival
+
+up fn blend(a: u32, b: u32, t: f64) -> u32 {
+    if t >= 1.0 { return b }
+    if t <= 0.0 { return a }
+    let k = (t * 256.0) as u32
+    let rb = ((a & 0xff00ff) * (256 - k) + (b & 0xff00ff) * k) >> 8
+    let green = ((a & 0xff00) * (256 - k) + (b & 0xff00) * k) >> 8
+    return (rb & 0xff00ff) | (green & 0xff00)
+}
+
+up fn noise(n: i64) -> f64 {
+    var h = n as u32 *% 0x9e3779b9
+    h = (h ^ (h >> 16)) *% 0x85ebca6b
+    return ((h ^ (h >> 13)) & 65535) as f64 / 65535.0
+}
+
+// The sun sets on the wind farm. Dawn breaks on the final dash.
+fn night(z: f64) -> f64 {
+    let a = math.min_f64(1.0, math.max_f64(0.0, (z-480.0)/1250.0))
+    let b = math.min_f64(1.0, math.max_f64(0.0, (3540.0-z)/1040.0))
+    let t = a*b
+    return t*t*(3.0-2.0*t)
+}
+
+fn disc(p: *canvas.Canvas, x: i32, y: i32, radius: i32, top: u32, bottom: u32, cut: i32) {
+    loop i in 0..(radius as i64*2) {
+        let dy = i as i32-radius
+        let row = y+dy
+        if row>=cut { break }
+        let span = math.sqrt((radius*radius-dy*dy) as f64) as i32
+        p.fill_rect(x-span,row,x+span+1,row+1,blend(top,bottom,i as f64/(radius as f64*2.0)))
+    }
+}
+
+// Project fixed celestial directions. Camera rotation changes which bank is in
+// view, while translation has no effect on the sky.
+fn skyPoint(r: *render.Renderer, angle: f64, elevation: f64) -> ?v.Vec3 {
+    let d = v.vec3(math.sin(angle),elevation,math.cos(angle))
+    if d.dot(r.camera.forward)<0.14 { return null }
+    return r.screen(r.camera.eye.add(d.scale(1000.0)))
+}
+
+fn sky(r: *render.Renderer, t: f64) {
+    let p = &r.canvas
+    let h = p.height
+    let w = p.width
+    let c = r.camera
+    let horizon = (h as f64*(0.5+c.forward.y*c.focal/c.vertical.y)) as i32
+    let source = skyPoint(r,0.39,0.145+0.045*t)
+    let sun: i32 = if source != null { source.x as i32 } else { -100000 }
+    let radius = h/9
+    let cy: i32 = if source != null { source.y as i32 } else { 0 }
+    let zenith = blend(0x5e488e,0x10163d,t)
+    let middle = blend(0xf58287,0x383774,t)
+    let edge = blend(0xffdc8e,0xcc628d,t)
+    let shallow = blend(0xffb682,0x9a5092,t)
+    let deep = blend(0x176287,0x16466e,t)
+    loop i in 0..(h as i64) {
+        let y = i as i32
+        let f = y as f64/horizon as f64
+        let b = (y-horizon) as f64/(h-horizon) as f64
+        var color = blend(zenith,middle,f*1.86)
+        if f>0.54 { color = blend(middle,edge,(f-0.54)*2.17) }
+        if b>=0.0 { color = blend(shallow,deep,math.sqrt(b)*1.75) }
+        if b>0.32 { color = blend(deep,0x0d2344,(b-0.32)*1.6) }
+        p.fill_rect(0,y,w,y+1,color)
+    }
+    if source!=null {
+        disc(p,sun,cy,radius*14/10,blend(0xef8387,0x313672,t),edge,horizon)
+        disc(p,sun,cy,radius*12/10,blend(0xffa478,0x51568a,t),edge,horizon)
+        disc(p,sun,cy,radius,0xfffede,blend(0xffdb72,0x9eeafd,t),horizon)
+    }
+    loop k in 0..305 {
+        let point = skyPoint(r,noise(k*7)*math.TAU,0.08+noise(k*13)*0.53)
+        if point==null { continue }
+        let x = point.x as i32
+        let y = point.y as i32
+        let size: i32 = if k%11==0 { 2 } else { 0 }
+        if y<cy-radius || x<sun-radius || x>sun+radius {
+            p.fill_rect(x-size,y,x+size+1,y+1,0xffebce)
+            p.fill_rect(x,y-size,x+1,y+size+1,0xffebce)
+        }
+    }
+    // Long broken banks of cloud with narrow sunlit undersides.
+    loop i in 0..64 {
+        let point = skyPoint(r,noise(i+91)*math.TAU,0.045+noise(i+161)*0.42)
+        if point==null { continue }
+        let x = point.x as i32
+        let y = point.y as i32
+        let length = 18+(noise(i+201)*95.0) as i32
+        let ink = blend(0xffaf8a,0x554884,t)
+        p.fill_rect(x-length,y,x+length/2,y+2,ink)
+        p.fill_rect(x-length/2,y-3,x+length/3,y,ink)
+        p.fill_rect(x-length/3,y-6,x,y-3,ink)
+        p.fill_rect(x-length/4,y+2,x+length,y+3,blend(0xffe397,0xb4659e,t))
+    }
+    // Water detail lives on the sea plane. Use world cell IDs for stable
+    // placement as the chase camera translates or swings behind the finish.
+    let cx = math.floor(c.eye.x/5.0) as i64
+    let cz = math.floor(c.eye.z/5.0) as i64
+    let toward = v.vec3(math.sin(0.39),0.0,math.cos(0.39))
+    loop row in 0..49 {
+        loop col in 0..49 {
+            let ix = cx+col-24
+            let iz = cz+row-24
+            let id = ix*113+iz*631+900000
+            let pos = v.vec3((ix as f64+noise(id))*5.0,0.0,(iz as f64+noise(id+3))*5.0)
+            let d = pos.sub(c.eye)
+            if d.dot(c.forward)<1.0 || d.dot(d)>13225.0 { continue }
+            let q = r.screen(pos)
+            if q==null || q.x< -60.0 || q.x>w as f64+60.0 || q.y<horizon as f64 || q.y>h as f64 { continue }
+            let x = q.x as i32
+            let y = q.y as i32
+            let a = math.sqrt(math.max_f64(0.0,(q.y-horizon as f64)/math.max_f64(1.0,(h-horizon) as f64)))
+            let len = 1+(a*noise(id+12)*55.0) as i32
+            var ink = blend(blend(0xffdbc0,0xc99cde,t),0x3987a0,a*1.6)
+            let facing = v.vec3(d.x,0.0,d.z).normalize().dot(toward)
+            if facing>0.996-0.042*a*a {
+                ink = blend(blend(0xfff9ac,0x93defe,t),deep,a*a)
+            }
+            p.fill_rect(x-len/2,y,x+len/2+1,y+1+len/22,ink)
+        }
+    }
+}
+
+// A tapered four-sided column. The near face and the two flanks pick
+// up different amounts of skylight. Used for architecture and trees.
+up fn column(r: *render.Renderer, p: v.Vec3, h: f64, w: f64, top: f64, ink: u32, side: u32, roof: u32) {
+    let a = p.add(v.vec3(-w,0.0,-w))
+    let b = p.add(v.vec3(w,0.0,-w))
+    let c = p.add(v.vec3(w,0.0,w))
+    let d = p.add(v.vec3(-w,0.0,w))
+    let e = p.add(v.vec3(-top,h,-top))
+    let f = p.add(v.vec3(top,h,-top))
+    let g = p.add(v.vec3(top,h,top))
+    let j = p.add(v.vec3(-top,h,top))
+    r.quad(a,b,f,e,ink)
+    r.quad(b,c,g,f,side)
+    r.quad(c,d,j,g,ink)
+    r.quad(d,a,e,j,side)
+    if top>0.0 { r.quad(e,f,g,j,roof) }
+}
+
+fn up_at(p: v.Vec3, dy: f64) -> v.Vec3 { return v.vec3(p.x,p.y+dy,p.z) }
+
+up fn pine(r: *render.Renderer, p: v.Vec3, h: f64, tint: u32, fog: f64) {
+    let a = blend(0x102540,tint,fog)
+    let b = blend(0x275270,tint,fog)
+    column(r,p,h*0.79,h*0.21,0.0,a,b,b)
+    if fog<0.48 { column(r,up_at(p,h*0.36),h*0.64,h*0.145,0.0,a,b,b) }
+}
+
+up fn lighthouse(r: *render.Renderer, p: v.Vec3, tint: u32, fog: f64) {
+    let red = blend(0xe34248,tint,fog)
+    let shade = blend(0x802743,tint,fog)
+    let light = blend(0xffefd1,tint,fog)
+    let gray = blend(0xad8291,tint,fog)
+    let dark = blend(0x251d39,tint,fog)
+    column(r,p,6.0,2.8,2.3,gray,light,light)
+    column(r,up_at(p,6.0),3.5,2.3,2.0,shade,red,red)
+    column(r,up_at(p,9.5),5.5,2.0,1.5,gray,light,light)
+    column(r,up_at(p,15.0),0.7,2.6,2.6,dark,dark,red)
+    column(r,up_at(p,15.7),2.6,1.45,1.45,0xfff4b0,0xffdf6b,light)
+    column(r,up_at(p,18.3),1.9,2.15,0.0,red,shade,red)
+    loop i in 0..3 {
+        let y = 2.0+i as f64*4.6
+        let z = -2.9+y*0.086
+        let a = p.add(v.vec3(-0.32,y,z))
+        let b = p.add(v.vec3(0.32,y,z))
+        r.quad(a,b,up_at(b,1.3),up_at(a,1.3),dark)
+    }
+}
+
+up fn turbine(r: *render.Renderer, p: v.Vec3, t: f64, tint: u32, fog: f64) {
+    let shell = blend(0xffecd9,tint,fog)
+    let side = blend(0x9782a8,tint,fog)
+    column(r,p,30.0,1.2,0.48,side,shell,shell)
+    let hub = p.add(v.vec3(0.0,30.0,-1.6))
+    column(r,up_at(hub,-1.0),2.0,1.1,1.1,0xff765e,side,shell)
+    loop i in 0..3 {
+        let a = i as f64*math.TAU/3.0+t*0.79+p.z
+        let u = v.vec3(math.cos(a),math.sin(a),0.0)
+        let w = v.vec3(-u.y,u.x,0.0)
+        let b = hub.add(u.scale(4.2)).add(w.scale(1.5))
+        let tip = hub.add(u.scale(15.0)).add(w.scale(0.45))
+        r.triangle(hub,b,tip,shell)
+        r.triangle(hub,tip,hub.add(u.scale(5.0)).sub(w.scale(0.62)),side)
+    }
+}
+
+fn tower(r: *render.Renderer, p: v.Vec3, seed: i64, tint: u32, fog: f64) {
+    let h = 13.0+noise(seed+6)*60.0
+    let w = 3.5+noise(seed)*3.0
+    let a = blend(0x18193c,tint,fog)
+    let b = blend(0x313664,tint,fog)
+    let light = blend(if seed%2==0 { 0x57f7ff as u32 } else { 0xff7993 as u32 },tint,fog*0.7)
+    column(r,p,h,w,w,a,b,light)
+    column(r,up_at(p,h),3.0,w*0.68,w*0.68,b,a,light)
+    column(r,up_at(p,h+3.0),6.0,0.2,0.06,light,b,light)
+    let x = if p.x>0.0 { -w-0.07 } else { w+0.07 }
+    let corner = p.add(v.vec3(x,0.0,-w-0.07))
+    let far = corner.add(v.vec3(0.0,0.0,w*1.83))
+    let near = corner.sub(v.vec3(x*1.84,0.0,0.0))
+    let strip = corner.sub(v.vec3(x*0.13,0.0,0.0))
+    r.quad(corner,strip,up_at(strip,h),up_at(corner,h),light)
+    loop i in 1..((h/3.0) as i64) {
+        let y = i as f64*3.0
+        let ink = blend(b,light,noise(seed+i))
+        r.quad(up_at(corner,y),up_at(far,y),up_at(far,y+0.58),up_at(corner,y+0.58),ink)
+        if i%3==0 {
+            r.quad(up_at(corner,y),up_at(near,y),up_at(near,y+0.45),up_at(corner,y+0.45),light)
+        }
+    }
+}
+
+up fn bridge(r: *render.Renderer, z: f64, tint: u32, fog: f64) {
+    let dark = blend(0x322345,tint,fog)
+    let beam = blend(0xdb4545,tint,fog)
+    let center = v.vec3(flight.channel(z),0.0,z)
+    loop k in 0..2 {
+        let d = if k==0 { -1.0 } else { 1.0 }
+        let p = center.add(v.vec3(d*23.0,0.0,0.0))
+        column(r,p,43.0,2.5,1.1,beam,dark,beam)
+        column(r,up_at(p,43.0),1.5,0.6,0.6,0xfff489,beam,beam)
+        loop j in 0..10 {
+            let head = up_at(p,42.0-j as f64*1.42)
+            let foot = center.add(v.vec3(d*(1.0+j as f64*1.95),25.0,0.0))
+            r.quad(foot,head,up_at(head,0.38),up_at(foot,0.38),beam)
+            let other = foot.add(v.vec3(d*46.0,0.0,0.0))
+            r.quad(other,head,up_at(head,0.38),up_at(other,0.38),beam)
+        }
+    }
+    let a = center.add(v.vec3(-95.0,23.0,-2.8))
+    let b = center.add(v.vec3(95.0,23.0,-2.8))
+    let dz = v.vec3(0.0,0.0,5.6)
+    r.quad(a,b,b.add(dz),a.add(dz),dark)
+    r.quad(a,b,up_at(b,2.5),up_at(a,2.5),beam)
+    r.quad(a,b,up_at(b,0.28),up_at(a,0.28),0xffd783)
+}
+
+fn cliff(i: i64, d: f64, row: i64) -> v.Vec3 {
+    let z = i as f64*12.0
+    let seed = 17*i+(d*91.0) as i64
+    let w = 19.0+noise(seed)*6.0
+    let x = flight.channel(z)+w*d
+    let h = 1.3+noise(seed+1)*7.0
+    if row==0 { return v.vec3(x,0.0,z) }
+    if row==1 { return v.vec3(x+d*1.2,0.5,z) }
+    if row==2 { return v.vec3(x+d*3.5,h,z) }
+    if row==3 { return v.vec3(x+d*17.0,h+2.0+5.0*noise(seed+2),z) }
+    return v.vec3(x+d*46.0,10.0+29.0*noise(seed+3),z)
+}
+
+up fn draw(r: *render.Renderer, at: v.Vec3, seconds: f64) {
+    let t = night(at.z)
+    sky(r,t)
+    if at.z>flight.distance(flight.TOTAL)-255.0 { festival.finish(r) }
+    let tint = blend(0xffbf98,0x975f98,t)
+    let first = math.floor(r.camera.eye.z/12.0) as i64
+    let start = if at.z>=flight.distance(flight.TOTAL) { first-24 } else { first-1 }
+    let lo = [0x4ebbbb as u32,0x182442,0xb65155,0x422b58]
+    let hi = [0xffedbe as u32,0x734367,0xffb649,0xb1586d]
+    loop k in 0..2 {
+        let d = if k==0 { -1.0 } else { 1.0 }
+        loop i in start..(first+25) {
+            let seed = i*71+k*29
+            let z = i as f64*12.0
+            let city = z>=1824.0 && z<2688.0
+            let fog = math.min_f64(1.0,math.abs_f64(z-r.camera.eye.z)/293.0)
+            if !city && k==0 && i%13==4 {
+                festival.flock(r,z,seconds,blend(0x281f3c,tint,fog))
+            }
+            if i%5==2 && fog<0.54 {
+                let flag: u32 = if city { 0x49eeee } else { 0xff4b27 }
+                festival.buoy(r,v.vec3(flight.channel(z)+17.85*d,0.0,z),seconds,blend(flag,tint,fog))
+            }
+            if z>2688.0 && (i+4*k)%9==0 {
+                let balloon = v.vec3(flight.channel(z)+d*(11.0+noise(seed)*22.0),24.0+noise(seed+1)*14.0+math.sin(z+seconds),z)
+                let cloth: u32 = if seed%2==0 { 0xeb3951 } else { 0x169d97 }
+                festival.balloon(r,balloon,blend(cloth,tint,fog),blend(0xffe698,tint,fog),blend(0x712448,tint,fog))
+            }
+            // Short glints on the water in the colour of the harbour signs.
+            if city && fog<0.56 {
+                let neon: u32 = if seed%2==0 { 0x48b3d5 } else { 0xb45386 }
+                loop j in 0..8 {
+                    let x = flight.channel(z)+d*(10.0+noise(seed+11*j)*9.0)
+                    let p = v.vec3(x,0.0,z+j as f64*1.46)
+                    let w = 0.6+noise(seed+j)*3.0
+                    r.triangle(p,p.add(v.vec3(-d*w,0.0,0.0)),p.add(v.vec3(0.0,0.0,0.62)),blend(neon,0x213a60,noise(seed-j)))
+                }
+            }
+            let a = cliff(i,d,2)
+            let b = cliff(i+1,d,2)
+            loop row in 0..4 {
+                let u = cliff(i,d,row)
+                let w = cliff(i+1,d,row)
+                let m = cliff(i+1,d,row+1)
+                let n = cliff(i,d,row+1)
+                let base = blend(lo[row],0x151634,t*0.65)
+                let light = blend(hi[row],0x453870,t*0.88)
+                r.triangle(u,w,m,blend(blend(base,light,noise(seed+row)*0.78),tint,fog))
+                r.triangle(u,m,n,blend(blend(base,light,noise(seed+row+5)),tint,fog))
+            }
+            let p = a.add(v.vec3(3.0*d,-1.5,0.0))
+            if city {
+                tower(r,p.add(v.vec3(12.0*d,0.0,4.0)),seed,tint,fog)
+                if i%3!=0 { tower(r,p,seed+123,tint,fog) }
+            } else {
+                if z>=768.0 && z<1824.0 && (i+k*3)%6==0 {
+                    turbine(r,p,seconds,tint,fog)
+                } else if (i+14*k)%31==3 {
+                    lighthouse(r,p,tint,fog)
+                }
+                if fog<0.76 {
+                    loop j in 0..4 {
+                        let foot = a.lerp(b,j as f64*0.25)
+                        pine(r,foot,1.7+noise(seed+j)*6.3,tint,fog)
+                    }
+                }
+            }
+            if k==0 && flight.bridge(z) { bridge(r,z,tint,fog) }
+        }
+    }
+}

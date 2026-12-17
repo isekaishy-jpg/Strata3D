@@ -1,0 +1,40 @@
+//! Moving gameplay with HUD. Offscreen wall time includes synchronous readback.
+use kit.strata3d.render.render
+use std.time
+use std.fmt
+use tide_art
+use tide_scene
+use tide_world
+use tide_hud
+use kit.math.linalg as v
+use kit.strata3d.play.intent
+
+up fn main() -> i64 {
+    var r=render.Renderer { samples:4 }
+    defer r.destroy()
+    if !r.resize(1920,1080) || !r.select(render.Backend.Vulkan) { return 1 }
+    let g=r.gpu
+    if g==null || g.profile.period_ns<=0.0 { return 2 }
+    g.profile.enabled=true
+    var s=tide_world.start()
+    defer s.destroy()
+    var a=tide_art.create()
+    defer a.destroy()
+    var hud=tide_hud.Hud {}
+    defer hud.free()
+    loop n in 0..132 {
+        let before=g.profile.samples
+        let start=time.now_ns()
+        loop i in 0..2 { s.tick(intent.Intent {world:true,wish:v.vec3(0.0,0.0,1.0)},false) }
+        if !tide_scene.stage(&a,&s,&r) || !tide_hud.draw(&hud,&a.book,&r,&s,false) { return 4 }
+        r.finish()
+        let us=(time.now_ns()-start)/1000
+        if r.failed_gpu || g.profile.samples!=before+1 { return 3 }
+        let p=&g.profile
+        if n>=12 {
+            fmt.println("FRAME {} {} {} {} {}",p.lights_us+p.incident_us+p.forward_us+p.display_us,us,
+                p.record_us,p.upload_bytes,p.resident_bytes)
+        }
+    }
+    return 0
+}

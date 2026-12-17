@@ -1,0 +1,34 @@
+mesh.vert SPIR-V grew from 442 to 546 instructions
+mesh.frag SPIR-V grew from 10668 to 13930 instructions
+compose.frag SPIR-V grew from 317 to 493 instructions
+motion.vert SPIR-V grew from 302 to 393 instructions
+sky.frag SPIR-V grew from 493 to 923 instructions
+ocean.frag SPIR-V grew from 2070 to 3627 instructions
+coast.frag SPIR-V grew from 3789 to 4748 instructions
+bilateral.frag SPIR-V grew from 576 to 714 instructions
+adaptive.frag SPIR-V grew from 10693 to 13955 instructions
+stack.frag SPIR-V grew from 10150 to 13311 instructions
+compact.vert SPIR-V grew from 360 to 464 instructions
+lit.frag SPIR-V grew from 1514 to 2360 instructions
+opaque.frag SPIR-V grew from 10654 to 13916 instructions
+standard.frag SPIR-V grew from 2526 to 3494 instructions
+coated.frag SPIR-V grew from 4409 to 5733 instructions
+advanced.frag SPIR-V grew from 5104 to 6427 instructions
+study Queued frame p99 increased from 6905 to 18007 us
+compute CPU record p50 increased from 124 to 147 us
+compute CPU record p95 increased from 169 to 281 us
+compute CPU record p99 increased from 214 to 383 us
+texture4 CPU record p95 increased from 174 to 277 us
+texture4 CPU record p99 increased from 214 to 511 us
+texture4 Queued frame p99 increased from 6759 to 8563 us
+instances-edit CPU record p50 increased from 273 to 382 us
+instances-edit CPU record p95 increased from 396 to 617 us
+instances-edit CPU record p99 increased from 422 to 776 us
+instances-edit Draw preparation p50 increased from 158 to 255 us
+instances-edit Draw preparation p95 increased from 274 to 423 us
+instances-edit Draw preparation p99 increased from 314 to 919 us
+instances-edit Queued frame p95 increased from 2253 to 2773 us
+instances-edit Queued frame p99 increased from 2608 to 4337 us
+panel Queued frame p95 increased from 7763 to 10390 us
+panel Queued frame p99 increased from 7959 to 28991 us
+lights-away CPU record p99 increased from 219 to 518 us

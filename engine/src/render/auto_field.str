@@ -1,0 +1,272 @@
+//! Automatic irradiance field (F2 stage B). When enabled and the app binds no field of its own,
+//! the renderer keeps camera-following probe cascades filled from the frame's own opaque draws:
+//! each draw's cluster-tree leaf boxes (or the instance bounds for small meshes) become the CPU
+//! tracer's coarse scene. Probes are traced in batches by one background job on a private worker;
+//! the frame thread only selects cells, publishes finished batches and rebuilds the box scene
+//! between batches (the tracer is not thread-safe, so exactly one job reads it at a time).
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.core.material
+use kit.strata3d.core.irradiance as ir
+use kit.strata3d.assets.volume as vol
+use kit.strata3d.assets.transport as tr
+use kit.jobs.pool as jobs
+use kit.math.linalg as v
+use std.math as m
+use std.mem
+
+// The field owner used for engine-filled probes. Apps that bind their own field use another.
+up let OWNER:u64=0x6175746f6669656c
+let BATCH:i64=8
+type Task={level:i64=0,cell:i64= -1,epoch:u64=0,stamp:u64=0,center:v.Vec3=v.Vec3 {},pitch:f64=1.0,probe:ir.Probe=ir.Probe {}}
+// Fields the worker reads (scene, tasks, count, side, tick) change only while no batch is in flight.
+type State={
+    near:vol.Volume,outer:vol.Volume,scene:tr.Scene,pool:*jobs.Pool,group:jobs.WaitGroup=jobs.WaitGroup {},
+    tasks:[8]Task=[Task {};8],count:i64=0,side:i64=8,tick:i64=0,busy:bool=false,
+    sky:v.Vec3=v.Vec3 {},sun:tr.Sun=tr.Sun {},lit:bool=false,cursor:i64=0,
+    // Boxes were collected since the last batch: the worker builds the BVH before tracing.
+    stale:bool=false,
+}
+up type Auto={
+    enabled:bool=false,state:?*State=null,tick:i64=0,built:i64= -1000,
+    // Probes per batch, rays per probe face, frames between scene rebuilds, frames before a
+    // traced probe is refreshed.
+    quota:i64=8,side:i64=8,rebuild:i64=30,age:i64=900,
+    near_pitch:f64=1.0,outer_pitch:f64=4.0,
+    boxes:i64=0,traced:i64=0,batches:i64=0,dropped:i64=0,
+    // GPU path (stage C): where the voxel scene was last built and when.
+    voxel_at:v.Vec3=v.Vec3 {},voxel_tick:i64= -1000000,voxel_move:f64=2.0,voxel_age:i64=120,
+}
+fn State.finished(st:*State) -> bool {
+    st.group.mu.lock()
+    let left=st.group.count
+    st.group.mu.unlock()
+    return left<=0
+}
+up fn Auto.destroy(a:*Auto) {
+    let st=a.state
+    if st==null {return}
+    if st.busy {st.group.wait()}
+    st.pool.destroy()
+    st.near.destroy();st.outer.destroy();st.scene.destroy()
+    mem.free_array[State](&mem.heap,st,1);a.state=null
+}
+fn Auto.start(a:*Auto,eye:v.Vec3) -> *State {
+    let near=vol.Grid {origin:eye,pitch:a.near_pitch,nx:16,ny:8,nz:16}
+    let outer=vol.Grid {origin:eye,pitch:a.outer_pitch,nx:16,ny:8,nz:16}
+    let st=mem.alloc_array[State](&mem.heap,1)
+    st.*=State {near:vol.Volume.new(near),outer:vol.Volume.new(outer),scene:tr.Scene.new(),pool:jobs.Pool.new(&mem.heap,1)}
+    a.state=st
+    return st
+}
+// Worker: trace every task of the batch in order. Reads only the scene and the task list.
+fn trace(arg:*u8) {
+    let st=arg as *State
+    if st.stale {st.scene.build();st.stale=false}
+    loop k in 0..st.count {
+        let t=&st.tasks[k]
+        let point=st.scene.place(t.center,t.pitch)
+        if point==null {t.probe=ir.Probe {position:ir.row(t.center,-1.0)};continue}
+        var f=st.scene.integrate(point,st.side,false)
+        t.probe=f.resolve(point,st.tick,point.sub(t.center).length())
+    }
+}
+fn absolute(r:[4]f32) -> v.Vec3 {
+    return v.vec3(m.abs_f64(r[0] as f64),m.abs_f64(r[1] as f64),m.abs_f64(r[2] as f64))
+}
+fn axis(r:[4]f32) -> v.Vec3 {return v.vec3(r[0] as f64,r[1] as f64,r[2] as f64)}
+// World bounds of a local box under an instance's rows.
+fn add_box(s:*tr.Scene,item:*material.Instance,lo:v.Vec3,hi:v.Vec3,paint:tr.Paint,smallest:f64) -> bool {
+    let center=lo.add(hi).scale(0.5);let r=hi.sub(lo).scale(0.5)
+    let p=v.vec3(axis(item.x).dot(center)+item.x[3] as f64,axis(item.y).dot(center)+item.y[3] as f64,
+        axis(item.z).dot(center)+item.z[3] as f64)
+    let half=v.vec3(absolute(item.x).dot(r),absolute(item.y).dot(r),absolute(item.z).dot(r))
+    if m.max_f64(half.x,m.max_f64(half.y,half.z))<smallest {return false}
+    // The tracer rejects empty boxes. A flat leaf (a floor) keeps a thin slab.
+    let thin=0.01
+    return s.add(p,v.vec3(m.max_f64(half.x,thin),m.max_f64(half.y,thin),m.max_f64(half.z,thin)),paint)>=0
+}
+fn paint(item:*material.Instance) -> tr.Paint {
+    let s=item.surface
+    let k=(s.base_weight*(1.0-s.base_metalness)) as f64
+    return tr.Paint {albedo:v.vec3(s.base_color[0] as f64*k,s.base_color[1] as f64*k,s.base_color[2] as f64*k)}
+}
+fn Auto.collect(a:*Auto,st:*State,g:*vulkan.Gpu,eye:v.Vec3) {
+    let s=&st.scene
+    s.boxes.len=0
+    let reach=a.outer_pitch*10.0
+    let smallest=a.near_pitch*0.1
+    loop i in 0..g.draws.len {
+        let draw=g.draws.ptr[i]
+        // Sky and ocean are environment, not geometry.
+        if draw.specialist==0 || draw.specialist==1 || draw.id<0 || draw.id>=g.meshes.len {continue}
+        let mesh=&g.meshes.ptr[draw.id]
+        let tree=mesh.spans
+        loop j in 0..draw.count as i64 {
+            let k=draw.first as i64+j
+            if k>=g.instances.len {break}
+            let item=&g.instances.ptr[k]
+            let colour=paint(item)
+            let offset=v.vec3(item.x[3] as f64,item.y[3] as f64,item.z[3] as f64)
+            let extent=v.vec3(absolute(item.x).dot(mesh.extent),absolute(item.y).dot(mesh.extent),absolute(item.z).dot(mesh.extent))
+            let centre=v.vec3(axis(item.x).dot(mesh.center),axis(item.y).dot(mesh.center),axis(item.z).dot(mesh.center)).add(offset)
+            let d=centre.sub(eye)
+            if m.abs_f64(d.x)>reach+extent.x || m.abs_f64(d.y)>reach+extent.y || m.abs_f64(d.z)>reach+extent.z {continue}
+            if tree!=null {
+                loop n in 0..tree.nodes.len {
+                    let node=&tree.nodes.ptr[n]
+                    if node.children==0 {_=add_box(s,item,node.lo,node.hi,colour,smallest)}
+                }
+            } else {
+                _=add_box(s,item,mesh.center.sub(mesh.extent),mesh.center.add(mesh.extent),colour,smallest)
+            }
+        }
+    }
+    a.boxes=s.boxes.len
+    st.stale=s.boxes.len>0
+}
+fn sky(g:*vulkan.Gpu) -> v.Vec3 {
+    // Mean sky irradiance over pi: the outdoor SH's constant term when present (stage A), else
+    // the studio rig's diffuse level, both scaled by the scene's ambient.
+    let k=g.scene.ambient as f64
+    if g.climate[152][3]>0.0 {
+        let c=g.climate[152]
+        return v.vec3(c[0] as f64*0.282095*k,c[1] as f64*0.282095*k,c[2] as f64*0.282095*k)
+    }
+    return v.vec3(0.105*k,0.105*k,0.105*k)
+}
+// Volume.next with this batch's earlier picks excluded.
+fn pick(a:*vol.Volume,eye:v.Vec3,tick:i64,age:i64,st:*State,level:i64) -> i64 {
+    var best= -1;var score= -1e30
+    loop i in 0..a.cells.len {
+        let c=&a.cells.ptr[i]
+        if c.dirty==0 && (age<1 || tick-c.updated<age) {continue}
+        var taken=false
+        loop k in 0..st.count {if st.tasks[k].level==level && st.tasks[k].cell==i {taken=true}}
+        if taken {continue}
+        let dist=a.grid.point(i).sub(eye).length()/a.grid.pitch
+        let elapsed=m.max_f64(0.0,(tick-c.updated) as f64)
+        let urgency=if c.dirty>0 {m.min_f64(elapsed,120.0)*0.001} else {m.min_f64(elapsed,400.0)*0.5}
+        let value=c.dirty as f64*512.0+urgency-dist
+        if value>score {score=value;best=i}
+    }
+    return best
+}
+fn Auto.publish(a:*Auto,st:*State) {
+    loop k in 0..st.count {
+        let t=&st.tasks[k]
+        let level=if t.level==0 {&st.near} else {&st.outer}
+        if t.epoch==level.epoch && t.cell<level.cells.len && level.cells.ptr[t.cell].stamp==t.stamp {
+            level.publish(t.cell,&t.probe,a.tick,0.8);a.traced+=1
+        } else {a.dropped+=1}
+    }
+    st.count=0;st.busy=false
+}
+fn Auto.light(a:*Auto,st:*State,g:*vulkan.Gpu) {
+    var sun=tr.Sun {}
+    if g.scene.distant>0 {
+        let l=g.scene.lights[0]
+        sun=tr.Sun {dir:v.vec3(l.source[0] as f64,l.source[1] as f64,l.source[2] as f64).normalize(),
+            energy:v.vec3(l.rgb[0] as f64,l.rgb[1] as f64,l.rgb[2] as f64)}
+    }
+    let blue=sky(g)
+    // Same relight thresholds as Cascades.follow.
+    if !st.lit || st.sun.dir.dot(sun.dir)<0.985 || st.sun.energy.sub(sun.energy).length()>0.2 || st.sky.sub(blue).length()>0.06 {
+        if st.lit {st.near.relight();st.outer.relight()}
+        st.sun=sun;st.sky=blue;st.lit=true
+    }
+    st.scene.sun=st.sun;st.scene.sky=st.sky
+}
+fn Auto.submit(a:*Auto,st:*State,eye:v.Vec3) {
+    st.count=0;st.side=a.side;st.tick=a.tick
+    let quota=m.min_i64(m.max_i64(a.quota,1),BATCH)
+    loop st.count<quota {
+        // Every fourth pick tries the outer level first so it is never starved.
+        let first=if st.cursor==3 {1} else {0}
+        var level=first
+        var cell=pick(if first==0 {&st.near} else {&st.outer},eye,a.tick,a.age,st,first)
+        if cell<0 {level=1-first;cell=pick(if level==0 {&st.near} else {&st.outer},eye,a.tick,a.age,st,level)}
+        if cell<0 {break}
+        let volume=if level==0 {&st.near} else {&st.outer}
+        st.tasks[st.count]=Task {level:level,cell:cell,epoch:volume.epoch,stamp:volume.cells.ptr[cell].stamp,
+            center:volume.grid.point(cell),pitch:volume.grid.pitch}
+        st.count+=1;st.cursor=(st.cursor+1)%4
+    }
+    if st.count==0 {return}
+    st.busy=true;a.batches+=1
+    st.group.add(1)
+    st.pool.submit(trace,st as *u8,&st.group)
+}
+// Where the device can (fragment image stores, the voxel and trace pipelines), probes are traced
+// on the GPU through a voxel scene of the frame's own casters instead of the CPU box tracer. The
+// CPU cascades still place the two levels and scroll with the camera; the voxels are rebuilt when
+// the camera has moved `voxel_move` metres from their centre or after `voxel_age` frames.
+fn gpu_ready(g:*vulkan.Gpu) -> bool {return g.voxel_capable && g.voxel_pipeline!=null && g.trace_pipeline!=null}
+fn Auto.gpu_step(a:*Auto,st:*State,g:*vulkan.Gpu,eye:v.Vec3,full:bool) -> bool {
+    g.trace_field=true
+    a.light(st,g)
+    if full || eye.sub(a.voxel_at).length()>a.voxel_move || a.tick-a.voxel_tick>=a.voxel_age {
+        g.voxel_wanted=true;g.voxel_centre=eye;g.voxel_want_pitch=0.5
+        a.voxel_at=eye;a.voxel_tick=a.tick
+    }
+    if full {g.trace_full=true}
+    return g.field.bind_volume(OWNER,&st.near,&st.outer,st.sky,a.tick,1.0)
+}
+// Offline and test helper: fill every probe the current frame's geometry needs, waiting for the
+// worker. Call after the frame's draws are submitted. Never call it per frame in a game loop.
+up fn Auto.settle(a:*Auto,g:*vulkan.Gpu,eye:v.Vec3) -> bool {
+    if !a.enabled || g.live.recording {return false}
+    if g.field.enabled && g.field.owner!=OWNER {return false}
+    let held=a.state
+    let st=if held!=null {held} else {a.start(eye)}
+    if st.busy {st.group.wait();a.publish(st)}
+    a.tick+=1
+    st.near.scroll(eye);st.outer.scroll(eye)
+    // GPU path: the next recorded frame rebuilds the voxels and traces every probe before shading.
+    if gpu_ready(g) {return a.gpu_step(st,g,eye,true)}
+    a.collect(st,g,eye);a.built=a.tick
+    a.light(st,g)
+    if st.scene.boxes.len==0 {return false}
+    // Every probe of both levels, a batch at a time; the cap bounds failure.
+    loop i in 0..(st.near.cells.len+st.outer.cells.len)/BATCH+2 {
+        a.submit(st,eye)
+        if !st.busy {break}
+        st.group.wait();a.publish(st)
+    }
+    if a.traced==0 {return false}
+    return g.field.bind_volume(OWNER,&st.near,&st.outer,st.sky,a.tick,1.0)
+}
+// Called once per frame before submission. Never waits for the worker.
+up fn Auto.step(a:*Auto,g:*vulkan.Gpu,eye:v.Vec3) -> bool {
+    if !a.enabled || g.live.recording {return false}
+    if g.field.enabled && g.field.owner!=OWNER {return false}
+    let held=a.state
+    let st=if held!=null {held} else {a.start(eye)}
+    a.tick+=1
+    st.near.scroll(eye);st.outer.scroll(eye)
+    if gpu_ready(g) {return a.gpu_step(st,g,eye,false)}
+    if st.busy && st.finished() {a.publish(st)}
+    if !st.busy {
+        if a.tick-a.built>=a.rebuild {a.collect(st,g,eye);a.built=a.tick}
+        a.light(st,g)
+        if st.scene.boxes.len>0 {a.submit(st,eye)}
+    }
+    if a.traced==0 {return false}
+    return g.field.bind_volume(OWNER,&st.near,&st.outer,st.sky,a.tick,1.0)
+}
+
+test "instance rows move, rotate and size coarse boxes" {
+    var s=tr.Scene.new();defer s.destroy()
+    // A quarter turn about Y, then moved to (10,0,0): local +X maps to world -Z.
+    var item=material.Instance {x:[0.0,0.0,1.0,10.0],y:[0.0,1.0,0.0,0.0],z:[-1.0,0.0,0.0,0.0]}
+    assert(add_box(&s,&item,v.vec3(0.0,0.0,-0.5),v.vec3(4.0,1.0,0.5),tr.Paint {},0.1))
+    let b=s.boxes.ptr[0]
+    assert(m.abs_f64(b.center.x-10.0)<1e-9 && m.abs_f64(b.center.z+2.0)<1e-9 && m.abs_f64(b.center.y-0.5)<1e-9)
+    assert(m.abs_f64(b.half.x-0.5)<1e-9 && m.abs_f64(b.half.z-2.0)<1e-9)
+    // Smaller than the threshold in every direction: skipped. A flat leaf keeps a thin slab.
+    assert(!add_box(&s,&item,v.Vec3 {},v.vec3(0.05,0.05,0.05),tr.Paint {},0.1))
+    assert(add_box(&s,&item,v.vec3(-1.0,0.0,-1.0),v.vec3(1.0,0.0,1.0),tr.Paint {},0.1))
+    assert(s.boxes.ptr[1].half.y>0.0)
+    var metal=material.Instance {}
+    metal.surface.base_metalness=1.0
+    assert(paint(&metal).albedo.length()==0.0)
+}

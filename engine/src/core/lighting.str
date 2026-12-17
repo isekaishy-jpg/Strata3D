@@ -1,13 +1,17 @@
 // Linear RGB, world-space positions. Directions point toward a distant light
 // or out of a spot emitter. Layout matches the std430 block in lights.glsl.
 use kit.math.linalg as v
+use kit.strata3d.core.units
 
 up let MAX_LIGHTS: i64 = 128
 up let SLICES: u32 = 24
 up let INDIRECT: u32 = 1
 up let CLUSTERED: u32 = 2
 up let HEATMAP: u32 = 4
+up let BITMASK_AO: u32 = 8
+up let NO_GI: u32 = 16
 
+// Keep the 2.2 CPU packet layout available to existing producers.
 up type Light = {
     source: [4]f32 = [0.0;4], // direction or position, radius zero for distant lights
     rgb: [4]f32 = [0.0;4],    // intensity and inner cosine
@@ -27,11 +31,34 @@ up type Scene = {
     lights: [128]Light = [Light {};128],
 }
 
+// Current view packet. The fourth optics word counts rejected lights.
+up let RIG_CAPACITY:i64=256
+up type Emitter = {
+    source: [4]f32 = [0.0;4], // direction or position, radius zero for distant lights
+    rgb: [4]f32 = [0.0;4],    // intensity and inner cosine
+    cone: [4]f32 = [0.0,0.0,0.0,-1.0],
+    axis: [4]f32 = [0.0;4], // rectangle half Y, optional photometric slot
+}
+
+up type Rig = {
+    viewport: [4]u32 = [0;4],
+    count: u32 = 0,
+    distant: u32 = 0,
+    flags: u32 = 0,
+    tile: u32 = 16,
+    ambient: f32 = 1.0,
+    exposure: f32 = 1.0,
+    seconds: f32 = 0.0,
+    coast: f32 = 0.0, // 0 off, 1..2 coastal sky and turbine speed, above 2 adds voyage seconds
+    optics:[4]u32=[0;4], // per-view mask addresses and active features
+    lights: [256]Emitter = [Emitter {};256],
+}
+
 fn row(d: v.Vec3, w: f64) -> [4]f32 {
     return [d.x as f32,d.y as f32,d.z as f32,w as f32]
 }
 
-up fn Scene.clear(s: *Scene) {
+fn reset[T](s:*T) {
     s.count = 0
     s.distant = 0
     s.ambient = 1.0
@@ -40,8 +67,13 @@ up fn Scene.clear(s: *Scene) {
     s.exposure = 1.0
 }
 
-fn Scene.add(s: *Scene, light: Light) -> bool {
-    if s.count as i64 >= MAX_LIGHTS { return false }
+up fn Scene.clear(s:*Scene) {reset(s)}
+/// Manual exposure for a camera at `ev` (EV100, see core/units).
+up fn Scene.set_ev100(s:*Scene,ev:f64) {s.exposure=units.exposure(ev) as f32}
+up fn Rig.set_ev100(s:*Rig,ev:f64) {s.exposure=units.exposure(ev) as f32}
+up fn Rig.clear(s:*Rig) {reset(s);s.optics=[0;4]}
+fn insert[T,L](s:*T,light:L) -> bool {
+
     // Keep the directional prefix contiguous even with mixed submission order.
     if light.source[3] == 0.0 {
         if s.distant < s.count { s.lights[s.count] = s.lights[s.distant] }
@@ -49,6 +81,26 @@ fn Scene.add(s: *Scene, light: Light) -> bool {
         s.distant += 1
     } else { s.lights[s.count] = light }
     s.count += 1
+    return true
+}
+
+fn Scene.add(s:*Scene,light:Light) -> bool {
+    if s.count>=128 {return false}
+    return insert(s,light)
+}
+fn Rig.add(s:*Rig,light:Emitter) -> bool {
+    if s.count>=256 {s.optics[3]+=1;return false}
+    return insert(s,light)
+}
+up fn Rig.load(s:*Rig,old:*Scene) -> bool {
+    if old.count>128 || old.distant>old.count {return false}
+    s.clear()
+    s.ambient=old.ambient;s.seconds=old.seconds;s.coast=old.coast;s.exposure=old.exposure
+    s.count=old.count;s.distant=old.distant
+    loop i in 0..(old.count as i64) {
+        let src=old.lights[i]
+        s.lights[i]=Emitter {source:src.source,rgb:src.rgb,cone:src.cone}
+    }
     return true
 }
 
@@ -69,7 +121,62 @@ up fn Scene.spot(s: *Scene, position: v.Vec3, direction: v.Vec3, radius: f64,
         cone:row(direction.normalize(),outer_cos) })
 }
 
+up fn Rig.directional(s: *Rig, toward: v.Vec3, energy: v.Vec3) -> bool {
+    if toward.length() < 1e-8 { return false }
+    return s.add(Emitter { source:row(toward.normalize(),0.0), rgb:row(energy,0.0) })
+}
+
+up fn Rig.point(s: *Rig, position: v.Vec3, radius: f64, energy: v.Vec3) -> bool {
+    if radius <= 0.0 { return false }
+    return s.add(Emitter { source:row(position,radius), rgb:row(energy,0.0) })
+}
+
+up fn Rig.spot(s: *Rig, position: v.Vec3, direction: v.Vec3, radius: f64,
+                 energy: v.Vec3, inner_cos: f64, outer_cos: f64) -> bool {
+    if radius <= 0.0 || direction.length() < 1e-8 || outer_cos < 0.0 || inner_cos > 1.0 || inner_cos <= outer_cos { return false }
+    return s.add(Emitter { source:row(position,radius), rgb:row(energy,inner_cos),
+        cone:row(direction.normalize(),outer_cos) })
+}
+
+fn vfinite(p:v.Vec3) -> bool {return p.dot(p)<1e68}
+// One-sided rectangle. Cross(half_x,half_y) points out of the emitter.
+// Radiance is per steradian per square metre. Range fades at the centre.
+up fn Rig.rectangle(s:*Rig,center:v.Vec3,half_x:v.Vec3,half_y:v.Vec3,radius:f64,radiance:v.Vec3) -> bool {
+    let x=half_x.length();let y=half_y.length()
+    if !(x>1e-5 && y>1e-5 && radius>0.0 && x<1e10 && y<1e10 && radius<1e10) ||
+        !(vfinite(center) && vfinite(radiance) && radiance.x>=0.0 && radiance.y>=0.0 && radiance.z>=0.0) ||
+        half_x.dot(half_y)>1e-5*x*y || half_x.dot(half_y)< -1e-5*x*y {return false}
+    return s.add(Emitter {source:row(center,radius),rgb:row(radiance,0.0),cone:row(half_x,-2.0),axis:row(half_y,0.0)})
+}
+// A Type C point source uses unit-integral angular data. The optical
+// axis points towards the receiver. Local +Y is cross(axis,zero_azimuth).
+up fn Rig.photometric(s:*Rig,position:v.Vec3,direction:v.Vec3,zero_azimuth:v.Vec3,
+                        radius:f64,flux:v.Vec3,slot:i64) -> bool {
+    let normal=direction.normalize()
+    let x=zero_azimuth.sub(normal.scale(normal.dot(zero_azimuth)))
+    if !(direction.length()>1e-8 && x.length()>1e-8 && radius>0.0 && radius<1e10) ||
+        !vfinite(position) || !vfinite(flux) || flux.x<0.0 || flux.y<0.0 || flux.z<0.0 ||
+        !vfinite(direction) || !vfinite(zero_azimuth) || slot<0 || slot>=16 {return false}
+    return s.add(Emitter {source:row(position,radius),rgb:row(flux,0.0),
+        cone:row(normal,-1.0),axis:row(x.normalize(),(slot+1) as f64)})
+}
+
+up fn Rig.options(s:*Rig,multiple:bool) -> u32 {
+    var mode=if multiple {1 as u32} else {0 as u32}
+    loop i in (s.distant as i64)..(s.count as i64) {
+        if s.lights[i].cone[3]== -2.0 {mode=mode|2}
+        if s.lights[i].axis[3]>0.0 {mode=mode|4}
+    }
+    return mode
+}
+
 up fn Scene.studio(s: *Scene) {
+    s.clear()
+    s.directional(v.vec3(-0.55,0.88,-0.62),v.vec3(4.0,3.6,3.1))
+    s.directional(v.vec3(0.74,0.3,0.65),v.vec3(1.8,2.8,4.0))
+}
+
+up fn Rig.studio(s: *Rig) {
     s.clear()
     s.directional(v.vec3(-0.55,0.88,-0.62),v.vec3(4.0,3.6,3.1))
     s.directional(v.vec3(0.74,0.3,0.65),v.vec3(1.8,2.8,4.0))
@@ -77,13 +184,24 @@ up fn Scene.studio(s: *Scene) {
 
 // Bound cluster storage to 16 MiB per render target. Larger windows use
 // wider tiles, keeping the storage range below the Vulkan 1.0 minimum limit.
-up fn tile_size(width: u32,height: u32) -> u32 {
+up fn tile_for(width:u32,height:u32,paged:bool) -> u32 {
     var tile: u32 = 16
-    loop ((width+tile-1)/tile) as u64 * ((height+tile-1)/tile) as u64 * 384 > 16777216 { tile *= 2 }
+    let stride=if paged {768 as u64} else {384 as u64}
+    loop ((width+tile-1)/tile) as u64 * ((height+tile-1)/tile) as u64 * stride > 16777216 { tile *= 2 }
     return tile
 }
 
-up fn storage_size(width: u32,height: u32) -> u64 {
-    let t = tile_size(width,height)
-    return sizeof(Scene) as u64 + ((width+t-1)/t) as u64 * ((height+t-1)/t) as u64 * SLICES as u64 * 16
+up fn tile_size(width:u32,height:u32) -> u32 {return tile_for(width,height,false)}
+up fn grid_bytes(width:u32,height:u32,paged:bool) -> u64 {
+    let t=tile_for(width,height,paged)
+    let stride=if paged {32 as u64} else {16 as u64}
+    return sizeof(Rig) as u64 + ((width+t-1)/t) as u64 * ((height+t-1)/t) as u64 * SLICES as u64 * stride
+}
+up fn storage_size(width:u32,height:u32) -> u64 {return grid_bytes(width,height,false)}
+up fn reserved_grid(width:u32,height:u32,paged:bool) -> u64 {
+    let base=storage_size(width,height)
+    return if !paged {base} else {
+        let expanded=grid_bytes(width,height,true)
+        if expanded>base {expanded} else {base}
+    }
 }

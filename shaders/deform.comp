@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "deform.glsl"
+layout(local_size_x=64) in;
+layout(std430,binding=1) writeonly buffer Output {float dst[];};
+void put3(uint i,vec3 v){dst[i]=v.x;dst[i+1]=v.y;dst[i+2]=v.z;}
+void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if(id>=a.count) return;
+    uint i=2*a.stride+16*id;
+    for(uint pose=0;pose<2;++pose){
+        vec3 p,n;vec4 t;
+        deform(id,pose,p,n,t);
+        uint addr=pose*a.prior+id*12;
+        put3(addr,p);put3(addr+3,n);put3(addr+6,t.xyz);
+        dst[addr+9]=t.w;
+        dst[addr+10]=src[i+10];dst[addr+11]=src[i+11];
+    }
+}

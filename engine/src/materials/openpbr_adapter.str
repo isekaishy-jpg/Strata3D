@@ -1,0 +1,339 @@
+//! Conversion, loss reporting and binding for opaque OpenPBR finishes.
+use kit.strata3d.core.transparent as alpha
+use kit.math.linalg as vec3d
+use kit.openpbr.bsdf
+use std.math as m
+use kit.openpbr.color as opcol
+use kit.openpbr.surface as opsurf
+use kit.strata3d.core.material
+use kit.strata3d.gpu.sampling
+use kit.strata3d.gpu.vulkan
+
+// -----------------------------------------------------------------------------
+// Explicit OpenPBR -> Engine Surface Conversion with Machine-Readable Loss Report
+
+up type EngineLossReport = {
+    exact_base: bool = true,
+    exact_emission: bool = true,
+    clamped_weight:bool=false, binary_coverage:bool=false,
+    dropped_frame:bool=false, roughness_floor:bool=false,
+    approx_coat: bool = false,
+    approx_anisotropy: bool = false,
+    approx_fuzz: bool = false,
+    approx_thin_film: bool = false,
+    unsupported_transmission: bool = false,
+    unsupported_subsurface: bool = false,
+    unsupported_thin_walled: bool = false,
+    approx_count: i64 = 0,
+    unsupported_count: i64 = 0,
+}
+
+up type AdapterResult = {
+    surface: material.Surface = material.Surface {},
+    loss: EngineLossReport = EngineLossReport {},
+}
+
+/// Convert a canonical `kit.openpbr.surface.Surface` into Strata3D's 80-byte `core.material.Surface`
+/// (opaque Forward+ fallback) and return an honest machine-readable loss report.
+up fn to_engine_surface(s: *opsurf.Surface) -> AdapterResult {
+    var out = material.Surface {}
+    var loss = EngineLossReport {}
+
+    out.base_color = [s.base_color.r as f32, s.base_color.g as f32, s.base_color.b as f32]
+    out.base_metalness = s.base_metalness as f32
+    out.base_weight = s.base_weight as f32
+    out.base_diffuse_roughness = s.base_diffuse_roughness as f32
+    out.specular_roughness = s.specular_roughness as f32
+    out.specular_ior = s.specular_ior as f32
+    out.specular_color = [s.specular_color.r as f32, s.specular_color.g as f32, s.specular_color.b as f32]
+    out.specular_weight = opcol.clamp_f64(s.specular_weight, 0.0, 1.0) as f32
+    out.emission_color = [s.emission_color.r as f32, s.emission_color.g as f32, s.emission_color.b as f32]
+    out.emission_luminance = s.emission_luminance as f32
+    out.geometry_opacity = s.geometry_opacity as f32
+    out.alpha_cutoff = 0.5 as f32
+
+    if s.specular_weight>1.0 { loss.clamped_weight=true; loss.exact_base=false; loss.approx_count+=1 }
+    if s.geometry_opacity>0.0 && s.geometry_opacity<1.0 { loss.binary_coverage=true; loss.exact_base=false; loss.approx_count+=1 }
+    if s.specular_roughness<0.055 { loss.roughness_floor=true; loss.exact_base=false; loss.approx_count+=1 }
+    if s.has_geometry_normal || s.has_geometry_tangent || s.has_geometry_coat_normal || s.has_geometry_coat_tangent {
+        loss.dropped_frame=true; loss.exact_base=false; loss.approx_count+=1
+    }
+    if (s.coat_weight>0.0 || s.fuzz_weight>0.0) && s.emission_luminance>0.0 { loss.exact_emission=false }
+
+    // Opaque fallback folding for coat: tighten effective roughness & darken slightly if coat_weight > 0,
+    // while explicitly reporting that full dual-lobe coat requires the extended Forward+ path!
+    if s.coat_weight > 1.0e-6 {
+        let eff_r = s.specular_roughness * (1.0 - 0.55 * s.coat_weight) + s.coat_roughness * (0.55 * s.coat_weight)
+        out.specular_roughness = opcol.clamp_f64(eff_r, 0.055, 1.0) as f32
+        out.specular_ior = m.max_f64(s.specular_ior, 1.0 + (s.coat_ior - 1.0) * s.coat_weight) as f32
+        loss.exact_base=false
+        loss.approx_coat = true
+        loss.approx_count += 1
+    }
+    if s.specular_roughness_anisotropy > 1.0e-6 || s.coat_roughness_anisotropy > 1.0e-6 {
+        loss.approx_anisotropy = true
+        loss.approx_count += 1
+    }
+    if s.fuzz_weight > 1.0e-6 {
+        loss.approx_fuzz = true
+        loss.approx_count += 1
+    }
+    if s.thin_film_weight > 1.0e-6 {
+        loss.approx_thin_film = true
+        loss.approx_count += 1
+    }
+    if s.transmission_weight > 1.0e-6 {
+        loss.unsupported_transmission = true
+        loss.unsupported_count += 1
+    }
+    if s.subsurface_weight > 1.0e-6 {
+        loss.unsupported_subsurface = true
+        loss.unsupported_count += 1
+    }
+    if s.geometry_thin_walled {
+        loss.unsupported_thin_walled = true
+        loss.unsupported_count += 1
+    }
+    return AdapterResult { surface: out, loss: loss }
+}
+
+// Validate narrowing to the raster representation separately from the kit's
+// f64 domain. Unsupported volumes remain available to CPU renderers.
+up type Status = | Ready | Invalid | Unsupported | OutOfRange | Capacity | Stale
+up fn raster_status(s:*opsurf.Surface) -> Status {
+    if s.transmission_weight>1.0e-6 || s.subsurface_weight>1.0e-6 || s.geometry_thin_walled { return Status.Unsupported }
+    if s.emission_luminance>3.4e38 || s.emission_color.max_comp()>3.4e38 ||
+       s.emission_luminance*s.emission_color.max_comp()>3.4e38 || s.specular_weight>3.4e38 ||
+       s.specular_ior>3.4e38 || s.coat_ior>3.4e38 || s.thin_film_ior>3.4e38 || s.thin_film_thickness>3.4e38 ||
+       (s.has_geometry_normal && s.geometry_normal.dot(s.geometry_normal)>3.4e38) ||
+       (s.has_geometry_tangent && s.geometry_tangent.dot(s.geometry_tangent)>3.4e38) ||
+       (s.has_geometry_coat_normal && s.geometry_coat_normal.dot(s.geometry_coat_normal)>3.4e38) ||
+       (s.has_geometry_coat_tangent && s.geometry_coat_tangent.dot(s.geometry_coat_tangent)>3.4e38) { return Status.OutOfRange }
+    return Status.Ready
+}
+
+up type Prepared = { surface:material.Surface, row:material.Layers }
+fn pack(s:*opsurf.Surface,painted:bool) -> Prepared {
+    let fallback = to_engine_surface(s)
+    var row = material.Layers {
+        coat: [s.coat_color.r as f32,s.coat_color.g as f32,s.coat_color.b as f32,s.coat_weight as f32],
+        coat_params: [s.coat_roughness as f32,s.coat_roughness_anisotropy as f32,s.coat_ior as f32,s.coat_darkening as f32],
+        fuzz: [s.fuzz_color.r as f32,s.fuzz_color.g as f32,s.fuzz_color.b as f32,s.fuzz_weight as f32],
+        extra: [s.fuzz_roughness as f32,s.specular_roughness_anisotropy as f32,s.thin_film_weight as f32,s.thin_film_thickness as f32],
+        film: [s.thin_film_ior as f32,0.0,0.0,0.0],
+    }
+    // Non-stack rows reuse the projection slot. Roughness and
+    // anisotropy of the coat have no texture multipliers.
+    let rough=m.max_f64(0.045,m.min_f64(1.0,s.coat_roughness))
+    let oma=1.0-m.min_f64(0.999,m.max_f64(0.0,s.coat_roughness_anisotropy))
+    let alpha=rough*rough*m.sqrt(2.0/(1.0+oma*oma))
+    row.projection=[alpha as f32,(alpha*oma) as f32,0.0,0.0]
+    if painted { row.film[1] = 1.0 }
+    if s.has_geometry_normal {
+        let a = s.geometry_normal
+        row.normal = [a.x as f32,a.y as f32,a.z as f32,1.0]
+    }
+    if s.has_geometry_tangent {
+        let a = s.geometry_tangent
+        row.tangent = [a.x as f32,a.y as f32,a.z as f32,1.0]
+    }
+    if s.has_geometry_coat_normal {
+        let a = s.geometry_coat_normal
+        row.coat_normal = [a.x as f32,a.y as f32,a.z as f32,1.0]
+    }
+    if s.has_geometry_coat_tangent {
+        let a = s.geometry_coat_tangent
+        row.coat_tangent = [a.x as f32,a.y as f32,a.z as f32,1.0]
+    }
+    var out = fallback.surface
+    out.specular_roughness = s.specular_roughness as f32
+    out.specular_ior = s.specular_ior as f32
+    out.specular_weight = s.specular_weight as f32
+    return Prepared {surface:out,row:row}
+}
+
+up type Registration = {
+    status:Status, bound:material.Bound=material.Bound {surface:material.Surface {},key:material.LayerId {}},
+}
+up fn register(g:*vulkan.Gpu,c:*bsdf.CompiledSurface,painted:bool) -> Registration {
+    let status=raster_status(&c.surface)
+    if status!=Status.Ready { return Registration {status:status} }
+    let p=pack(&c.surface,painted)
+    let slot=g.catalog.intern(&p.row,1,g.epoch)
+    if slot==0 { return Registration {status:Status.Capacity} }
+    return Registration {status:Status.Ready,bound:material.Bound {surface:p.surface,key:g.catalog.pin(slot,g.device_key)}}
+}
+up fn create(g:*vulkan.Gpu,s:*opsurf.Surface,painted:bool) -> Registration {
+    let c=bsdf.compile_surface(s)
+    if c==null { return Registration {status:Status.Invalid} }
+    let compiled:bsdf.CompiledSurface=c
+    return register(g,&compiled,painted)
+}
+
+// Frame-compatible API for transient authors and stacks.
+up fn bind_opaque(g:*vulkan.Gpu,s:*opsurf.Surface,painted:bool) -> ?material.Bound {
+    if !opsurf.validate(s).valid || raster_status(s)!=Status.Ready || g.layers.len>=material.MAX_LAYERS { return null }
+    let p=pack(s,painted)
+    g.layers.push(p.row)
+    let key=material.LayerId {device:g.device_key,epoch:g.epoch,slot:g.layers.len as u32}
+    return material.Bound {surface:p.surface,key:key}
+}
+
+// Ordered receiver lists cap the fragment loop at 16. Most surfaces have
+// no projectors, so they pay no spatial-bin or atlas sampling cost.
+up fn attach(g:*vulkan.Gpu,key:material.LayerId,list:[]material.Decal) -> bool {
+    if key.generation!=0 || key.device!=g.device_key || key.epoch!=g.epoch || key.slot==0 || key.slot as i64>g.layers.len ||
+       list.len>16 || g.decals.len+list.len>256 { return false }
+    let row=&g.layers.ptr[key.slot-1]
+    if row.film[2]<1.0 { return false }
+    loop i in 0..list.len {
+        let d=&list[i]
+        if !(d.right[3]>0.0 && d.up_axis[3]>0.0 && d.facing[3]>0.0 && d.animation[3]>0.0 &&
+            d.response[3]>=-1.0 && d.response[3]<1.0 && d.color[3]>=0.0 && d.color[3]<=1.0) { return false }
+    }
+    row.film[1]=(g.decals.len*32+list.len) as f32
+    loop i in 0..list.len { g.decals.push(list[i]) }
+    return true
+}
+
+// Mapping ids 0 UV, 1 object triplanar, 2 world triplanar, 3 box,
+// 4 cylinder, 5 sphere. Region is origin and extent in atlas coordinates.
+up type Finish = {
+    surface:opsurf.Surface, mapping:i64=0, scale:f32=1.0, rotation:f32=0.0,
+    variation:f32=0.0, region:[4]f32=[0.0,0.0,1.0,1.0],
+    // Mask sources 0 constant, 1 slope, 2 altitude, 3 noise, 4 curvature,
+    // 5 wetness, 6 sphere distance, 7 wear, 8 cavity, 9 occlusion,
+    // 10 thickness, 11 custom vertex field. Reverse edges invert.
+    source:i64=0, lo:f32=0.0, hi:f32=1.0, amount:f32=0.0,
+}
+
+up fn bind_stack(g:*vulkan.Gpu,maps:u32,items:[]Finish,contrast:f32) -> ?material.Bound {
+    let index=sampling.slot(maps)
+    if items.len<1 || items.len>4 || index as i64>=g.map_sets.len || g.map_sets.ptr[index].token!=maps ||
+        g.map_sets.ptr[index].count!=items.len ||
+        !(contrast>=0.0 && contrast<=32.0) || g.layers.len+items.len>material.MAX_LAYERS { return null }
+    let mark=g.layers.len
+    var first=material.Bound {surface:material.Surface {},key:material.LayerId {}}
+    var bound_all=false
+    defer { if !bound_all { g.layers.len=mark } }
+    loop j in 0..items.len {
+        let p=&items[j]
+        if p.mapping<0 || p.mapping>5 || p.source<0 || p.source>11 || !(p.scale>0.0 && p.scale<=65536.0) ||
+            !(p.variation>=0.0 && p.variation<=1.0) || !(p.amount>=0.0 && p.amount<=1.0) ||
+            !opcol.is_finite_f64(p.rotation as f64) || !opcol.is_finite_f64(p.lo as f64) ||
+            !opcol.is_finite_f64(p.hi as f64) || p.surface.geometry_opacity!=1.0 { return null }
+        loop k in 0..2 {
+            if !(p.region[k]>=0.0 && p.region[k+2]>0.0 && p.region[k]+p.region[k+2]<=1.0) { return null }
+        }
+        let bound=bind_opaque(g,&p.surface,false)
+        if bound==null { return null }
+        let row=&g.layers.ptr[mark+j]
+        let s=bound.surface
+        if j==0 {
+            first=bound
+            first.surface.maps=maps
+            row.film[2]=items.len as f32
+            row.film[3]=contrast
+        }
+        row.projection=[p.mapping as f32,p.scale,p.rotation,p.variation]
+        row.region=p.region
+        row.mask=[p.source as f32,p.lo,p.hi,p.amount]
+        row.base=[s.base_color[0],s.base_color[1],s.base_color[2],s.base_metalness]
+        row.params=[s.base_weight,s.base_diffuse_roughness,s.specular_roughness,s.specular_ior]
+        row.spec=[s.specular_color[0],s.specular_color[1],s.specular_color[2],s.specular_weight]
+        row.emission=[s.emission_color[0],s.emission_color[1],s.emission_color[2],s.emission_luminance]
+    }
+    bound_all=true
+    return first
+}
+
+// Immutable shared definition and sparse instance patch. Presence carries
+// intent, including restoring a scalar to its documented default.
+up fn inherit(parent:*opsurf.Surface,patch:*opsurf.Surface) -> ?opsurf.Surface {
+    var out=parent.*
+    loop i in 0..opsurf.PARAM_COUNT {
+        if !patch.is_present(i) {continue}
+        var changed=false
+        match opsurf.param_desc(i).ty {
+            opsurf.ParamType.Float => {changed=out.set_float(i,patch.get_float(i))}
+            opsurf.ParamType.Color3 => {changed=out.set_color(i,patch.get_color(i))}
+            opsurf.ParamType.Bool => {changed=out.set_bool(i,patch.geometry_thin_walled)}
+            opsurf.ParamType.Vec3 => {
+                let value=if i==37 {patch.geometry_normal} else if i==38 {patch.geometry_coat_normal}
+                    else if i==39 {patch.geometry_tangent} else {patch.geometry_coat_tangent}
+                changed=out.set_vec3(i,value)
+            }
+        }
+        if !changed {return null}
+    }
+    if !opsurf.validate(&out).valid {return null}
+    return out
+}
+test "sparse material overrides preserve HDR and can reset explicit defaults" {
+    var parent=opsurf.Surface {coat_weight:0.75,emission_luminance:250.0}
+    var patch=opsurf.Surface {}
+    assert(patch.set_color(1,opcol.rgb(0.12,0.33,0.7)))
+    assert(patch.set_float(24,0.0))
+    let instance=inherit(&parent,&patch)
+    assert(instance!=null && instance.base_color.g==0.33 && instance.coat_weight==0.0 && instance.emission_luminance==250.0)
+    assert(parent.coat_weight==0.75)
+}
+
+// Single interface raster approximation. Reject participating media,
+// dispersion and partial surface mixtures instead of silently dropping them.
+up fn thin_glass(s:*opsurf.Surface,thickness:f64) -> ?alpha.Paint {
+    let scatter=s.transmission_scatter
+    if !opsurf.validate(s).valid || !s.geometry_thin_walled || s.transmission_weight!=1.0 || s.subsurface_weight!=0.0 ||
+        s.transmission_dispersion_scale!=0.0 || scatter.r!=0.0 || scatter.g!=0.0 || scatter.b!=0.0 ||
+        !opcol.is_finite_f64(thickness) || thickness<0.0 {return null}
+    let c=s.transmission_color
+    let distance=if s.transmission_depth>0.0 {s.transmission_depth} else {m.max_f64(thickness,0.0001)}
+    return alpha.Paint {mode:alpha.GLASS,ior:s.specular_ior,roughness:s.specular_roughness,
+        opacity:s.geometry_opacity,thickness:thickness,absorption:distance,colour:vec3d.vec3(c.r,c.g,c.b)}
+}
+
+// A pure dielectric with metres along the surface normal. The renderer
+// samples the opaque buffer for the background and uses an analytic sky
+// for reflection. No interface stack, dispersion or participating media.
+up fn slab(s:*opsurf.Surface,thickness:f64,exiting:bool) -> ?alpha.Paint {
+    if !opsurf.validate(s).valid || s.geometry_thin_walled || s.transmission_weight!=1.0 ||
+        s.base_metalness!=0.0 || s.subsurface_weight!=0.0 || s.transmission_dispersion_scale!=0.0 ||
+        s.transmission_scatter.max_comp()>0.0 || s.fuzz_weight>0.0 || s.coat_weight>0.0 || s.thin_film_weight>0.0 ||
+        s.emission_luminance>0.0 || s.specular_color.min_comp()!=1.0 || s.specular_roughness_anisotropy!=0.0 ||
+        s.has_geometry_normal || s.specular_weight!=1.0 || s.specular_ior<1.0 || s.specular_ior>3.0 ||
+        !(thickness>=0.0 && thickness<1e10 && s.transmission_depth<1e10) {return null}
+    let c=s.transmission_color
+    return alpha.Paint {mode:if exiting {alpha.EXIT} else {alpha.SLAB},ior:s.specular_ior,
+        roughness:s.specular_roughness,opacity:s.geometry_opacity,thickness:thickness,
+        absorption:if s.transmission_depth<=1e-9 {0.0} else {s.transmission_depth},colour:vec3d.vec3(c.r,c.g,c.b)}
+}
+
+// Local finite-footprint approximation. Thin sheets use the OpenPBR
+// hemispheric split. In a thick slab the integrated disk remains on the
+// front side and the complement escapes the back. No spatial blur.
+up fn bind_diffusion(g:*vulkan.Gpu,s:*opsurf.Surface,thickness:f64) -> ?material.Bound {
+    if !opsurf.validate(s).valid || s.subsurface_weight<=0.0 || s.transmission_weight!=0.0 ||
+        s.base_metalness!=0.0 || s.fuzz_weight!=0.0 || s.coat_weight!=0.0 || s.thin_film_weight!=0.0 ||
+        s.specular_weight!=1.0 || s.specular_ior<1.0 || s.base_diffuse_roughness!=0.0 ||
+        !(thickness>=0.0 && thickness<1e10) || g.layers.len>=material.MAX_LAYERS {return null}
+    var front=s.*
+    front.geometry_thin_walled=false;front.subsurface_weight=0.0
+    if raster_status(&front)!=Status.Ready {return null}
+    let total=s.subsurface_color.scale(s.subsurface_weight)
+    var scatter=total.scale(0.5*(1.0-s.subsurface_scatter_anisotropy))
+    if !s.geometry_thin_walled {
+        let n=vec3d.vec3(0.0,0.0,1.0)
+        let sample=opcol.ShadingPoint.make(vec3d.Vec3 {},n,n,vec3d.vec3(1.0,0.0,0.0),1.0,n)
+        let prep=bsdf.prepare(s,sample)
+        scatter=bsdf.diffusion_disk(&prep,thickness)
+    }
+    let back=total.sub(scatter).clamp(0.0,1.0)
+    front.base_color=s.base_color.scale(s.base_weight*(1.0-s.subsurface_weight)).add(scatter)
+    front.base_weight=1.0
+    var result=pack(&front,false)
+    result.row.film[3]= -1.0
+    result.row.region=[back.r as f32,back.g as f32,back.b as f32,0.0]
+    g.layers.push(result.row)
+    let key=material.LayerId {device:g.device_key,epoch:g.epoch,slot:g.layers.len as u32}
+    return material.Bound {surface:result.surface,key:key}
+}

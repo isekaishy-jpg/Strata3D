@@ -1,93 +1,154 @@
 // Vulkan material descriptors and mip generation. Set 0 holds per-frame
 // lighting, set 1 is immutable and shared by draws using the same maps.
 use kit.vk.api as vk
+use kit.strata3d.gpu.barriers
 use kit.strata3d.gpu.vkprocs
 use kit.strata3d.core.texture
+// Material maps for every scene pass: one bindless table of combined image samplers (set 1),
+// five entries per material set (base, normal, ORM, emission, paint; shaders/maps.glsl). A set
+// owns a range of the table; ranges are recycled once no submitted frame can read them.
 up type Layout = {
     sets: vk.VkDescriptorSetLayout = null,
     sampler: vk.VkSampler = null,
     anisotropy: f32 = 1.0,
+    pool: vk.VkDescriptorPool = null,
+    table: vk.VkDescriptorSet = null,
+    ranges: u32 = 0,
 }
 
-up fn Layout.init(l: *Layout, d: *u8, f: *vkprocs.Procs) -> bool {
-    var bindings: [4]vk.VkDescriptorSetLayoutBinding = [vk.VkDescriptorSetLayoutBinding {};4]
-    loop i in 0..4 {
-        bindings[i] = vk.VkDescriptorSetLayoutBinding { binding: i as u32,
-            descriptorType: vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            descriptorCount: 1, stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT }
-    }
-    var info = vk.VkDescriptorSetLayoutCreateInfo { bindingCount: 4, pBindings: &bindings[0] }
+up fn Layout.init(l: *Layout, d: *u8, f: *vkprocs.Procs, ranges: u32) -> bool {
+    let combined = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+    l.ranges = ranges
+    let count = ranges * 5
+    let stages = vk.VK_SHADER_STAGE_FRAGMENT_BIT | vk.VK_SHADER_STAGE_VERTEX_BIT
+    // Binding 1: each material set's first table entry, indexed by the instance's set token.
+    var bindings: [2]vk.VkDescriptorSetLayoutBinding = [
+        vk.VkDescriptorSetLayoutBinding { binding: 0, descriptorType: combined, descriptorCount: count, stageFlags: stages },
+        vk.VkDescriptorSetLayoutBinding { binding: 1, descriptorType: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1,
+            stageFlags: stages }]
+    var flags: [2]u32 = [vk.VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | vk.VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+        vk.VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, 0]
+    var binding_flags = vk.VkDescriptorSetLayoutBindingFlagsCreateInfo { bindingCount: 2, pBindingFlags: &flags[0] }
+    var info = vk.VkDescriptorSetLayoutCreateInfo { pNext: &binding_flags as *u8,
+        flags: vk.VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, bindingCount: 2, pBindings: &bindings[0] }
     if f.createDescriptorSetLayout(d,&info,null,&l.sets) != 0 { return false }
+    var sizes: [2]vk.VkDescriptorPoolSize = [vk.VkDescriptorPoolSize { type_: combined, descriptorCount: count },
+        vk.VkDescriptorPoolSize { type_: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1 }]
+    var pool = vk.VkDescriptorPoolCreateInfo { flags: vk.VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, maxSets: 1,
+        poolSizeCount: 2, pPoolSizes: &sizes[0] }
+    if f.createDescriptorPool(d,&pool,null,&l.pool) != 0 { return false }
+    var alloc = vk.VkDescriptorSetAllocateInfo { descriptorPool: l.pool, descriptorSetCount: 1, pSetLayouts: &l.sets }
+    if f.allocateDescriptorSets(d,&alloc,&l.table) != 0 { return false }
     var sampler = vk.VkSamplerCreateInfo { magFilter: vk.VK_FILTER_LINEAR, minFilter: vk.VK_FILTER_LINEAR,
         mipmapMode: vk.VK_SAMPLER_MIPMAP_MODE_LINEAR, maxLod: 16.0, maxAnisotropy: l.anisotropy }
     if l.anisotropy > 1.0 { sampler.anisotropyEnable = 1 }
     return f.createSampler(d,&sampler,null,&l.sampler) == 0
 }
 
+/// Points binding 1 at the range table buffer (one u32 per material set slot).
+up fn Layout.bind_ranges(l: *Layout, d: *u8, f: *vkprocs.Procs, buffer: vk.VkBuffer, bytes: u64) {
+    var info = vk.VkDescriptorBufferInfo { buffer: buffer, range: bytes }
+    var write = vk.VkWriteDescriptorSet { dstSet: l.table, dstBinding: 1, descriptorCount: 1,
+        descriptorType: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo: &info }
+    f.updateDescriptorSets(d,1,&write,0,null)
+}
+
+/// Writes one material set's five maps into table range `range`.
+up fn Layout.write(l: *Layout, d: *u8, f: *vkprocs.Procs, range: u32, views: [5]vk.VkImageView, samplers:[5]vk.VkSampler) {
+    let combined = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+    var images: [5]vk.VkDescriptorImageInfo = [vk.VkDescriptorImageInfo {};5]
+    loop i in 0..5 {
+        images[i] = vk.VkDescriptorImageInfo { sampler: if samplers[i]!=null {samplers[i]} else {l.sampler}, imageView: views[i],
+            imageLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+    }
+    var write = vk.VkWriteDescriptorSet { dstSet: l.table, dstBinding: 0, dstArrayElement: range * 5,
+        descriptorCount: 5, descriptorType: combined, pImageInfo: &images[0] }
+    f.updateDescriptorSets(d,1,&write,0,null)
+}
+
 up fn Layout.destroy(l: *Layout, d: *u8, f: *vkprocs.Procs) {
+    if l.pool != null { f.destroyDescriptorPool(d,l.pool,null) }
     if l.sets != null { f.destroyDescriptorSetLayout(d,l.sets,null) }
     if l.sampler != null { f.destroySampler(d,l.sampler,null) }
 }
 
+up type Sampler = {
+    wrap_u:i32=0, wrap_v:i32=0, linear_min:bool=true, linear_mag:bool=true, mip:bool=true, anisotropy:u32=8,
+}
+up fn same(a:Sampler,b:Sampler) -> bool {
+    return a.wrap_u==b.wrap_u && a.wrap_v==b.wrap_v && a.linear_min==b.linear_min &&
+        a.linear_mag==b.linear_mag && a.mip==b.mip && a.anisotropy==b.anisotropy
+}
+
+fn address(m:i32) -> i32 {
+    if m==1 { return vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE }
+    if m==2 { return vk.VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT }
+    return vk.VK_SAMPLER_ADDRESS_MODE_REPEAT
+}
+up fn Layout.custom(l:*Layout,d:*u8,f:*vkprocs.Procs,s:Sampler,out:*vk.VkSampler) -> bool {
+    let aniso=if s.anisotropy as f32<l.anisotropy {s.anisotropy as f32} else {l.anisotropy}
+    var info=vk.VkSamplerCreateInfo { magFilter:if s.linear_mag {vk.VK_FILTER_LINEAR} else {vk.VK_FILTER_NEAREST},
+        minFilter:if s.linear_min {vk.VK_FILTER_LINEAR} else {vk.VK_FILTER_NEAREST},
+        addressModeU:address(s.wrap_u),addressModeV:address(s.wrap_v),
+        mipmapMode:if s.linear_min {vk.VK_SAMPLER_MIPMAP_MODE_LINEAR} else {vk.VK_SAMPLER_MIPMAP_MODE_NEAREST},
+        maxLod:if s.mip {16.0} else {0.0},maxAnisotropy:1.0 }
+    if s.linear_min && s.linear_mag && aniso>1.0 { info.anisotropyEnable=1; info.maxAnisotropy=aniso }
+    return f.createSampler(d,&info,null,out)==0
+}
+
+// The lower 16 bits select the resident slot, the upper bits reject stale
+// references. Exhausted generations are retired permanently.
+up fn slot(id:u32) -> u32 { return id&65535 }
+up fn bucket(m:texture.Maps) -> u32 {
+    let h=(m.base*%2654435761) ^ (m.normal*%2246822519) ^ (m.orm*%3266489917) ^ (m.emission*%668265263) ^ (m.detail*%374761393)
+    return (h^(h>>16))&255
+}
+// The textures a set references, in table order (the detail map shares the paint slot, F4).
+up fn channels(m:texture.Maps) -> [5]u32 { return [m.base,m.normal,m.orm,m.emission,m.detail] }
+
 up type Set = {
+    identity:u64=0,
+    // Use-list links per channel: a texture's dependents are set slot * 8 + channel (five used).
+    token:u32=0, chain:u32=0, next:[5]u32=[0;5],
+    edits:u32=0,
+    count:i64=0, compressed:bool=false,
+    paint: bool = false,
     maps: texture.Maps,
     flags: u32,
-    pool: vk.VkDescriptorPool = null,
-    handle: vk.VkDescriptorSet = null,
+    // This set's range in the bindless table (`Layout.write`); 0 when it has none.
+    range: u32 = 0,
 }
 
-up fn Set.bind(s: *Set, d: *u8, f: *vkprocs.Procs, l: *Layout, views: [4]vk.VkImageView) -> bool {
-    let combined = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-    var size = vk.VkDescriptorPoolSize { type_: combined, descriptorCount: 4 }
-    var pool = vk.VkDescriptorPoolCreateInfo { maxSets: 1, poolSizeCount: 1, pPoolSizes: &size }
-    if f.createDescriptorPool(d,&pool,null,&s.pool) != 0 { return false }
-    var alloc = vk.VkDescriptorSetAllocateInfo { descriptorPool: s.pool, descriptorSetCount: 1, pSetLayouts: &l.sets }
-    if f.allocateDescriptorSets(d,&alloc,&s.handle) != 0 {
-        f.destroyDescriptorPool(d,s.pool,null)
-        return false
-    }
-    var images: [4]vk.VkDescriptorImageInfo = [vk.VkDescriptorImageInfo {};4]
-    var writes: [4]vk.VkWriteDescriptorSet = [vk.VkWriteDescriptorSet {};4]
-    loop i in 0..4 {
-        images[i] = vk.VkDescriptorImageInfo { sampler: l.sampler, imageView: views[i],
-            imageLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
-        writes[i] = vk.VkWriteDescriptorSet { dstSet: s.handle, dstBinding: i as u32,
-            descriptorCount: 1, descriptorType: combined, pImageInfo: &images[i] }
-    }
-    f.updateDescriptorSets(d,4,&writes[0],0,null)
-    return true
-}
-
-up fn transition(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, image: vk.VkImage, first: u32, count: u32, old: i32, next: i32) {
+up fn region(f:*vkprocs.Procs,cmd:vk.VkCommandBuffer,image:vk.VkImage,first:u32,count:u32,slice:u32,old:i32,next:i32) {
     let transfer = vk.VK_PIPELINE_STAGE_TRANSFER_BIT
     var src = transfer
     var dst = transfer
     var barrier = vk.VkImageMemoryBarrier { image: image, oldLayout: old, newLayout: next,
         srcQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: vk.VK_QUEUE_FAMILY_IGNORED,
         subresourceRange: vk.VkImageSubresourceRange { aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT,
-            baseMipLevel: first, levelCount: count, layerCount: 1 } }
+            baseArrayLayer:slice,baseMipLevel: first, levelCount: count, layerCount: 1 } }
     if old == vk.VK_IMAGE_LAYOUT_UNDEFINED { src = vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT } else if old == vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
-        src = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        src = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
         barrier.srcAccessMask = vk.VK_ACCESS_SHADER_READ_BIT
     } else if old == vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL { barrier.srcAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT } else { barrier.srcAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT }
     if next == vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL {
-        dst = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        dst = vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
         barrier.dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT
     } else if next == vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL { barrier.dstAccessMask = vk.VK_ACCESS_TRANSFER_READ_BIT } else { barrier.dstAccessMask = vk.VK_ACCESS_TRANSFER_WRITE_BIT }
-    f.cmdPipelineBarrier(cmd,src,dst,0,0,null,0,null,1,&barrier)
+    barriers.transition(f,cmd,src,dst,&barrier)
+}
+
+up fn transition(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, image: vk.VkImage, first: u32, count: u32, old: i32, next: i32) {
+    region(f,cmd,image,first,count,0,old,next)
 }
 
 // Linear blits perform sRGB conversion on color images. Linear UNORM images
 // retain data channels, including normals which are renormalized at shading.
-up fn upload(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, image: vk.VkImage, buffer: vk.VkBuffer, w: u32, h: u32, levels: u32) {
-    let dst = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-    let src = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
-    let read = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-    let color = vk.VK_IMAGE_ASPECT_COLOR_BIT
-    transition(f,cmd,image,0,levels,vk.VK_IMAGE_LAYOUT_UNDEFINED,dst)
-    var copy = vk.VkBufferImageCopy { imageSubresource: vk.VkImageSubresourceLayers { aspectMask: color, layerCount: 1 },
-        imageExtent: vk.VkExtent3D { width: w, height: h, depth: 1 } }
-    f.cmdCopyBufferToImage(cmd,buffer,image,dst,1,&copy)
+up fn finish_mips(f:*vkprocs.Procs,cmd:vk.VkCommandBuffer,image:vk.VkImage,w:u32,h:u32,levels:u32) {
+    let dst=vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    let src=vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    let read=vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    let color=vk.VK_IMAGE_ASPECT_COLOR_BIT
     var x = w as i32
     var y = h as i32
     loop i in 1..(levels as i64) {
@@ -104,4 +165,14 @@ up fn upload(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, image: vk.VkImage, buff
     }
     if levels > 1 { transition(f,cmd,image,0,levels-1,src,read) }
     transition(f,cmd,image,levels-1,1,dst,read)
+}
+
+up fn upload(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, image: vk.VkImage, buffer: vk.VkBuffer, w: u32, h: u32, levels: u32) {
+    let dst = vk.VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+    let color = vk.VK_IMAGE_ASPECT_COLOR_BIT
+    transition(f,cmd,image,0,levels,vk.VK_IMAGE_LAYOUT_UNDEFINED,dst)
+    var copy = vk.VkBufferImageCopy { imageSubresource: vk.VkImageSubresourceLayers { aspectMask: color, layerCount: 1 },
+        imageExtent: vk.VkExtent3D { width: w, height: h, depth: 1 } }
+    f.cmdCopyBufferToImage(cmd,buffer,image,dst,1,&copy)
+    finish_mips(f,cmd,image,w,h,levels)
 }

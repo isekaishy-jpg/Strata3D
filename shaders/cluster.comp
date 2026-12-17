@@ -11,21 +11,43 @@ void main() {
     if (any(greaterThanEqual(c.xy,dimensions())) || c.z >= SLICES) return;
     vec2 lo = vec2(c.xy*grid.tile)*2./vec2(grid.viewport.zw)-1.;
     vec2 hi = vec2((c.xy+1u)*grid.tile)*2./vec2(grid.viewport.zw)-1.;
+    if((grid.flags&256u)!=0u) {
+        lo-=grid.jitter.xy;
+        hi-=grid.jitter.xy;
+    }
     vec2 scale = vec2(camera.right.w,camera.vertical.w);
     vec2 a = min(lo/scale,hi/scale);
     vec2 b = max(lo/scale,hi/scale);
     vec2 ra = sqrt(vec2(1.)+a*a);
     vec2 rb = sqrt(vec2(1.)+b*b);
     float nearZ = slicePlane(c.z), farZ = slicePlane(c.z+1u);
-    uvec4 mask = uvec4(0);
+    uvec4 mask = uvec4(0), upper=uvec4(0);
     for(uint i=grid.distant;i<grid.count;i++) {
         vec4 src = grid.lights[i].source;
+        if(all(equal(grid.lights[i].rgb.xyz,vec3(0.)))) continue;
+        // Enclose a finite spotlight sector in a tighter offset sphere.
+        // Wide cones need the full range. Narrow cones use the sphere
+        // through the apex and the outer rim of the range cap.
+        float cosine=grid.lights[i].cone.w;
+        if(cosine>.707107) {
+            src.w*=.5/cosine;
+            src.xyz+=grid.lights[i].cone.xyz*src.w;
+        }
+        else if(cosine>0.) {
+            // The enclosing sphere is centred in the plane of the rim
+            // when that rim also encloses the apex.
+            src.xyz+=grid.lights[i].cone.xyz*(src.w*cosine);
+            src.w*=sqrt(max(0.,1.-cosine*cosine));
+        }
         vec3 p = src.xyz-camera.eye.xyz;
         float z = dot(p,camera.forward.xyz);
         if(z+src.w < nearZ || (c.z+1u<SLICES && z-src.w > farZ)) continue;
         vec2 xy = vec2(dot(p,camera.right.xyz),dot(p,camera.vertical.xyz));
         if(any(lessThan(xy,a*z-ra*src.w)) || any(greaterThan(xy,b*z+rb*src.w))) continue;
-        mask[i>>5u] |= 1u<<(i&31u);
+        if(i<128u) mask[i>>5u] |= 1u<<(i&31u);
+        else upper[(i-128u)>>5u] |= 1u<<(i&31u);
     }
     grid.masks[address(c)] = mask;
+    if((grid.optics.y&8u)!=0u)
+        grid.masks[address(c)+dimensions().x*dimensions().y*SLICES]=upper;
 }

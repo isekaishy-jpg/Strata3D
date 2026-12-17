@@ -1,0 +1,130 @@
+//! Exercise the published images through real forward shading.
+use kit.strata3d.render.capture
+use kit.strata3d.render.render
+use kit.strata3d.render.outdoors
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.core.reflections as refs
+use kit.math.linalg as v
+use std.fmt
+use std.hash
+
+type Room={id:i64,version:i64=0,fail:bool=false}
+fn Room.submit(s:*Room,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null || !g.live.recording || g.capture_ready() || g.view_exclude!=19 || g.view_layers!=12 || s.fail {return false}
+    var balls=[material.Instance {};13]
+    loop j in 0..13 {
+        let item=&balls[j]
+        item.surface.flags=material.UNLIT|material.TWO_SIDED
+        item.surface.base_color=if (g.live.slot+s.version)%2==0 {[1.9 as f32,0.11,0.05]} else {[0.1 as f32,0.4,2.1]}
+        if j==0 {
+            item.x[0]=14.0;item.y[1]=14.0;item.z[2]=14.0
+        } else {
+            item.x[0]=0.09;item.y[1]=1.3;item.z[2]=0.09
+            item.x[3]=(j-6) as f32*0.33;item.z[3]=if j%2==0 {3.1} else { -3.1}
+            item.surface.base_color=[0.01,0.32,0.04]
+        }
+    }
+    return g.enqueue(s.id,balls[0..13])
+}
+fn observe(r:*render.Renderer,room:*Room,cam:render.Camera,sky:*outdoors.System,water:bool) -> u64 {
+    let g=r.gpu
+    if g==null || g.view_exclude!=0 || g.view_layers==12 {return 0}
+    r.begin(cam,0)
+    g.scene.clear()
+    if !sky.apply_layers(r,water,water) {return 0}
+    var shapes=[material.Instance {};3]
+    loop j in 0..3 {
+        let item=&shapes[j]
+        item.x[3]=(j-1) as f32*1.5;item.y[3]=0.85
+        item.x[0]=0.69;item.y[1]=0.69;item.z[2]=0.69
+        item.surface.specular_roughness=0.04+0.24*j as f32;item.surface.base_metalness=1.0
+    }
+    if !g.enqueue(room.id,shapes[0..3]) {return 0}
+    r.finish()
+    let pixels=g.linear_pixels()
+    if r.failed_gpu || pixels==null {return 0}
+    let src=pixels as *u8
+    return hash.fnv1a_64_bytes(src[0..460800])
+}
+fn run(cycle:i64) -> i64 {
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(320,180) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    var sphere=geometry.sphere(24,32);defer sphere.destroy()
+    let id=g.upload(&sphere)
+    if id==null {return 3}
+    var room=Room {id:id}
+    var sky=outdoors.System {}
+    let cam=render.look_at(v.vec3(0.0,1.5,-5.0),v.vec3(0.0,0.65,0.0),0.91)
+    g.taa=false;g.indirect=false;g.shadows=false;g.profile.enabled=true
+    g.capture_hdr=true;g.use_probe=true;g.use_plane=true
+    var q=capture.Schedule {}
+    let dims=[16 as u32,64,128,128,256,512]
+    loop i in 0..6 {
+        q.entries[i]=capture.Request {owner:100+i as u64,side:dims[i],period:32,layers:12,exclude:19,
+            origin:v.vec3((i-1) as f64,0.85,0.0),extent:v.vec3(3.0,2.0,4.0),
+            planar:if i>=3 {capture.mirror(cam,0.0)} else {null}}
+    }
+    q.max_bytes=1
+    if q.choose(&g.live,0)!= -1 || q.denied!=6 {return 4}
+    q.max_bytes=16777216;q.max_pixels=16384
+    if q.choose(&g.live,0)!=0 || q.denied!=2 {return 5}
+    q.max_pixels=262144
+    var counts=[0;6]
+    loop t in 0..22 {
+        if t==9 {continue}
+        if q.advance(&r,&room,t)!=capture.Result.Submitted || q.advance(&r,&room,t)!=capture.Result.Busy {return 6}
+        // A second call may not enqueue work for the same tick.
+        let last=g.live.slot
+        counts[last]+=1
+        if observe(&r,&room,cam,&sky,false)==0 {return 7}
+        let s=&g.live.slots[last]
+        fmt.println("{},{},{},{},{},{},{},{},{}",cycle,t,last,s.side,s.storage.size,s.generation,s.face,s.published,g.live.clock.us)
+    }
+    loop i in 0..6 {
+        let p=&g.live.slots[i]
+        if !p.complete || p.published>32 || p.generation!=1 || counts[i]!=(if i>=3 {1} else {6}) || p.storage.size!=refs.bytes(dims[i],i>=3) {return 8}
+    }
+    var cubes=[0 as u64;3];var planes=[0 as u64;3]
+    loop i in 0..3 {
+        g.reflections=refs.Binding {first:i,plane:3+i}
+        cubes[i]=observe(&r,&room,cam,&sky,false)
+        g.reflections.first=0
+        planes[i]=observe(&r,&room,cam,&sky,true)
+        if cubes[i]==0 || planes[i]==0 || (g.scene.flags&4194304)==0 {return 9}
+        loop j in 0..i {if cubes[j]==cubes[i] || planes[j]==planes[i] {return 10}}
+    }
+    g.reflections=refs.Binding {first:1,second:2,plane:3}
+    let blend=observe(&r,&room,cam,&sky,false)
+    if blend==0 || blend==cubes[1] || blend==cubes[2] || (g.scene.flags&1024)==0 {return 11}
+    room.version=1
+    loop j in 0..10 {
+        if j==2 {room.fail=true}
+        if j==4 {q.entries[1].revision=2}
+        let result=capture.record(&r,&room,1,q.entries[1],30+j)
+        if j==2 {
+            if result!=capture.Result.Failed {return 12}
+            room.fail=false
+        } else if result!=capture.Result.Submitted {return 13}
+        let digest=observe(&r,&room,cam,&sky,false)
+        if (digest==blend)!=(j<9) || digest==0 {fmt.println("refresh error {}",j);return 14}
+    }
+    // No cross-slot aliasing. Refreshing only the second bound box cannot
+    // change either the first-only cube or the first planar snapshot.
+    g.reflections=refs.Binding {first:0,plane:3}
+    if observe(&r,&room,cam,&sky,true)!=planes[0] || observe(&r,&room,cam,&sky,false)!=cubes[0] {return 17}
+    if g.release_capture(1,1000) || !g.release_capture(1,101) || g.live.ready(1,false) {return 15}
+    if !g.trim_captures() || g.live.ready(2,false) {return 16}
+    return 0
+}
+up fn main() -> i64 {
+    fmt.println("device,tick,slot,side,bytes,generation,face,published,gpu_us")
+    loop cycle in 0..2 {
+        let result=run(cycle)
+        if result!=0 {return result}
+    }
+    return 0
+}

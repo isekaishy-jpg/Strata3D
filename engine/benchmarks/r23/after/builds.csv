@@ -1,0 +1,21 @@
+compiler,stage,source,ms,peak,bytes,spirvHeaders,linkedModules,linkedBytes
+strata 1.8.0,fresh,minimal.str,104,5648384,3584,0,0,0
+strata 1.8.0,fresh,scene.str,338,29175808,40448,0,0,0
+strata 1.8.0,fresh,animation_lab.str,1094,90341376,238592,0,0,0
+strata 1.8.0,fresh,src/openpbr_study.str,5002,1052033024,7499264,70,70,6162756
+strata 1.8.0,fresh,district/observatory.str,5535,1079721984,7821312,71,71,6171256
+strata 1.8.0,repeat,minimal.str,74,6709248,3584,0,0,0
+strata 1.8.0,repeat,scene.str,347,30310400,40448,0,0,0
+strata 1.8.0,repeat,animation_lab.str,1184,91553792,238592,0,0,0
+strata 1.8.0,repeat,src/openpbr_study.str,5107,1052774400,7499264,70,70,6162756
+strata 1.8.0,repeat,district/observatory.str,5503,1080668160,7821312,71,71,6171256
+strata 1.8.0,leaf,minimal.str,74,6799360,3584,0,0,0
+strata 1.8.0,leaf,scene.str,329,30347264,40448,0,0,0
+strata 1.8.0,leaf,animation_lab.str,1085,91598848,238592,0,0,0
+strata 1.8.0,leaf,src/openpbr_study.str,5141,1052655616,7499264,70,70,6162756
+strata 1.8.0,leaf,district/observatory.str,5952,1080586240,7821312,71,71,6171256
+strata 1.8.0,shared,minimal.str,111,6807552,3584,0,0,0
+strata 1.8.0,shared,scene.str,368,30691328,40448,0,0,0
+strata 1.8.0,shared,animation_lab.str,1217,91553792,238592,0,0,0
+strata 1.8.0,shared,src/openpbr_study.str,5495,1052688384,7499264,70,70,6162756
+strata 1.8.0,shared,district/observatory.str,7734,1081643008,7821312,71,71,6171256

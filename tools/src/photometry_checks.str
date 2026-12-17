@@ -1,0 +1,41 @@
+use kit.strata3d.core.photometry as ies
+use std.math as m
+use std.mem
+use std.testing
+
+fn rejected(data:str) -> bool {
+    var p=ies.parse(data,&testing.alloc) catch {return true}
+    p.destroy();return false
+}
+test "LM-63 full sphere absolute candela, dimensions, ballast, pages and cookie" {
+    var p=ies.parse("IESNA:LM-63-2002\r\n[TEST] synthetic\r\nTILT=NONE\r\n1 -1 2 3 1 1 1 1 2 0\n0.8 1 10\n0 90 180 0\n1e1,10,10",&testing.alloc) catch {panic("invalid isotropic profile")}
+    defer p.destroy()
+    assert(m.abs_f64(p.lumens-64.0*m.PI)<1e-7 && p.dimensions[0]==0.3048)
+    var pg=ies.Page {}
+    assert(p.bake(&pg) && sizeof(ies.Page)==33040)
+    assert(m.abs_f64(pg.angular[0] as f64*4.0*m.PI-1.0)<1e-6)
+    var pixels=[1.0 as f32;4096]
+    assert(!pg.project(pixels[0..4095],1.0))
+    pixels[7]=1.3;assert(!pg.project(pixels[0..4096],1.0))
+    pixels[7]=0.0;assert(pg.project(pixels[0..4096],1.0))
+    var bank=ies.Bank.new(&testing.alloc);defer bank.destroy()
+    assert(!bank.set(1,&pg) && bank.set(0,&pg) && bank.set(0,&pg) && bank.revision==2)
+}
+test "quarter symmetry, nonuniform angles and limited vertical support" {
+    var p=ies.parse("IESNA:LM-63-2002\nTILT=NONE\n1 110 1 3 2 1 2 0 0 0 1 1 5\n0 30 90 0 90 1 3 5 1 1 1",&testing.alloc) catch {panic("invalid quadrant")}
+    defer p.destroy()
+    assert(p.intensity(45.0,0.0)==3.5 && p.intensity(45.0,180.0)==3.5 && p.intensity(45.0,270.0)==1.0)
+    assert(p.intensity(30.0,315.0)==2.0 && p.intensity(91.0,90.0)==0.0)
+    var pg=ies.Page {};assert(p.bake(&pg))
+}
+test "reject malformed headers, unsupported tilt, invalid counts, angles, samples and trailing data" {
+    assert(rejected("IESNA:LM-63-1995\nTILT=NONE"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=INCLUDE"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=file.tlt"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 999 1"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 2 1 2 2 0 0 0 1 1 5 0 90 0 1 1"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 2 1 1 2 0 0 0 1 1 5 90 90 0 1 1"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 2 1 1 2 0 0 0 1 1 5 0 90 0 1 -1"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 2 1 1 2 0 0 0 1 1 5 0 90 0 1 0junk"))
+    assert(rejected("IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 2 1 1 2 0 0 0 1 1 5 0 90 0 1"))
+}

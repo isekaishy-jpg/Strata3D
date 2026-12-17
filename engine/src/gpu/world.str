@@ -1,0 +1,143 @@
+//! Persistent CPU render data and dirty ranges. No GPU API dependency.
+//! Versions belong to pages, cursors to fence-protected destination buffers.
+use std.vec
+use std.mem
+use std.windows.Win32.System.Memory as winmem
+use kit.strata3d.core.material
+
+// Allocations made by the renderer's owning thread. The jobs only write
+// preallocated slices and never call the allocator.
+up type Heap = { calls:u64=0, bytes:u64=0, live:u64=0, peak:u64=0 }
+up fn Heap.alloc(h:*Heap,size:u64,align:u64) -> ?*u8 {
+    let p=mem.heap.alloc(size,align)
+    if p!=null {
+        h.calls+=1; h.bytes+=size; h.live+=size
+        if h.live>h.peak { h.peak=h.live }
+    }
+    return p
+}
+up fn Heap.resize(h:*Heap,p:*u8,old:u64,size:u64,align:u64) -> bool {
+    if !mem.heap.resize(p,old,size,align) { return false }
+    h.live=h.live-old+size
+    if size>old { h.bytes+=size-old; h.calls+=1 }
+    if h.live>h.peak { h.peak=h.live }
+    return true
+}
+up fn Heap.free(h:*Heap,p:*u8,size:u64,align:u64) {
+    h.live-=size
+    mem.heap.free(p,size,align)
+}
+
+// Three rows of inverse transpose. Split the selector before converting
+// to float so both the 17-bit row and 14-bit decal range stay exact.
+up type Basis = { x:[4]f32,y:[4]f32,z:[4]f32 }
+fn cofactor(y:[4]f32,z:[4]f32) -> [4]f32 {
+    return [y[1]*z[2]-y[2]*z[1],y[2]*z[0]-y[0]*z[2],y[0]*z[1]-y[1]*z[0],0.0]
+}
+up fn basis(s:*material.Instance,key:u32) -> Basis {
+    var a=cofactor(s.y,s.z)
+    var b=cofactor(s.z,s.x)
+    var c=cofactor(s.x,s.y)
+    let d=s.x[0]*a[0]+s.x[1]*a[1]+s.x[2]*a[2]
+    if !(d>1.0e-30 || d< -1.0e-30) {
+        return Basis {x:[1.0,0.0,0.0,(key&131071) as f32],y:[0.0,1.0,0.0,1.0],z:[0.0,0.0,1.0,(key>>17) as f32]}
+    }
+    let inv:f32=1.0/d
+    loop i in 0..3 { a[i]*=inv; b[i]*=inv; c[i]*=inv }
+    a[3]=(key&131071) as f32
+    c[3]=(key>>17) as f32
+    b[3]=if d<0.0 { -1.0 as f32 } else {1.0 as f32}
+    return Basis {x:a,y:b,z:c}
+}
+
+let ROWS:i64=64
+up type Store = {
+    rows:vec.Vec[material.Instance], layers:vec.Vec[u32], normals:vec.Vec[Basis],
+    pages:vec.Vec[u64], version:u64=0, stable:u64=0, changed:i64=0, copied:i64=0,
+}
+up fn Store.new(a:mem.Allocator) -> Store {
+    return Store {rows:vec.Vec.new[material.Instance](a), layers:vec.Vec.new[u32](a),
+        normals:vec.Vec.new[Basis](a), pages:vec.Vec.new[u64](a)}
+}
+up fn Store.free(s:*Store) {
+    s.rows.free(); s.layers.free(); s.normals.free(); s.pages.free()
+}
+
+up fn Store.prepare(s:*Store,src:*material.Instance,keys:*u32,n:i64,stable:u64) {
+    s.changed=0; s.copied=0
+    if stable!=0 && s.stable==stable { return }
+    let prior=s.rows.len
+    s.stable=stable
+    let count=(n+ROWS-1)/ROWS
+    if n>prior {
+        s.rows.reserve(n-prior); s.layers.reserve(n-prior); s.normals.reserve(n-prior)
+        s.pages.reserve(count-s.pages.len)
+    }
+    s.rows.len=n; s.layers.len=n; s.normals.len=n; s.pages.len=count
+    loop j in 0..count {
+        let i=j*ROWS
+        let len=if n-i>ROWS {ROWS} else {n-i}
+        let bytes=len*sizeof(material.Instance)
+        let p=&src[i] as *u8; let q=&s.rows.ptr[i] as *u8
+        let a=&keys[i] as *u8; let b=&s.layers.ptr[i] as *u8
+        if i+len<=prior && winmem.RtlCompareMemory(p,q,bytes as u64)==bytes as u64 &&
+            winmem.RtlCompareMemory(a,b,(len*4) as u64)==(len*4) as u64 { continue }
+        mem.copy_bytes(q,p,bytes); mem.copy_bytes(b,a,len*4)
+        loop k in i..(i+len) { s.normals.ptr[k]=basis(&src[k],keys[k]) }
+        s.changed+=len
+        s.version+=1
+        s.pages.ptr[j]=s.version
+    }
+}
+up fn Store.dirty(s:*Store,first:i64,end:i64,since:u64) -> bool {
+    loop i in (first/ROWS)..((end+ROWS-1)/ROWS) { if s.pages.ptr[i]>since { return true } }
+    return false
+}
+
+// A stream may have missed several versions. Copy all changed contiguous
+// ranges since its last use. A changed layout requires a full copy.
+up fn Store.stage(s:*Store,dst:*u8,since:u64) {
+    if since==s.version { return }
+    let n=s.rows.len
+    var i=0
+    loop i<s.pages.len {
+        if s.pages.ptr[i]<=since { i+=1; continue }
+        let start=i*ROWS
+        loop i<s.pages.len && s.pages.ptr[i]>since { i+=1 }
+        let end=if i*ROWS>n {n} else {i*ROWS}
+        let off=n*sizeof(material.Instance)+start*sizeof(Basis)
+        mem.copy_bytes(&dst[start*sizeof(material.Instance)],&s.rows.ptr[start] as *u8,(end-start)*sizeof(material.Instance))
+        mem.copy_bytes(&dst[off],&s.normals.ptr[start] as *u8,(end-start)*sizeof(Basis))
+        s.copied+=end-start
+    }
+}
+test "normal rows remove shear and retain reflected handedness" {
+    var x=material.Instance {}
+    x.x=[2.0,1.0,0.0,77.0]; x.y[1]=4.0; x.z[2]= -2.0
+    let n=basis(&x,19)
+    assert(n.x[0]==0.5 && n.y[0]== -0.125 && n.y[1]==0.25 && n.z[2]== -0.5)
+    assert(n.x[3]==19.0 && n.y[3]== -1.0)
+    x.z[2]=0.0
+    assert(basis(&x,0).z[2]==1.0)
+}
+test "dirty ranges reach every fenced stream across edits and layout changes" {
+    var heap=Heap {}
+    var s=Store.new(&heap)
+    var rows=[material.Instance {};145]; var ids=[0 as u32;145]
+    var dst=[0 as u64;3190]
+    s.prepare(&rows[0],&ids[0],145,0)
+    s.stage(&dst[0] as *u8,0)
+    assert(s.copied==145)
+    let v=s.version
+    ids[70]=7
+    s.prepare(&rows[0],&ids[0],145,0)
+    s.stage(&dst[0] as *u8,v)
+    assert(s.copied==64 && s.normals.ptr[70].x[3]==7.0 && !s.dirty(0,64,v))
+    rows[144].x[3]=9.0
+    s.prepare(&rows[0],&ids[0],145,0); s.stage(&dst[0] as *u8,v)
+    assert(s.copied==81 && ( &dst[0] as *material.Instance )[144].x[3]==9.0)
+    s.prepare(&rows[0],&ids[0],25,0); s.stage(&dst[0] as *u8,0)
+    assert(s.copied==25)
+    s.free()
+    assert(heap.live==0 && heap.calls>0)
+}

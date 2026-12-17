@@ -1,6 +1,31 @@
 // Straight-alpha RGBA8 pixels. The caller owns the pixel allocator.
+use std.math
 use std.mem
 use std.windows.Win32.Graphics.GdiPlus as gd
+use std.atomic
+
+// GDI+ starts once per process, on the first load, and stays up until the process ends: starting
+// and stopping it for every image made a batch of loads pay its start-up each time.
+// 0 not started, 1 starting, 2 ready.
+var GDI_STATE: i64 = 0
+var GDI_TOKEN: u64 = 0
+
+fn gdi_ready() -> bool {
+    loop {
+        let state = atomic.load(&GDI_STATE, atomic.Order.Acquire)
+        if state == 2 { return true }
+        if state == 0 && atomic.compare_exchange(&GDI_STATE, 0 as i64, 1 as i64, atomic.Order.AcqRel) == 0 {
+            var init = gd.GdiplusStartupInput { GdiplusVersion: 1, SuppressExternalCodecs: 1 }
+            var token: u64 = 0
+            let started = gd.GdiplusStartup(&token,&init,null) == 0
+            GDI_TOKEN = token
+            // A failure leaves it unstarted, for the next load to try again.
+            atomic.store(&GDI_STATE, if started { 2 as i64 } else { 0 as i64 }, atomic.Order.Release)
+            return started
+        }
+        // Another thread is starting it: wait for that.
+    }
+}
 
 up type Pixels = { width: u32, height: u32, rgba: []u8 }
 
@@ -33,10 +58,7 @@ up fn load(path: str, alloc: mem.Allocator) -> Pixels ! Error {
     let wide = mem.wide_temp(path)
     if wide == null { return err(Error.Path) }
     defer mem.free_temp(wide as ?*u8)
-    var init = gd.GdiplusStartupInput { GdiplusVersion: 1, SuppressExternalCodecs: 1 }
-    var token: u64 = 0
-    if gd.GdiplusStartup(&token,&init,null) != 0 { return err(Error.Decoder) }
-    defer gd.GdiplusShutdown(token)
+    if !gdi_ready() { return err(Error.Decoder) }
     var handle: ?*gd.GpBitmap = null
     if gd.GdipCreateBitmapFromFile(wide,&handle) != 0 { return err(Error.Path) }
     let bitmap = handle
@@ -97,12 +119,16 @@ up type Maps = {
     normal: u32 = 0,
     orm: u32 = 0,
     emission: u32 = 0,
+    // UV detail (F4): tangent normal in rgb, albedo factor in alpha (0.5 neutral), linear, read at
+    // eight times the base UVs. Shares the paint slot, so not with painted or layered sets.
+    detail: u32 = 0,
 }
 
 up let BASE: u32 = 4
 up let NORMAL: u32 = 8
 up let ORM: u32 = 16
 up let EMISSION: u32 = 32
+up let DETAIL: u32 = 1048576
 
 up fn Maps.flags(m: *Maps) -> u32 {
     var bits: u32 = 0
@@ -110,5 +136,58 @@ up fn Maps.flags(m: *Maps) -> u32 {
     if m.normal != 0 { bits = bits | NORMAL }
     if m.orm != 0 { bits = bits | ORM }
     if m.emission != 0 { bits = bits | EMISSION }
+    if m.detail != 0 { bits = bits | DETAIL }
     return bits
+}
+
+// Integrate each destination texel over its full footprint, including
+// fractional edge weights for odd dimensions. Normalize after filtering,
+// and preserve the independent alpha channel.
+fn filtered_normal(src:[]u8,w:i64,h:i64,dst:[]u8,unit:bool) -> bool {
+    if w<1 || h<1 || w>16384 || h>16384 || src.len!=4*w*h { return false }
+    let dx=math.max_i64(1,w/2); let dy=math.max_i64(1,h/2)
+    if dst.len!=4*dx*dy { return false }
+    loop y in 0..dy {
+        loop x in 0..dx {
+            var n=[0.0;4]
+            loop j in (y*h/dy)..(((y+1)*h+dy-1)/dy) {
+                let wy=math.min_i64((j+1)*dy,(y+1)*h)-math.max_i64(j*dy,y*h)
+                loop i in (x*w/dx)..(((x+1)*w+dx-1)/dx) {
+                    let wx=math.min_i64((i+1)*dx,(x+1)*w)-math.max_i64(i*dx,x*w)
+                    let a=(wx*wy) as f64/(w*h) as f64
+                    loop c in 0..4 { n[c]+=src[4*(j*w+i)+c] as f64*a }
+                }
+            }
+            var len=0.0
+            loop c in 0..3 { n[c]-=127.5; len+=n[c]*n[c] }
+            if unit && len<1.0 { n[0]=0.0; n[1]=0.0; n[2]=1.0; len=1.0 }
+            let scale=if unit {127.5/math.sqrt(len)} else {1.0}
+            let at=4*(y*dx+x)
+            loop c in 0..3 { dst[at+c]=math.min_f64(255.0,128.0+n[c]*scale) as u8 }
+            dst[at+3]=(n[3]+0.5) as u8
+        }
+    }
+    return true
+}
+
+up fn normal_mip(src:[]u8,w:i64,h:i64,dst:[]u8) -> bool {
+    return filtered_normal(src,w,h,dst,true)
+}
+// Preserve the first moment through the entire mip chain. The shader
+// converts its length deficit to variance before normalizing direction.
+up fn normal_moment(src:[]u8,w:i64,h:i64,dst:[]u8) -> bool {
+    return filtered_normal(src,w,h,dst,false)
+}
+test "slope disagreement survives filtering with independent alpha" {
+    let p:[8]u8=[230,128,204,0,25,128,204,200]
+    var q=[0 as u8;4]
+    assert(normal_moment(p[0..8],2,1,q[0..4]))
+    assert(q[2]==204 && q[3]==100 && q[0]==128)
+}
+test "normal mip integrates an odd edge and preserves alpha" {
+    let p:[12]u8=[255,128,128,0,0,127,127,0,128,128,255,255]
+    var q=[0 as u8;4]
+    assert(normal_mip(p[0..12],3,1,q[0..4]))
+    assert(q[2]==255 && q[3]==85 && q[0]>=127 && q[0]<=129)
+    assert(!normal_mip(p[0..8],3,1,q[0..4]))
 }

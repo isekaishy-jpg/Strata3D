@@ -1,0 +1,88 @@
+//! Two telescopic azimuth links with replaceable sleeves. Mesh space
+//! runs from 0 to 1 along +Y. Attachments and travel live on the rig.
+use works.p
+use works
+use crossing
+use kit.math.linalg as v
+use kit.strata3d.assets.world
+use kit.strata3d.render.scene
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.mesh.model
+use std.math as m
+
+let ID:u32=514
+up type Pair={
+    pieces:[3]geometry.Mesh,
+    joints:[4]world.Entity=[world.INVALID_ENTITY;4],
+}
+up fn Pair.new() -> Pair {
+    return Pair {pieces:[geometry.Mesh.new(),geometry.Mesh.new(),geometry.Mesh.new()]}
+}
+up fn Pair.destroy(a:*Pair) {loop i in 0..3 {a.pieces[i].destroy()}}
+fn endpoints(i:i64,rotation:world.Transform) -> [2]v.Vec3 {
+    let c=p(21.0,20.0,8.0).sub(p(-0.76,0.62,-0.21).normalize().scale(3.6))
+    let side=if i==0 {1.0} else {-1.0}
+    let lo=p(c.x+1.41,15.97,c.z+side*1.83)
+    let hi=p(c.x+2.28,17.72,c.z+side*0.54)
+    return [lo,world.mat4_point(world.transform_to_mat4(rotation),hi)]
+}
+up fn anchors(s:*model.Model,n:i64) {
+    loop i in 0..2 {
+        let a=endpoints(i,world.Transform {})
+        loop k in 0..2 {
+            let l=if k==0 {works.MOUNT} else {crossing.DISH}
+            let q=a[k]
+            works.rod(s,l,works.INK,p(23.74,q.y,8.76),q,0.172,n*2)
+            works.drum(s,l,works.AMBER,q.x,q.y,q.z,0.204,0.25,n*2)
+        }
+    }
+}
+fn link(start:v.Vec3,u:v.Vec3,length:f64) -> world.Transform {
+    let d=m.sqrt(2.0*(1.0+u.y))
+    return world.Transform {position:start,rotation:[u.z/d,0.0,-u.x/d,d*0.5],scale:p(1.0,length,1.0)}
+}
+up fn Pair.track(a:*Pair,w:*world.World,rotation:world.Transform) -> bool {
+    loop i in 0..2 {
+        let points=endpoints(i,rotation)
+        let delta=points[1].sub(points[0]);let u=delta.normalize()
+        if !w.set_transform(a.joints[2*i],link(points[0],u,1.44)) ||
+           !w.set_transform(a.joints[2*i+1],link(points[0].add(u.scale(1.32)),u,delta.length()-1.32)) {return false}
+    }
+    return true
+}
+fn Pair.change(a:*Pair,w:*world.World,i:i64,slot:i64) -> bool {
+    return w.set_mesh(a.joints[i],world.MeshComponent {refs:world.References {instance:940000+i as u64,region:2},
+        asset_id:ID,part_index:slot as i32,local_bounds:meshopt.compute_bounds(&a.pieces[slot])})
+}
+up fn Pair.install(a:*Pair,w:*world.World,data:*scene.Library,high:bool) -> bool {
+    let n=if high {32} else {16}
+    let y=p(0.0,1.0,0.0)
+    loop i in 0..3 {
+        let mesh=&a.pieces[i]
+        model.drum(mesh,y.scale(0.5),y,if i==1 {0.071} else {0.134},0.5,if i==2 {2*n} else {n})
+        if i==2 {
+            loop j in 0..6 {
+                model.drum(mesh,y.scale(0.74+j as f64*0.044),y,0.161,0.014,2*n)
+            }
+            model.drum(mesh,p(0.146,0.46,0.0),y,0.038,0.38,n)
+        }
+        if !data.add(ID,i as i32,mesh,crossing.paint(if i==1 {works.ZINC} else {works.RED})) {return false}
+    }
+    loop i in 0..4 {
+        a.joints[i]=w.spawn("Drive link")
+        if !a.change(w,i,i%2) {return false}
+    }
+    if !a.track(w,crossing.drive(3.0)) {return false}
+    _=w.update_transforms()
+    let q=a.joints[0]
+    let original=w.slot_of(q)
+    if original==null {return false}
+    let matrix=original.world;let key=original.mesh.refs.instance
+    if !a.change(w,0,2) {return false}
+    _=w.update_transforms()
+    let altered=w.slot_of(q)
+    if altered==null || altered.mesh.refs.instance!=key || altered.mesh.part_index!=2 {return false}
+    loop i in 0..16 {if matrix[i]!=altered.world[i] {return false}}
+    return true
+}

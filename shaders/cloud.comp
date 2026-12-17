@@ -1,0 +1,58 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WRITE_MASKS
+#include "lights.glsl"
+#include "lighting/media.glsl"
+#include "lighting/density.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+void main(){
+    uvec2 id=gl_GlobalInvocationID.xy;
+    vec4 quality=mediumRow(15u);
+    uvec2 size=uvec2(quality.xy);
+    if(any(greaterThanEqual(id,size))) return;
+    vec2 ndc=(vec2(id)+.5)*2./vec2(size)-1.;
+    vec3 ray=camera.forward.xyz+camera.right.xyz*(ndc.x/camera.right.w)+camera.vertical.xyz*(ndc.y/camera.vertical.w);
+    float len=length(ray);
+    vec3 d=ray/len;
+    vec4 cloud=mediumRow(8u),wind=mediumRow(6u),cfg=mediumRow(9u);
+    vec3 origin=camera.eye.xyz-wind.xyz*wind.w;
+    float dy=abs(d.y)<.00001?.00001:d.y;
+    vec2 hit=(vec2(cloud.x,cloud.x+cloud.y)-origin.y)/dy;
+    float range=mediumRow(1u).y;
+    float a=max(min(hit.x,hit.y),0.),b=min(max(hit.x,hit.y),range);
+    uint at=volumeStart()+3u*uint(mediumRow(0u).w)+id.y*size.x+id.x;
+    if(a>=b || cloud.z==0.) {
+        storeMedium(at,MediumPair(vec3(0.),vec3(1.),0.,0.));
+        return;
+    }
+    vec3 L=vec3(0.);
+    float T=1.;
+    float stride=(b-a)/quality.z;
+    vec3 ambient=mediumRow(5u).rgb;
+    vec3 sun=grid.distant>0u?grid.lights[0].source.xyz:vec3(0.,1.,0.);
+    vec3 energy=grid.distant>0u?grid.lights[0].rgb.xyz:vec3(0.);
+    float mu=dot(sun,d);
+    float hg=mix(phase(.55,mu),phase(-.2,mu),.26);
+    float fade=1.-smoothstep(.70*range,range,a);
+    float start=b,stop=a;
+    for(int i=0;i<int(quality.z);i++){
+        float dist=a+stride*(float(i)+.5);
+        vec3 p=origin+dist*d;
+        float sigma=mass(p,cloud,cfg.x)*fade;
+        if(sigma<1e-6) continue;
+        start=min(start,dist-.5*stride);stop=dist+.5*stride;
+        float ds=min(.65*cloud.y,max(.0,cloud.x+cloud.y-p.y)/max(.05,sun.y)*.25);
+        float optical=0.;
+        for(int j=0;j<4;j++) optical+=mass(p+sun*(ds*(float(j)+.5)),cloud,cfg.x)*ds;
+        float tr=exp(-stride*sigma);
+        float h=clamp((p.y-cloud.x)/cloud.y,0.,1.);
+        // Dampen the single-scattering spike on thin cloud edges. The
+        // lower-frequency term keeps some fill in the self-shadow.
+        vec3 source=ambient*(.58+.8*h)+energy*(hg*exp(-optical)*.68+
+                    .076*exp(-.29*optical)+.019*(1.-exp(-.7*optical)));
+        L+=T*(1.-tr)*source;
+        T*=tr;
+        if(T<.004) break;
+    }
+    storeMedium(at,MediumPair(L,vec3(T),start/len,stop/len));
+}

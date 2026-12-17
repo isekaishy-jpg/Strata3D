@@ -1,0 +1,150 @@
+//! Isolated pressure loop. Run in a scratch directory with a generated
+//! crossing.s3pk. Only the private test copy is intentionally damaged.
+use dockyard
+use kit.strata3d.assets.transfer
+use kit.strata3d.assets.storage
+use kit.strata3d.assets.world
+use kit.strata3d.assets.retained
+use kit.strata3d.assets.residency
+use kit.strata3d.render.scene
+use kit.strata3d.render.render
+use kit.strata3d.render.palette
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.mesh.model
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.jobs.runtime as jobs
+use kit.openpbr.surface as op
+use kit.math.linalg as v
+use std.mem
+use std.fs
+use std.env
+use std.fmt
+use std.hash
+use std.math
+
+fn damage(s:*transfer.Stream) -> bool {
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let b=fs.read_file(dockyard.PATH,&a) catch {return false}
+    let index=s.index
+    let saved=index.path
+    index.path="pressure-damaged.s3pk";defer {index.path=saved}
+    let p=index.tables[0].page(0,0)
+    if p==null {return false}
+    let i=index.offsets[0]+p.offset+1
+    if i>=b.len {return false}
+    b.ptr[i]=b[i]^1
+    fs.write_file(index.path,b) catch {return false}
+    if index.load(5,65536,&a,null)==null || !s.start(0,7,true) {return false}
+    loop s.active!=null {
+        _=s.budget.runtime.wait_owner_work(5)
+        if !s.poll(0,7) || s.ready(0,7)!=null {return false}
+    }
+    if s.failed!=1 || s.budget.used!=0 {return false}
+    if !s.start(5,7,false) {return false}
+    loop s.ready(5,7)==null {
+        _=s.budget.runtime.wait_owner_work(5)
+        if !s.poll(5,7) || s.active==null {return false}
+    }
+    // Cancel a delivered result after a device change. A stale device
+    // must not publish it even if all worker bytes are valid.
+    if !s.poll(5,8) || s.active!=null || s.budget.used!=0 {return false}
+    fs.write_file(index.path,b[0..(b.len-1)]) catch {return false}
+    return index.load(5,65536,&a,null)==null
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let ticks=if args.len>1 {4096} else {256}
+    var a=mem.Arena.pages(4194304);defer a.destroy()
+    let rt=jobs.Runtime.create(&mem.heap,jobs.Config {budget:1,shared_single_worker:true}) catch {return 1}
+    defer {assert(rt.destroy())}
+    let table=dockyard.build(rt,false,true,&a)
+    if table==null {return 2}
+    var src:dockyard.Sources=table;defer src.geometry.destroy()
+    let pinned=src.index
+    if pinned==null {return 3}
+    var index:storage.Index=pinned
+    var q=transfer.Budget {runtime:rt,limit:4194304}
+    var io=transfer.Stream {index:&index,budget:&q};defer {assert(io.destroy() && q.used==0)}
+    if !damage(&io) {return 4}
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(320,180) || !r.select(render.Backend.Vulkan) {return 5}
+    var data=scene.Library.new();defer data.destroy()
+    var w=world.World.new();defer w.destroy()
+    var s=retained.Scene.new();defer s.destroy()
+    var plan=residency.Plan.new();defer plan.destroy()
+    var target=geometry.Mesh.new();defer target.destroy()
+    model.block(&target,v.vec3(0.0,0.0,0.0),v.vec3(1.85,1.2,0.13),0.04)
+    var coats=[adapter.Finish {surface:op.Surface.default(),mapping:1,scale:0.72};2]
+    coats[0].amount=1.0;coats[1].amount=0.73;coats[1].source=3
+    var ink=[255 as u8;256]
+    var paint=palette.Paint {slice:0,x:4,y:4,w:8,h:8,stride:32,rgba:ink[0..256]}
+    var stack=palette.Stack {planes:src.planes,first_mip:5,stream:&io,finishes:coats[0..2],paint:&paint,resolution:16}
+    let e=w.spawn("Pressure")
+    if !data.add(7,0,&target,material.Surface {}) ||
+        !data.palette.add(palette.Definition {id:77,textures:1,stack:&stack}) ||
+        data.palette.watch(&plan,77,5)!=0 ||
+        !w.set_mesh(e,world.MeshComponent {asset_id:7,refs:world.References {instance:1,finish:77},
+            local_bounds:meshopt.compute_bounds(&target)}) {return 6}
+    s.sync(&w)
+    var refs=[0 as u64;6]
+    var delivered=0;var holes=0;var changed=0;var ready=0
+    fmt.println("tick,view,budget,target,level,io,upload,repeat,denied,lag,worker_bytes,textures,reserved,retired,record_us,gpu_us,missing")
+    loop tick in 0..ticks {
+        let phase=tick%128
+        if tick==128 {
+            let old=r.gpu
+            if old==null || (io.active==null && !io.start(0,old.device_key,true)) {return 7}
+            if !r.select(render.Backend.Software) || !r.select(render.Backend.Vulkan) {return 8}
+        }
+        let g=r.gpu
+        if g==null {return 9}
+        g.taa=false;g.profile.enabled=true;g.indirect=false
+        let view=if phase>=64 && phase<96 {1 as u64} else {0 as u64}
+        if !r.select_view(view,320,180) {return 10}
+        let budget=if phase<14 {60000} else if phase<26 {230000} else if phase==63 {0} else {4000000}
+        // Stop, reverse immediately, teleport to the second view,
+        // edit while a lease exists and revisit both extremes.
+        let d=if phase<32 {3.0} else if phase<48 {3.0+(phase-32) as f64*4.1}
+            else if phase<64 {3.0+(64-phase) as f64*4.1} else if phase<96 {98.0} else {3.0}
+        let eye=v.vec3(if view==0 {0.0} else {3.2},0.0,-d)
+        r.begin(render.look_at(eye,v.Vec3 {},0.86),0)
+        plan.begin(residency.Limits {io:budget,upload:budget,publish:1,hold:2})
+        if !plan.request(0,residency.Demand {pixels:650.0/d,distance:d}) {return 11}
+        g.ledger.upload_limit=if phase>=26 && phase<30 {1 as u64} else {0 as u64}
+        if !data.pump(&plan,&r) {return 12}
+        let item=&plan.items.ptr[0]
+        if plan.stats.uploaded>budget || plan.stats.read>budget {return 13}
+        if phase==88 || phase==94 {
+            loop i in 0..64 {ink[4*i]=if phase==88 {0 as u8} else {255 as u8}}
+            if !g.paint_region(data.palette.entries.ptr[0].maps,0,4,4,8,8,ink[0..256],32) {return 14}
+        }
+        if !data.submit(&s,&r,0) {return 15}
+        r.finish()
+        let f=g.timeline.recent(0);let out=g.output_pixels()
+        if f==null || out==null || r.failed_gpu {return 16}
+        // A conservative interior rectangle on the projected plate.
+        let y=math.max_i64(1,(134.0/d) as i64)
+        var missing=0
+        loop j in (90-y)..(90+y) {loop i in (160-y)..(160+y) {if (out[j*320+i]>>24)==0 {missing+=1}}}
+        holes+=missing
+        if d==3.0 {
+            let pixels=out as *u8
+            let digest=hash.fnv1a_64_bytes(pixels[0..230400])
+            if refs[item.level]==0 {refs[item.level]=digest} else if refs[item.level]!=digest {return 17}
+        }
+        if item.level==0 && phase>=112 {ready+=1}
+        if item.level==item.target {delivered+=1}
+        if plan.stats.uploaded>0 {changed+=1}
+        fmt.println("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",tick,view,budget,item.target,item.level,plan.stats.read,
+            plan.stats.uploaded,plan.stats.repeat,plan.stats.denied,plan.stats.lag,q.used,g.texture_bytes,
+            f.reserved,f.retired_bytes,f.record_us,f.gpu_us,missing)
+    }
+    let g=r.gpu
+    if g==null || !io.destroy() || !g.trim() || g.retired.len!=0 || q.used!=0 {return 18}
+    fmt.println("PRESSURE ticks={} holes={} at_target={} changed={} full={} cancelled={} failed={} peak={} worker_us={} live={}",
+        ticks,holes,delivered,changed,ready,io.cancelled,io.failed,q.peak,io.worker_us,g.texture_bytes)
+    if holes!=0 || ready==0 || changed<4 || io.failed!=1 {return 19}
+    return 0
+}

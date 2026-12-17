@@ -1,0 +1,136 @@
+//! Rig inspection. Arrows orbit and zoom. Space pauses, period advances
+//! one simulation tick, --capture runs offscreen.
+use inspector
+use machine
+use snapshot.save_renderer_png
+use kit.window.run
+use kit.window.keys
+use kit.math.linalg as v
+use kit.physics.world as phys
+use kit.strata3d.mesh.model
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.assets.world
+use kit.strata3d.assets.retained
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.render.render
+use kit.strata3d.render.scene
+use std.math as m
+use std.env
+use std.mem
+use std.str as text
+use std.fmt
+
+type Lab={
+    r:render.Renderer=render.Renderer {samples:1},s:retained.Scene,w:world.World,data:scene.Library,
+    agent:inspector.Agent,unit:machine.Body,stage:geometry.Mesh,
+    paused:bool=false,step:bool=false,failed:bool=false,minimized:bool=false,smoke:bool=false,
+    frame_id:u64=0,seconds:f64=0.0,angle:f64=0.72,radius:f64=3.28,
+}
+fn Lab.setup(a:*Lab,width:i32,height:i32) -> bool {
+    let r=&a.r
+    r.client_width=width;r.client_height=height
+    r.canvas.width=width;r.canvas.height=height
+    if !r.resize(width,height) || !r.select(render.Backend.Vulkan) {return false}
+    let g=r.gpu
+    if g==null {return false}
+    g.profile.enabled=true;g.shadows=true;g.taa=true;g.indirect=true;g.shadow_radius=9.0
+    model.block(&a.stage,v.vec3(0.0,-0.12,0.0),v.vec3(5.0,0.12,12.0),0.08)
+    let id=a.w.spawn("Stand")
+    let mat=material.Surface {base_color:[0.18,0.21,0.26],specular_roughness:0.48}
+    if !a.data.add(1,0,&a.stage,mat) || !a.w.set_mesh(id,world.MeshComponent {
+        asset_id:1,local_bounds:meshopt.compute_bounds(&a.stage)}) {return false}
+    return a.unit.install(r,&a.w,&a.data,false)
+}
+fn Lab.draw(a:*Lab,steps:i64) -> bool {
+    let r=&a.r
+    let g=r.gpu
+    if g==null {return false}
+    let walker=&a.agent.walker
+    var floor=[phys.box(v.vec3(-5.0,-0.3,-12.0),v.vec3(5.0,0.0,12.0))]
+    loop i in 0..steps {
+        if walker.body.feet().z>=9.0 {walker.yaw=3.141592653589793}
+        if walker.body.feet().z<= -9.0 {walker.yaw=0.0}
+        if !a.agent.advance(walker.tick+1,floor[0..1],1.0) {return false}
+    }
+    if !a.unit.sync(&a.w,&a.agent) {return false}
+    a.s.sync(&a.w)
+    let at=walker.body.feet().add(v.vec3(0.0,0.94,0.0))
+    let eye=at.add(v.vec3(m.sin(a.angle)*a.radius,0.61,m.cos(a.angle)*a.radius))
+    r.begin(render.look_at(eye,at,1.1),0x1c2531)
+    if !a.unit.stage(r,a.frame_id,a.frame_id==0) || !a.data.submit(&a.s,r,0) {return false}
+    r.finish()
+    if r.hwnd!=null {
+        let status=r.present()
+        if status<=0 {return status==0 && !r.failed_gpu}
+    }
+    if !a.unit.commit(r) {return false}
+    a.frame_id+=1
+    return true
+}
+fn Lab.ready(a:*Lab,cx:*run.Context) {
+    let id=cx.app.create_window(run.WindowConfig {title:"Strata3D | Rig inspector    Arrows orbit / zoom    Space pause    . step    Esc close",
+        width:1024,height:640}) catch {a.failed=true;cx.quit();return}
+    a.r.hwnd=cx.app.native_handle(id)
+    let size=cx.app.window_size(id)
+    if !a.setup(size.w as i32,size.h as i32) {a.failed=true;cx.quit()}
+}
+fn Lab.event(a:*Lab,cx:*run.Context,e:run.Event) {
+    match e.kind {
+        run.EventKind.CloseRequested=>cx.quit(),
+        run.EventKind.Minimized(value)=>{a.minimized=value;cx.flow=if value {run.ControlFlow.Wait} else {run.ControlFlow.Poll}}
+        run.EventKind.Resized(w,h)=>{
+            if w>0 && h>0 {
+                a.r.client_width=w as i32;a.r.client_height=h as i32
+                a.r.canvas.width=w as i32;a.r.canvas.height=h as i32
+                let g=a.r.gpu
+                if g!=null {g.stale=true}
+                if !a.r.resize(w as i32,h as i32) {a.failed=true;cx.quit()}
+            }
+        }
+        run.EventKind.KeyDown(key,_,rep)=>{
+            if key==keys.ESCAPE {cx.quit()}
+            if key==keys.SPACE && !rep {a.paused= !a.paused}
+            if key==keys.PERIOD {a.paused=true;a.step=true}
+            if key==keys.ARROW_LEFT {a.angle-=0.1}
+            if key==keys.ARROW_RIGHT {a.angle+=0.1}
+            if key==keys.ARROW_UP {a.radius=m.max_f64(1.2,a.radius-0.12)}
+            if key==keys.ARROW_DOWN {a.radius=m.min_f64(10.0,a.radius+0.12)}
+        }
+        _=>{}
+    }
+}
+fn Lab.frame(a:*Lab,cx:*run.Context) {
+    if a.minimized {return}
+    if !a.paused {a.seconds+=m.min_f64(0.1,cx.dt)}
+    var n=0
+    loop a.seconds>=1.0/60.0 {n+=1;a.seconds-=1.0/60.0}
+    if a.step || a.smoke {n=1;a.step=false}
+    if !a.draw(n) {a.failed=true;cx.quit()}
+    if a.smoke && a.frame_id>=72 {cx.quit()}
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let mode=if args.len>1 {args.ptr[1]} else {""}
+    var src=inspector.Source.new();defer src.destroy()
+    var a=Lab {s:retained.Scene.new(),w:world.World.new(),data:scene.Library.new(),agent:src.spawn(v.Vec3 {}),
+        unit:machine.Body.new(2,true),stage:geometry.Mesh.new(),smoke:text.eq(mode,"--smoke")}
+    defer {a.r.destroy();a.data.destroy();a.s.destroy();a.w.destroy();a.unit.destroy();a.stage.destroy();a.agent.destroy()}
+    if text.eq(mode,"--capture") {
+        if !a.setup(960,640) {return 1}
+        loop j in 0..72 {
+            if !a.draw(1) {return 2}
+            if j==22 && !save_renderer_png(&a.r,"stride.png") {return 3}
+            if j==46 && !save_renderer_png(&a.r,"plant.png") {return 4}
+        }
+        let g=a.r.gpu
+        if g==null || !g.timeline.export_csv("gait.csv") {return 5}
+        fmt.println("walk frames={} events={} dispatches={} bytes={}",a.frame_id,a.agent.steps,g.skins.runs,g.skins.bytes)
+        return 0
+    }
+    var app=run.App.new(&mem.heap) catch {return 6}
+    defer app.free()
+    run.run(app,&a,run.ControlFlow.Poll)
+    if a.failed || (a.smoke && a.frame_id<72) {return 7}
+    return 0
+}

@@ -70,27 +70,27 @@ fn insert(e: *eng.Engine, t: *mixer.Track) -> ?*fx.FxNode {
     return n
 }
 
-up fn make(e: *eng.Engine) -> ?Buses {
-    var b = Buses {}
-    let m = mixer.track_new(e, null) catch { return null }
+// Builds the buses into `b`. False on any failure, leaving what was made for `free`.
+fn build(e: *eng.Engine, b: *Buses) -> bool {
+    let m = mixer.track_new(e, null) catch { return false }
     b.master = m
-    b.music = mixer.track_new(e, m) catch { return null }
-    b.world = mixer.track_new(e, m) catch { return null }
-    b.ambience = mixer.track_new(e, m) catch { return null }
-    b.voice = mixer.track_new(e, m) catch { return null }
-    b.interface = mixer.track_new(e, m) catch { return null }
-    let rv = mixer.track_new(e, m) catch { return null }
+    b.music = mixer.track_new(e, m) catch { return false }
+    b.world = mixer.track_new(e, m) catch { return false }
+    b.ambience = mixer.track_new(e, m) catch { return false }
+    b.voice = mixer.track_new(e, m) catch { return false }
+    b.interface = mixer.track_new(e, m) catch { return false }
+    let rv = mixer.track_new(e, m) catch { return false }
     b.reverb = rv
     // Sends into the reverb, silent until a room asks for them.
     let w = b.world
     let vo = b.voice
-    if w != null { w.add_send(rv) catch { return null } w.set_send_level(0.0, 0, tween.Easing.Linear) catch {} }
-    if vo != null { vo.add_send(rv) catch { return null } vo.set_send_level(0.0, 0, tween.Easing.Linear) catch {} }
+    if w != null { w.add_send(rv) catch { return false } w.set_send_level(0.0, 0, tween.Easing.Linear) catch {} }
+    if vo != null { vo.add_send(rv) catch { return false } vo.set_send_level(0.0, 0, tween.Easing.Linear) catch {} }
     loop i in 0..BUS_COUNT {
         let t = b.track(bus_of(i))
-        if t == null { return null }
+        if t == null { return false }
         b.nodes[i] = insert(e, t)
-        if b.nodes[i] == null { return null }
+        if b.nodes[i] == null { return false }
     }
     let room = mem.heap_alloc(sizeof(fx.RoomReverb) as u64) as *fx.RoomReverb
     room.* = fx.room_reverb(e.get_sample_rate())
@@ -123,7 +123,7 @@ up fn make(e: *eng.Engine) -> ?Buses {
     let amb = b.fx(Bus.Ambience)
     if music != null { music.duck_under(voice, 0.5, 0.02, 0.05, 0.6) }
     if amb != null { amb.duck_under(voice, 0.4, 0.02, 0.05, 0.6) }
-    return b
+    return true
 }
 
 up fn Buses.group(b: *Buses, which: Bus) -> ?*eng.SoundGroup {
@@ -160,4 +160,10 @@ up fn Buses.free(b: *Buses) {
     mem.heap_free(b.night as ?*u8)
     mem.heap_free(b.mono as ?*u8)
     b.* = Buses {}
+}
+
+up fn make(e: *eng.Engine) -> ?Buses {
+    var b = Buses {}
+    if !build(e, &b) { b.free() return null }
+    return b
 }

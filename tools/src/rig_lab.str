@@ -1,0 +1,107 @@
+//! Validate actual vertex and velocity inputs after synchronized offscreen submission.
+use articulation
+use kit.strata3d.assets.gltf
+use kit.strata3d.gpu.deformation as def
+use kit.strata3d.render.render
+use kit.strata3d.render.animation
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.anim.skin
+use kit.math.linalg as v
+use std.fmt
+use std.math
+
+fn distance(x:v.Vec3,y:v.Vec3) -> f64 {
+    let d=x.sub(y)
+    return math.sqrt(d.dot(d))
+}
+up fn main() -> i64 {
+    var bytes=articulation.payload();defer bytes.free()
+    var encoded=articulation.binary(bytes.slice());defer encoded.free()
+    var asset=gltf.decode_glb(encoded.slice()) catch {return 1}
+    defer asset.destroy()
+    let p=&asset.meshes.ptr[0].primitives.ptr[0]
+    let shape=p.shape
+    if shape==null {return 2}
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(480,270) || !r.select(render.Backend.Vulkan) {return 3}
+    let g=r.gpu
+    if g==null {return 4}
+    g.taa=true;g.capture_motion=true;g.shadows=true;g.indirect=true;g.profile.enabled=true
+    shape.source[2].weights=[0.63713,0.36287,0.0,0.0]
+    shape.source[2].joints=[0,1,0,0]
+    let slot=def.create(g,&p.mesh,shape.source,shape.deltas,2,true)
+    if slot==null || g.store_mesh(slot,&p.mesh)!=null {return 5}
+    var invalid=[v.Mat4.identity();2];var value=[0.0]
+    let bad=def.Sample {palette:invalid[0..2],weights:value[0..1]}
+    invalid[0].m[3]=1e45
+    if def.update(g,slot,bad,bad) {return 19}
+    invalid[0].m[3]=0.0;value[0]=1e55
+    if def.update(g,slot,bad,bad) || g.skins.jobs.ptr[0].ready {return 20}
+    var peak=0.0
+    var ids=[34 as u64]
+    var last=[v.Mat4.identity();2];var prior=[0.0]
+    loop frame in 0..33 {
+        let t=(if frame==32 {31} else {frame}) as f64/31.0
+        var pose=[v.Mat4.identity();2]
+        pose[1].m[0]=if frame<15 {1.1} else {-1.2}
+        pose[1].m[1]=0.25;pose[1].m[3]=0.9*t
+        pose[1].m[4]=0.33;pose[1].m[5]=0.7;pose[1].m[7]=0.3*t
+        var weights=[t]
+        let a=def.Sample {palette:pose[0..2],weights:weights[0..1]}
+        let b=def.Sample {palette:last[0..2],weights:prior[0..1]}
+        if !def.update(g,slot,a,b) {return 6}
+        r.begin(render.Camera {eye:v.vec3(0.0,0.8,-4.0),focal:1.0},0)
+        var row=[material.Instance {}]
+        if !g.enqueue(slot,row[0..1]) || !g.track(ids[0..1]) {return 7}
+        r.finish()
+        if r.failed_gpu || g.motion_pixels()==null {return 8}
+        let job=&g.skins.jobs.ptr[0]
+        let ptr=job.audit.mapped
+        if ptr==null {return 9}
+        let entry=&g.meshes.ptr[slot]
+        loop i in 0..2 {
+            let s=if i==0 {a} else {b}
+            var out=[skin.DeformedVertex {};4]
+            let box=skin.deform_mesh(shape.source,shape.deltas,s.weights,s.palette,out[0..4])
+            if !box.valid {return 10}
+            let base=&ptr[i*entry.prior_offset as i64] as *geometry.Vertex
+            loop k in 0..4 {
+                let x=base[k];let y=out[k]
+                let n=v.vec3(x.normal[0] as f64,x.normal[1] as f64,x.normal[2] as f64)
+                let tan=v.vec3(x.tangent[0] as f64,x.tangent[1] as f64,x.tangent[2] as f64)
+                let error=math.max_f64(distance(x.point(),y.pos),math.max_f64(distance(n,y.normal),distance(tan,y.tangent)))
+                if !(error<0.00005) || x.tangent[3] as f64!=y.tangent_sign || x.uv[0]!=p.mesh.vertices.ptr[k].uv[0] {
+                    fmt.println("diverged frame={} previous={} vertex={} error={}",frame,i,k,error)
+                    return 11
+                }
+                if i==0 {
+                    let d=x.point().sub(entry.center)
+                    if math.abs_f64(d.x)>entry.extent.x || math.abs_f64(d.y)>entry.extent.y || math.abs_f64(d.z)>entry.extent.z {return 12}
+                }
+                peak=math.max_f64(peak,error)
+            }
+        }
+        last=pose;prior=weights
+    }
+    if g.skins.runs!=33 || g.skins.vertices!=132 {return 13}
+    var history=animation.Track.new();defer history.destroy()
+    let views=[0 as u64,1,0,1,0,1,0,0,0]
+    let serials=[1 as u64,1,2,2,3,4,4,5,6]
+    let expected=[0,1,0,1,4,5,6,6,8]
+    loop i in 0..views.len {
+        if !r.select_view(views[i],480,270) {return 14}
+        var palette=[v.Mat4.identity();2];var morph=[i as f64*0.1]
+        let s=def.Sample {palette:palette[0..2],weights:morph[0..1]}
+        if !history.stage(&r,slot,serials[i],i==8,s) {return 15}
+        let words=&g.skins.jobs.ptr[0].words
+        if math.abs_f64(words.ptr[words.len-1] as f64-expected[i] as f64*0.1)>1e-6 {return 16}
+        r.begin(render.Camera {eye:v.vec3(0.0,0.8,-4.0),focal:1.0},0)
+        var row=[material.Instance {}]
+        if !g.enqueue(slot,row[0..1]) || !g.track(ids[0..1]) {return 17}
+        r.finish()
+        if i!=4 && !history.commit(&r,s,i!=2) {return 18}
+    }
+    fmt.println("GPU_SKIN_OK peak={} dispatches={} bytes={} vertices={}",peak,g.skins.runs,g.skins.bytes,g.skins.vertices)
+    return 0
+}

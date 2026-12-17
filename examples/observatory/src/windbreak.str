@@ -1,0 +1,171 @@
+//! West and east pine stands. The mesh used for planting and the mesh
+//! viewed from under the span share the same diagonal at every grid cell.
+use kit.strata3d.mesh.botany
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.assets.world
+use kit.strata3d.core.geometry
+use kit.strata3d.core.texture
+use kit.strata3d.render.palette
+use kit.strata3d.render.scene
+use kit.strata3d.terrain.terrain_gen as terrain
+use kit.procgen.sample
+use kit.math.linalg as v
+use std.math as m
+use std.mem
+use route
+
+fn at(x:f64,z:f64,district:bool) -> f64 {
+    let t=m.abs_f64(x)
+    let bend=terrain.noise2(0.055*x,0.089*z,183)
+    let edge=m.min_f64(m.min_f64(t-9.3-3.7*m.sin(z*0.18),67.0-t),m.min_f64(z-7.0,61.0-z))
+    let coast=m.min_f64(edge,edge-3.6*bend-1.7*m.sin(t*0.72+z*0.41))
+    let old=m.min_f64(m.min_f64(t-10.0-2.9*m.sin(z*0.124),67.0-t),m.min_f64(z-7.0,61.0-z))
+    let h=9.1+sample.smoothstep(12.0,38.0,z)*(7.3+3.1*m.sin(x*0.18+z*0.1))+
+        2.46*terrain.noise2(0.096*x,0.096*z,153)+0.49*terrain.noise2(0.46*x,0.46*z,526)
+    if !district {return -8.0+(h+8.0)*sample.smoothstep(0.5,8.5,old)}
+    let shelf=terrain.noise2(x*0.21+0.29*bend,z*0.32,724)
+    let grit=terrain.noise2(x*0.96,z*0.87,215)
+    let plateau=h+0.37*shelf+0.097*grit
+    let lip=sample.smoothstep(0.5,10.2,coast+0.41*shelf+0.13*grit)
+    // Bedded shelves break up the steep, formerly smooth shoreline.
+    let cliff=lip*(1.0-lip)
+    return -8.0+(plateau+8.0)*lip+cliff*(0.85*m.sin(34.0*lip+2.0*shelf)+0.49*grit)
+}
+fn ground(x:f64,z:f64,district:bool) -> f64 {
+    let step=if district {0.5} else {1.0}
+    let i=m.floor(x/step)*step;let j=m.floor(z/step)*step
+    let a=(x-i)/step;let b=(z-j)/step
+    let lo=at(i,j,district);let hi=at(i+step,j+step,district)
+    if a>b {return lo*(1.0-a)+at(i+step,j,district)*(a-b)+hi*b}
+    return lo*(1.0-b)+at(i,j+step,district)*(b-a)+hi*a
+}
+up fn floor_at(x:f64,z:f64) -> f64 {return ground(x,z,false)}
+up fn surface(mesh:*geometry.Mesh,district:bool) {
+    let density=if district {2} else {1}
+    let step=1.0/density as f64
+    let cols=134*density+1;let rows=54*density+1
+    var arena=mem.Arena.pages(524288);defer arena.destroy()
+    let stride=cols+2
+    let samples=mem.alloc_array[f64](&arena,stride*(rows+2))
+    loop j in 0..(rows+2) {
+        loop i in 0..stride {
+            samples[j*stride+i]=at(-67.0+(i-1) as f64*step,7.0+(j-1) as f64*step,district)
+        }
+    }
+    loop j in 0..rows {
+        let z=7.0+j as f64*step
+        loop i in 0..cols {
+            let x= -67.0+i as f64*step
+            let q=(j+1)*stride+i+1
+            let dx=(samples[q+1]-samples[q-1])/(2.0*step)
+            let dz=(samples[q+stride]-samples[q-stride])/(2.0*step)
+            let n=v.vec3(-dx,1.0,-dz).normalize()
+            let k=mesh.add(v.vec3(x,samples[q],z),n,v.vec3(1.0,dx,0.0).normalize(),x,z)
+            let row=cols as u32
+            if j>0 && i>0 {mesh.face(k-row-1,k-1,k);mesh.face(k-row-1,k,k-row)}
+        }
+    }
+}
+
+up fn ridge(mesh:*geometry.Mesh) {surface(mesh,false)}
+let TYPES=6
+let PARTS=24
+up type Pines={
+    district:bool=false,trail:bool=false,models:*geometry.Mesh,loaded:i64=0,count:i64=0,triangles:i64=0,
+}
+up fn Pines.new(a:mem.Allocator) -> Pines {return Pines {models:mem.alloc_array[geometry.Mesh](a,PARTS)}}
+up fn Pines.destroy(p:*Pines) {loop i in 0..p.loaded {p.models[i].destroy()}}
+up fn Pines.plant(p:*Pines,a:mem.Allocator,w:*world.World,l:*scene.Library,high:bool) -> bool {
+    let masks=mem.alloc_array[texture.Pixels](a,2)
+    masks[0]=botany.spray(a,192,false);masks[1]=botany.spray(a,96,true)
+    var bounds=[meshopt.Bounds {};PARTS]
+    loop i in 0..PARTS {
+        let distant=i>=TYPES*2
+        let kind=if i%2==0 {botany.TRUNK} else {botany.CROWN}
+        let form=(i/2)%TYPES
+        let level=if distant {2} else if high {0} else {1}
+        let mesh=&p.models[i]
+        mesh.*=botany.build(kind,route.SEED as u64+form as u64,level)
+        p.loaded+=1
+        let tone=form as f64/(TYPES-1) as f64
+        let finish=botany.finish(kind,tone)
+        if !l.add(401,i as i32,mesh,finish) {return false}
+        bounds[i]=meshopt.compute_bounds(mesh)
+        let pad=bounds[i].hi.y*0.22
+        let extra=v.vec3(pad,0.0,pad)
+        bounds[i].lo=bounds[i].lo.sub(extra);bounds[i].hi=bounds[i].hi.add(extra)
+        bounds[i].extents=bounds[i].extents.add(extra)
+        bounds[i].sphere.radius+=extra.length()
+    }
+    // Share one texture set per silhouette and vary the scalar colour
+    // separately. No per-tree descriptor allocation.
+    loop i in 0..2 {
+        if !l.palette.add(palette.Definition {id:8900+i as u64,textures:8902+i as u64,
+            base:botany.finish(botany.CROWN,0.5),cutout:&masks[i]}) {return false}
+    }
+    let grid=sample.Cells {seed:route.SEED as u64,spacing:3.45,separation:2.62}
+    let candidates=mem.alloc_array[sample.Candidate](a,600)
+    let n=grid.query(-18,5,36,10,candidates[0..600])
+    if n==null {return false}
+    // One contiguous instanced run per mesh and tier. Per-tree bounds
+    // still drive visibility and stable cell IDs carry motion across views.
+    loop batch in 0..PARTS {
+      loop j in 0..n {
+        let c=&candidates[j]
+        let x=c.point.x;let z=c.point.y
+        let tier=if z>=39.0 {1} else {0}
+        let form=((c.id>>22)%TYPES as u64) as i64
+        if batch/2!=tier*TYPES+form {continue}
+        let y=ground(x,z,p.district)
+        if m.abs_f64(x)<18.0 || y<7.62 || (x>0.0 && x<31.0 && z<21.0) {continue}
+        if p.trail && x< -21.0 && m.abs_f64(z-25.0)<2.25 {continue}
+        let angle=(c.id&65535) as f64*0.000047937
+        let size=0.54+0.87*c.level
+        let spread=size*(0.84+0.38*((c.id>>38)&255) as f64/255.0)
+        let pose=world.Transform {position:v.vec3(x,y-0.12,z),scale:v.vec3(spread,size,spread),
+            rotation:[0.0,m.sin(angle),0.0,m.cos(angle)]}
+        let piece=batch%2
+        if piece==0 {p.count+=1}
+        let slot=batch
+        let e=w.spawn("Windbreak")
+        let id=900000+((c.y as i64*36+c.x as i64+18)*2+piece) as u64
+        if !w.set_transform(e,pose) || !w.set_mesh(e,world.MeshComponent {
+            asset_id:401,part_index:slot as i32,local_bounds:bounds[slot],
+            has_override:piece==1,material_override:botany.finish(botany.CROWN,form as f64/5.0),
+            refs:world.References {instance:id,region:4,finish:if piece==0 {0 as u64} else {8900+tier as u64}}}) {return false}
+        p.triangles+=p.models[slot].indices.len/3
+      }
+    }
+    return p.count>0
+}
+
+test "planted roots interpolate both triangles of the district terrain" {
+    var mesh=geometry.Mesh.new();defer mesh.destroy()
+    surface(&mesh,true)
+    assert(mesh.vertices.len==269*109 && mesh.indices.len==268*108*6)
+    loop j in 0..16 {
+        let row=(11+j*5)*269+45+j
+        let a=mesh.vertices.ptr[row].point()
+        let b=mesh.vertices.ptr[row+270].point()
+        loop i in 0..2 {
+            let c=mesh.vertices.ptr[row+(if i==0 {1} else {269})].point()
+            let q=a.scale(0.32).add(b.scale(0.21)).add(c.scale(0.47))
+            assert(m.abs_f64(ground(q.x,q.z,true)-q.y)<0.00001)
+        }
+    }
+}
+test "tree tiers share leaders and simplify actual boughs" {
+    loop form in 0..TYPES {
+        let seed=route.SEED as u64+form as u64
+        var previous=100000
+        var peak=0.0
+        loop lod in 0..3 {
+            var mesh=botany.build(botany.CROWN,seed,lod);defer mesh.destroy()
+            let b=meshopt.compute_bounds(&mesh)
+            assert(mesh.indices.len>96 && mesh.indices.len<previous)
+            if lod==0 {peak=b.hi.y}
+            assert(m.abs_f64(b.hi.y-peak)<0.5 && b.extents.x>0.5 && b.extents.z>0.5)
+            previous=mesh.indices.len
+        }
+    }
+}

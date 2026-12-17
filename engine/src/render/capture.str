@@ -1,0 +1,161 @@
+//! Offline reflection refresh. Supply a dedicated headless 16x16 renderer
+//! and a scene callback which submits the same objects for all six faces.
+//! Render outside an active frame and exclude the reflecting object.
+use kit.strata3d.render.render
+use kit.strata3d.core.environment
+use kit.strata3d.core.reflections as refs
+use kit.strata3d.gpu.views
+use kit.math.linalg as v
+use std.math as m
+
+up type Scene = interface {
+    fn submit(self,r:*render.Renderer) -> bool
+}
+up fn linear(x:u16) -> f32 {
+    let b=x as u32
+    let e=b>>10
+    if e>=31 { return 0.0 }
+    if e==0 { return b as f32/16777216.0 }
+    return m.f32_from_bits(((e+112)<<23) | ((b&1023)<<13))
+}
+// Motion XY and some diagnostic buffers are signed. Keep the original
+// nonnegative linear radiance conversion for probe integration.
+up fn signed_half(x:u16) -> f32 {
+    let value=linear(x&32767)
+    return if (x&32768)!=0 {-value} else {value}
+}
+up fn refresh(probe:*environment.Probe,r:*render.Renderer,scene:Scene,origin:v.Vec3,extent:v.Vec3) -> bool {
+    let g=r.gpu
+    if g==null || r.hwnd!=null || g.width!=16 || g.height!=16 || g.taa || g.probe.center[3]>0.0 { return false }
+    let old=g.capture_hdr
+    g.capture_hdr=true
+    defer { if g!=null { g.capture_hdr=old } }
+    var pixels=[[0.0 as f32;4];1536]
+    let x=v.vec3(1.0,0.0,0.0); let y=v.vec3(0.0,1.0,0.0); let z=v.vec3(0.0,0.0,1.0)
+    let dirs=[x,x.scale(-1.0),y,y.scale(-1.0),z,z.scale(-1.0)]
+    let right=[dirs[5],z,x,x,x,dirs[1]]
+    let vertical=[y,y,dirs[5],z,y,y]
+    loop face in 0..6 {
+        r.begin(render.Camera { eye:origin,right:right[face],vertical:vertical[face],forward:dirs[face],near:0.025,focal:0.5 },0)
+        if !scene.submit(r) { return false }
+        r.finish()
+        if r.failed_gpu { return false }
+        let data=g.linear_pixels()
+        if data==null { return false }
+        loop i in 0..256 {
+            loop j in 0..3 { pixels[face*256+i][j]=linear(data[4*i+j]) }
+        }
+    }
+    return probe.bake(pixels[0..1536],origin,extent)
+}
+
+up type Result = | Submitted | Busy | Unsupported | Failed
+// Submit at most one face before the main begin(). The callback owns layer
+// exclusions and must queue only opaque meshes. Freeze the centre for all six
+// faces. The previous complete cube stays visible until the last face lands.
+up type Request={
+    diffuse:bool=false,
+    owner:u64=0,revision:u64=0,side:u32=16,period:i64=60,
+    origin:v.Vec3=v.Vec3 {},extent:v.Vec3=v.Vec3 {x:1.0,y:1.0,z:1.0},
+    planar:?render.Camera=null,layers:u64=18446744073709551615,exclude:u64=0,
+}
+up fn record(r:*render.Renderer,scene:Scene,index:i64,request:Request,tick:i64) -> Result {
+    let planar=request.planar
+    let origin=request.origin;let extent=request.extent
+    if request.diffuse && (planar!=null || request.side!=16) {return Result.Failed}
+    if !refs.valid(index) || !refs.supported(request.side,planar!=null) || tick<0 {return Result.Failed}
+    let g=r.gpu
+    if g==null || g.light.filter_probe==null {return Result.Unsupported}
+    if !g.capture_ready() {return Result.Busy}
+    let c=&g.live
+    let s=&c.slots[index]
+    if s.side!=0 && (s.diffuse!=request.diffuse || s.side!=request.side || s.owner!=request.owner || s.plane!=(planar!=null)) {return Result.Failed}
+    let saved=g.clip_plane;let layers=g.view_layers;let exclusion=g.view_exclude
+    defer {if g!=null {g.clip_plane=saved;g.view_layers=layers;g.view_exclude=exclusion}}
+    g.view_layers=request.layers;g.view_exclude=request.exclude
+    c.diffuse=request.diffuse
+    c.slot=index;c.side=request.side;c.owner=request.owner
+    g.clip_plane=null
+    if planar!=null {g.clip_plane=planar.reflection_height}
+    if extent.x<=0.0 || extent.y<=0.0 || extent.z<=0.0 {return Result.Failed}
+    c.recording=true
+    defer {c.recording=false}
+    // A geometry revision invalidates the unfinished faces, never the
+    // complete image. Continuous motion freezes the box until face six.
+    if s.revision!=request.revision {s.face=0}
+    if s.face==0 {
+        s.origin=origin;s.extent=extent;s.started=tick;s.revision=request.revision
+    }
+    let x=v.vec3(1.0,0.0,0.0); let y=v.vec3(0.0,1.0,0.0); let z=v.vec3(0.0,0.0,1.0)
+    let dirs=[x,x.scale(-1.0),y,y.scale(-1.0),z,z.scale(-1.0)]
+    let right=[dirs[5],z,x,x,x,dirs[1]]
+    let vertical=[y,y,dirs[5],z,y,y]
+    let i=s.face
+    let cam=if planar!=null {planar} else {render.Camera {eye:s.origin,right:right[i],vertical:vertical[i],forward:dirs[i],near:0.025,focal:0.5}}
+    r.begin_mesh(cam)
+    // Only cube faces have a square field of view. A planar target can
+    // have square storage while covering the source camera's full frustum.
+    if planar==null {g.camera.right[3]=(2.0*cam.focal) as f32} else {
+        // Leave space for wave distortion and bilinear edges. The same
+        // projection is uploaded with the resulting image.
+        g.camera.right[3]*=0.80;g.camera.vertical[3]*=0.80
+    }
+    if !scene.submit(r) || !g.capture_submit(planar!=null) {return Result.Failed}
+    if s.face==0 {s.published=tick}
+    return Result.Submitted
+}
+up fn step(r:*render.Renderer,scene:Scene,origin:v.Vec3,extent:v.Vec3,planar:?render.Camera) -> Result {
+    return record(r,scene,if planar!=null {1} else {0},Request {origin:origin,extent:extent,planar:planar,
+        side:if planar!=null {128} else {16}},0)
+}
+
+// One successful submission per tick. Oldest deadline wins, with a
+// rotating tie break. Expose missed deadlines when demand exceeds quota.
+up type Schedule={
+    entries:[8]Request=[Request {};8],last:i64= -1,cursor:i64=0,picked:i64= -1,
+    max_pixels:u64=262144,max_bytes:u64=16777216,late:i64=0,denied:i64=0,
+}
+up fn Schedule.choose(q:*Schedule,c:*views.Capture,tick:i64) -> i64 {
+    q.picked= -1;q.late=0;q.denied=0
+    if tick<0 || tick<=q.last {return -1}
+    var used:u64=0
+    loop i in 0..8 {used+=c.slots[i].storage.size}
+    var deadline=tick
+    loop k in 0..8 {
+        let i=(k+q.cursor)%8
+        let request=&q.entries[i]
+        if request.owner==0 {continue}
+        let s=&c.slots[i]
+        let plane=request.planar!=null
+        let size=refs.bytes(request.side,plane)
+        if request.diffuse || s.diffuse || request.period<1 || size==0 || refs.pixels(request.side)/8>q.max_pixels ||
+            (s.side!=0 && (s.owner!=request.owner || s.side!=request.side || s.plane!=plane)) ||
+            (s.side==0 && used+size>q.max_bytes) {q.denied+=1;continue}
+        let stale=s.revision!=request.revision
+        let due=if !s.complete {0} else if stale || s.face!=0 {s.published} else {
+            s.published+m.max_i64(1,request.period-(if plane {0} else {5}))}
+        if s.complete && tick-s.published>request.period {q.late+=1}
+        if due<deadline || (due==deadline && q.picked<0) {
+            q.picked=i;deadline=due
+        }
+    }
+    return q.picked
+}
+up fn Schedule.advance(q:*Schedule,r:*render.Renderer,scene:Scene,tick:i64) -> Result {
+    let g=r.gpu
+    if g==null {return Result.Unsupported}
+    let i=q.choose(&g.live,tick)
+    if i<0 {return Result.Busy}
+    let status=record(r,scene,i,q.entries[i],tick)
+    if status==Result.Submitted {q.last=tick;q.cursor=(i+1)%8}
+    return status
+}
+up fn mirror(camera:render.Camera,level:f64) -> render.Camera {
+    var result=camera
+    result.reflection_height=level
+    result.eye.y=2.0*level-camera.eye.y
+    result.forward.y= -result.forward.y
+    result.vertical.y= -result.vertical.y
+    result.right.y= -result.right.y
+    return result
+}

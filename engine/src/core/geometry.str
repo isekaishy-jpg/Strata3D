@@ -13,6 +13,8 @@ up fn Vertex.point(a: Vertex) -> v.Vec3 {
 }
 
 up type Mesh = {
+    // Opt in only when winding has been verified and interiors are hidden.
+    closed:bool=false,
     vertices: vec.Vec[Vertex],
     indices: vec.Vec[u32],
     lo: v.Vec3 = v.Vec3 {},
@@ -64,6 +66,7 @@ up fn Mesh.valid(m: *Mesh) -> bool {
 up fn sphere(rings: i64, segments: i64) -> Mesh {
     var m = Mesh.new()
     if rings < 2 || segments < 3 || rings > 1024 || segments > 2048 { return m }
+    m.closed=true
     loop j in 0..(rings+1) {
         let w = j as f64 / rings as f64
         let lat = (w - 0.5) * 3.141592653589793

@@ -1,0 +1,116 @@
+use gi_scene as fixture
+use kit.strata3d.assets.volume
+use kit.strata3d.core.irradiance as ir
+use kit.strata3d.assets.transport as tr
+use kit.strata3d.assets.lightmap as bake
+use kit.math.linalg as v
+use std.fs
+use std.mem
+use std.math as m
+
+fn grid() -> volume.Grid {
+    return volume.Grid {origin:v.vec3(-2.0,0.5,-2.0),nx:5,ny:3,nz:5,pitch:1.0}
+}
+
+test "constant sky, SH normalization, visibility distance and invalid cells" {
+    assert(sizeof(ir.Probe)==16*ir.ROWS)
+    var scene=tr.Scene.new();defer scene.destroy()
+    fixture.make(&scene,fixture.SKY)
+    let p=v.vec3(0.0,1.5,0.0)
+    var f=scene.integrate(p,8,false)
+    var probe=f.resolve(p,0,0.0)
+    loop i in 0..96 {
+        let d=ir.ray(i,4).normalize()
+        assert(probe.sample(d).sub(scene.sky).length()<1e-6)
+        assert(probe.visibility(d)==1.0 && probe.visibility(d.scale(72.0))<0.000001)
+    }
+    scene.add(p,v.vec3(1.0,1.0,1.0),tr.Paint {})
+    assert(scene.place(p,1.0)==null)
+    let relocated=scene.place(p.add(v.vec3(0.9,0.0,0.0)),1.0)
+    assert(relocated!=null && relocated.x>1.0 && relocated.x<1.2)
+}
+test "quota, scroll, door, streamed edits, missed cells and alternate views" {
+    var a=volume.Volume.new(grid());defer a.destroy()
+    var b=volume.Volume.new(grid());defer b.destroy()
+    var scene=tr.Scene.new();defer scene.destroy()
+    fixture.make(&scene,fixture.SEALED)
+    let eye=v.vec3(0.0,1.5,0.0)
+    let n=v.vec3(1.0,0.0,0.0)
+    let p=v.vec3(-0.55,1.5,0.0)
+    assert(a.update(&scene,eye,1,4,0,4,false)==4)
+    assert(a.update(&scene,eye,1,4,0,4,false)==0)
+    assert(a.update(&scene,eye,2,75,0,4,false)==71)
+    assert(a.query(p,n,2).light.length()<0.001)
+    assert(b.query(p,n,2).weight==0.0)
+    fixture.make(&scene,fixture.OPEN)
+    a.mark(v.vec3(-3.0,0.0,-3.0),v.vec3(0.0,3.0,3.0))
+    assert(a.query(p,n,3).light.length()<0.001)
+    assert(a.update(&scene,eye,3,64,0,8,false)==45)
+    assert(a.query(p,n,3).light.x>0.25)
+    a.relight()
+    assert(a.update(&scene,eye,4,1,0,4,true)==1)
+    assert(a.scroll(v.vec3(1.2,1.5,0.0))==15)
+    assert(a.scroll(v.vec3(1.25,1.5,0.0))==0)
+    assert(a.scroll(v.vec3(-10.0,1.5,0.0))==75)
+    assert(b.grid.origin.x== -2.0)
+    assert(volume.query(&a,null,p,n,scene.sky,6).sub(scene.sky).length()<0.000001)
+}
+test "one-cell streaming, exact dependencies and atomic corruption rejection" {
+    var a=volume.Volume.new(grid());defer a.destroy()
+    var b=volume.Volume.new(grid());defer b.destroy()
+    var scene=tr.Scene.new();defer scene.destroy()
+    fixture.make(&scene,fixture.OPEN)
+    let p=v.vec3(-1.0,1.5,0.0)
+    let n=v.vec3(1.0,0.0,0.0)
+    let path="irradiance-pages-test.s3gi";defer {fs.delete_file(path)}
+    let deps=bake.Dependencies {geometry:1,lighting:2,materials:3}
+    assert(!bake.save(path,&a,deps))
+    assert(a.update(&scene,p,0,75,0,4,false)==75 && bake.save(path,&a,deps))
+    var changed=deps
+    changed.geometry=7;assert(bake.open(path,grid(),changed)==null)
+    changed=deps;changed.materials=7;assert(bake.open(path,grid(),changed)==null)
+    changed=deps;changed.lighting=7;assert(bake.open(path,grid(),changed)==null)
+    let handle=bake.open(path,grid(),deps)
+    if handle==null {panic("read bake")}
+    var file:bake.Reader=handle
+    assert(!file.page(&b,-1,1))
+    assert(file.page(&b,36,1) && file.file.bytes==bake.HEADER+bake.PAGE)
+    assert(b.query(p,n,1).weight>0.0 && b.query(p,n,1).weight<1.0)
+    loop j in 0..75 {assert(file.page(&b,j,2))}
+    assert(b.query(p,n,2).light.sub(a.query(p,n,2).light).length()<1e-7)
+    file.close()
+    var buf=mem.Arena.new(&mem.heap);defer buf.destroy()
+    let bytes=fs.read_file(path,&buf) catch {panic("read")}
+    bytes.ptr[bake.HEADER+38]=bytes.ptr[bake.HEADER+38]^1
+    fs.write_file(path,bytes) catch {panic("write")}
+    let bad=bake.open(path,grid(),deps)
+    if bad==null {panic("read damaged page table")}
+    var damaged:bake.Reader=bad;defer damaged.close()
+    let stamp=b.cells.ptr[0].stamp
+    assert(!damaged.page(&b,0,3) && b.cells.ptr[0].stamp==stamp)
+    assert(damaged.page(&b,1,3))
+}
+
+test "cascades share a quota, cover missing pages and follow the sun" {
+    var scene=tr.Scene.new();defer scene.destroy()
+    fixture.make(&scene,fixture.SKY)
+    var a=volume.Cascades.new(grid(),volume.Grid {origin:v.vec3(-6.0,-1.5,-6.0),nx:5,ny:3,nz:5,pitch:3.0})
+    defer a.destroy()
+    let eye=v.vec3(0.0,1.5,0.0)
+    let n=v.vec3(0.0,1.0,0.0)
+    assert(a.follow(&scene,eye,0,4,0,4,false)==4)
+    assert(a.follow(&scene,eye,0,4,0,4,false)==0)
+    assert(a.near.edits==3 && a.outer.edits==1)
+    assert(a.follow(&scene,eye,1,150,0,4,false)==146)
+    let dark=v.Vec3 {}
+    loop i in 0..35 {
+        let p=eye.add(v.vec3(i as f64*0.1,0.0,0.0))
+        assert(volume.query(&a.near,&a.outer,p,n,dark,2).sub(scene.sky).length()<1e-6)
+    }
+    scene.sun.dir=v.vec3(1.0,0.0,0.0)
+    assert(a.follow(&scene,eye,2,1,0,4,false)==1 && a.changed==1)
+    let far=v.vec3(500.0,6.0,0.0)
+    assert(a.follow(&scene,far,3,0,0,4,false)==0)
+    assert(a.near.query(far,n,3).weight==0.0 && a.outer.query(far,n,3).weight==0.0)
+    assert(volume.query(&a.near,&a.outer,far,n,scene.sky,3).sub(scene.sky).length()<1e-6)
+}

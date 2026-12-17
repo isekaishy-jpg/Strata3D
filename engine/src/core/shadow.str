@@ -1,0 +1,286 @@
+//! Reverse-Z cascades, spots and full cubes. Defaults keep the original
+//! first sun and eight projections. Opt in to larger budgets per view.
+use kit.strata3d.core.shadow_layout as layout
+use kit.math.linalg as v
+use kit.strata3d.core.material
+use kit.strata3d.core.lighting
+use std.math
+
+up type Atlas = {
+    config: [4]f32 = [0.0;4], // count, depth bias in texels, resolution, reserved
+    views: [32]material.Camera = [material.Camera {};32],
+    tiles:[32][4]u32=[[0;4];32], // origin XY, usable resolution, guard width
+    // Low byte is the first atlas tile. High byte is 1 (spot), 1..4
+    // (sun cascades) or 6 (cube). Zero skips the lookup altogether.
+    ranges:[256]u32=[0;256],
+}
+
+fn row(d: v.Vec3, w: f64) -> [4]f32 {
+    return [d.x as f32,d.y as f32,d.z as f32,w as f32]
+}
+
+fn direction(a: [4]f32) -> v.Vec3 { return v.vec3(a[0] as f64,a[1] as f64,a[2] as f64) }
+
+fn projection(eye: v.Vec3, forward: v.Vec3, scale: f64, near: f64, idx: i64) -> material.Camera {
+    let axis = if math.abs_f64(forward.y)>0.98 { v.vec3(0.0,0.0,1.0) } else { v.vec3(0.0,1.0,0.0) }
+    let right = axis.cross(forward).normalize()
+    let vertical = forward.cross(right)
+    return material.Camera { right:row(right,scale),vertical:row(vertical,-scale),
+        forward:row(forward,near),eye:row(eye,-1.0-idx as f64) }
+}
+
+up let BUDGET:i64=32
+up type Selection = {
+    width:i64=2048,height:i64=1024,limit:i64=8,suns:i64=1,guard:i64=0,
+    adaptive:bool=false,requested:[256]u32=[0;256],
+    // Cap physical tile coverage. A negative budget uses the full atlas.
+    pixels:i64= -1, bias:f64=1.25, fade:f64=0.0,
+    camera_fit:bool=false, camera:material.Camera=material.Camera {},
+    split:f64=0.65, disabled:[256]bool=[false;256], priority:[256]u32=[0;256], stable:[256]u64=[0;256] }
+fn sun_views(a:*Atlas,order:*Selection,center:v.Vec3,radius:f64,sun:v.Vec3,
+            idx:i64,first:i64,count:i64,res:i64) {
+    loop i in 0..count {
+        var scale=radius/(1<<(count-1-i)) as f64
+        var focus=center
+        var span=radius
+        let cam=&order.camera
+        if order.camera_fit && cam.forward[3]>0.0 && cam.right[3]!=0.0 && cam.vertical[3]!=0.0 {
+            // Bound the frustum slice with a sphere. The extent only
+            // changes with the lens, keeping texel pitch stable on turns.
+            let near=math.min_f64(cam.forward[3] as f64,radius)
+            let u=(i+1) as f64/count as f64
+            let weight=math.max_f64(0.0,math.min_f64(order.split,1.0))
+            let far=(1.0-weight)*(near+(radius-near)*u)+weight*near*math.pow_f64(radius/near,u)
+            let x=far/cam.right[3] as f64; let y=far/cam.vertical[3] as f64
+            scale=math.ceil(16.0*math.sqrt(x*x+y*y+0.25*far*far)*1.1)/16.0
+            focus=direction(cam.eye).add(direction(cam.forward).scale(far*0.5))
+            span=math.max_f64(radius,scale)
+        }
+        let plane=projection(focus,sun.scale(-1.0),1.0/scale,-0.25/span,idx)
+        let r=direction(plane.right)
+        let u=direction(plane.vertical)
+        let texel=scale*2.0/res as f64
+        let x=math.floor(focus.dot(r)/texel+0.5)*texel
+        let y=math.floor(focus.dot(u)/texel+0.5)*texel
+        let origin=r.scale(x).add(u.scale(y)).add(sun.scale(focus.dot(sun)+span*2.0))
+        a.views[first+i]=projection(origin,sun.scale(-1.0),1.0/scale,-0.25/span,idx)
+    }
+}
+
+fn pitch(value:i64) -> i64 {
+    return if value<=128 {128} else if value<=256 {256} else if value<=512 {512} else {1024}
+}
+type Candidate={index:i64,priority:u32,score:f64,id:u64,sun:bool}
+fn ahead(a:Candidate,b:Candidate) -> bool {
+    if a.sun!=b.sun {return a.sun}
+    if a.priority!=b.priority {return a.priority>b.priority}
+    if a.score!=b.score {return a.score>b.score}
+    return a.id<b.id
+}
+// A light's weight at the camera: luminance × (range / distance)², distance floored at half a metre.
+up fn importance[L](light:L,eye:v.Vec3) -> f64 {
+    let p=light.source
+    let luminance=0.2126*light.rgb[0] as f64+0.7152*light.rgb[1] as f64+0.0722*light.rgb[2] as f64
+    let reach=p[3] as f64
+    let distance=math.max_f64(0.5,direction(p).sub(eye).length())
+    return luminance*(reach/distance)*(reach/distance)
+}
+fn held(old:*layout.Placement,owner:u64) -> bool {
+    loop k in 0..old.count {if old.slots[k].owner==owner {return true}}
+    return false
+}
+up fn allocate[T](scene:*T,center:v.Vec3,extent:f64,requested:i64,resolution:i64,
+                   order:*Selection,old:*layout.Placement) -> Atlas {
+    var space=layout.Space.new(order.width,order.height,order.pixels,order.limit,old)
+    var a=Atlas {}
+    var candidates=[Candidate {index:0,priority:0,score:0.0,id:0,sun:false};256]
+    var active=0
+    loop i in 0..(scene.count as i64) {
+        if order.disabled[i] {continue}
+        let sun=i<scene.distant as i64
+        var score=0.0
+        if !sun && order.adaptive {
+            let p=scene.lights[i].source
+            let distance=direction(p).sub(direction(order.camera.eye)).length()
+            score=p[3] as f64/math.max_f64(0.001,distance)
+        } else if !sun {
+            // Importance (F5): after suns and app priorities, the brightest lights nearest the camera
+            // relative to their reach take the shadow slots, not the first submitted.
+            score=importance(scene.lights[i],direction(order.camera.eye))
+            // Hysteresis: a light shadowed last frame keeps its slot until another clearly outranks it.
+            if held(old,if order.stable[i]!=0 {order.stable[i]} else {i as u64}) {score*=1.5}
+        }
+        let item=Candidate {index:i,priority:order.priority[i],id:order.stable[i],score:score,sun:sun}
+        var j=active
+        loop j>0 && ahead(item,candidates[j-1]) {candidates[j]=candidates[j-1];j-=1}
+        candidates[j]=item;active+=1
+    }
+    let guard=math.max_i64(0,math.min_i64(16,order.guard))
+    let axes=[v.vec3(1.0,0.0,0.0),v.vec3(0.0,1.0,0.0),v.vec3(0.0,0.0,1.0)]
+    var suns=0
+    loop k in 0..active {
+        let first=space.next.count
+        if first>=space.limit {break}
+        let item=candidates[k];let i=item.index
+        if item.sun && suns>=order.suns {continue}
+        let light=scene.lights[i]
+        let c=light.cone[3] as f64
+        let origin=direction(light.source)
+        var size=pitch(resolution)
+        if order.requested[i]>0 {size=pitch(order.requested[i] as i64)} else if order.adaptive && !item.sun {
+            if item.score<0.18 {size=128} else if item.score<0.45 {size=math.min_i64(256,size)}
+        }
+        var count=if item.sun {math.max_i64(1,math.min_i64(4,requested))} else if c>0.05 {1} else {6}
+        var claimed=false
+        loop size>=128 {
+            if space.claim(old,i,item.id,count,size) {claimed=true;break}
+            if order.adaptive && size>128 {size/=2;continue}
+            if item.sun && count>1 {count-=1;continue}
+            break
+        }
+        if !claimed {continue}
+        let res=size-2*guard
+        loop j in first..(first+count) {
+            let r=space.next.slots[j]
+            a.tiles[j]=[(r.x*128+guard) as u32,(r.y*128+guard) as u32,res as u32,guard as u32]
+        }
+        a.ranges[i]=(count as u32<<8)|first as u32
+        if item.sun {
+            sun_views(&a,order,center,math.max_f64(0.1,extent),origin,i,first,count,res)
+            suns+=1
+        } else {
+            let near=math.max_f64(0.001,light.source[3] as f64*0.002)
+            if count==1 {
+                a.views[first]=projection(origin,direction(light.cone),c/math.sqrt(1.0-c*c),near,i)
+            } else {
+                loop j in 0..3 {
+                    a.views[first+2*j]=projection(origin,axes[j],1.0,near,i)
+                    a.views[first+2*j+1]=projection(origin,axes[j].scale(-1.0),1.0,near,i)
+                }
+            }
+        }
+    }
+    old.*=space.next
+    a.config=[old.count as f32,math.max_f64(0.0,order.bias) as f32,pitch(resolution) as f32,math.max_f64(order.fade,0.0) as f32]
+    return a
+}
+up fn prioritized[T](scene:*T,center:v.Vec3,extent:f64,requested:i64,resolution:i64,order:*Selection) -> Atlas {
+    var empty=layout.Placement {}
+    return allocate(scene,center,extent,requested,resolution,order,&empty)
+}
+
+up fn configured[T](scene:*T,center:v.Vec3,extent:f64,requested:i64,resolution:i64) -> Atlas {
+    var order=Selection {}
+    return prioritized(scene,center,extent,requested,resolution,&order)
+}
+
+test "sun reservation, importance, priority and stable identity choose complete cubes" {
+    var l=lighting.Scene {}
+    let c=v.vec3(1.0,1.0,1.0)
+    l.directional(c,c)
+    l.point(c,5.0,c); l.point(c,6.0,c)
+    var s=Selection {}
+    // Without priorities, importance (F5): at the same spot, the light reaching further wins.
+    let a=prioritized(&l,c,1.0,1,512,&s)
+    assert(a.ranges[1]==0 && a.ranges[2]==1537)
+    s.priority[2]=1
+    let b=prioritized(&l,c,1.0,2,512,&s)
+    assert(b.ranges[1]==0 && b.ranges[2]==1538)
+    s.priority[1]=1; s.stable[1]=55; s.stable[2]=33
+    let d=prioritized(&l,c,1.0,1,512,&s)
+    assert(d.ranges[2]==1537)
+    let e=prioritized(&l,c,1.0,3,512,&s)
+    assert(e.ranges[1]==0 && e.ranges[2]==0)
+}
+
+// Add a two-texel overlap along every cube edge. Cover the whole
+// receiver-plane kernel on the chosen face, even on exact diagonal rays.
+// The wider projection feeds both caster rejection and receiver sampling.
+up fn Atlas.guard(a:*Atlas) {
+    loop i in 0..256 {
+        let range=a.ranges[i]
+        if (range>>8)!=6 { continue }
+        let first=(range & 255) as i64
+        loop j in first..(first+6) {
+            let scale=(1.0-2.0*math.max_i64(2,a.tiles[j][3] as i64) as f64/a.tiles[j][2] as f64) as f32
+            a.views[j].right[3]=scale
+            a.views[j].vertical[3]= -scale
+        }
+    }
+}
+
+test "diagonal cube rays leave room for every 4x4 shadow tap" {
+    var lights=lighting.Scene {}
+    lights.point(v.vec3(0.0,0.0,0.0),5.0,v.vec3(1.0,1.0,1.0))
+    loop i in 0..3 {
+        var atlas=configured(&lights,v.vec3(0.0,0.0,0.0),1.0,1,128<<i)
+        atlas.guard()
+        loop face in 0..6 {
+            let m=atlas.views[face]
+            assert(m.right[3]== -m.vertical[3] && (1.0-m.right[3] as f64)*atlas.config[2] as f64>=4.0)
+        }
+    }
+}
+
+up fn cascaded[T](scene:*T,center:v.Vec3,extent:f64,requested:i64) -> Atlas {
+    return configured(scene,center,extent,requested,512)
+}
+
+up fn prepare[T](scene:*T,center:v.Vec3,extent:f64) -> Atlas {
+    return cascaded(scene,center,extent,1)
+}
+
+test "atlas maps full cubes and leaves overflowing receivers unshadowed" {
+    var s=lighting.Scene {}
+    let x=v.vec3(1.0,0.0,0.0)
+    let y=v.vec3(0.0,1.0,0.0)
+    assert(s.directional(y,x))
+    assert(s.point(x,5.0,y))
+    assert(s.point(y,4.0,x))
+    assert(s.spot(x,y,3.0,x,0.9,0.7))
+    let a=prepare(&s,x,9.0)
+    assert(a.ranges[0]==256 && a.ranges[1]==1537 && a.ranges[2]==0 && a.ranges[3]==263)
+    let b=cascaded(&s,x,9.0,4)
+    assert(b.ranges[0]==1024 && b.ranges[1]==0 && b.ranges[3]==260)
+}
+
+test "camera fit, budgeted sun and no partial local shadows" {
+    var l=lighting.Scene {}; let c=v.vec3(1.0,1.0,1.0)
+    l.directional(c,c);l.point(c,3.0,c)
+    var s=Selection {pixels:3*256*256,camera_fit:true}
+    s.camera.forward=[0.0,0.0,1.0,0.04]
+    s.camera.right=[1.0,0.0,0.0,1.1];s.camera.vertical=[0.0,1.0,0.0,-1.9]
+    let a=prioritized(&l,c,65.0,4,256,&s)
+    assert(a.config[0]==3.0 && a.ranges[0]==768 && a.ranges[1]==0)
+    assert(a.views[0].right[3]>a.views[1].right[3] && a.views[1].right[3]>a.views[2].right[3])
+    s.disabled[0]=true
+    assert(prioritized(&l,c,65.0,4,256,&s).config[0]==0.0)
+}
+
+test "importance ranks by brightness and reach over distance, with hysteresis" {
+    let eye=v.vec3(0.0,0.0,0.0)
+    var near=lighting.Scene {}
+    near.point(v.vec3(0.0,0.0,2.0),4.0,v.vec3(1.0,1.0,1.0))
+    near.point(v.vec3(0.0,0.0,20.0),4.0,v.vec3(1.0,1.0,1.0))
+    near.point(v.vec3(0.0,0.0,20.0),4.0,v.vec3(8.0,8.0,8.0))
+    let a=importance(near.lights[0],eye);let b=importance(near.lights[1],eye);let c=importance(near.lights[2],eye)
+    assert(a>b && c>b && c==b*8.0)
+    // One cube fits (limit 6 faces): the nearest light takes it with no history.
+    var s=Selection {limit:6}
+    s.camera.eye=[0.0,0.0,0.0,0.0]
+    var none=layout.Placement {}
+    let first=allocate(&near,eye,1.0,1,512,&s,&none)
+    assert(first.ranges[0]!=0 && first.ranges[1]==0 && first.ranges[2]==0)
+    // Light 1 held the slot last frame: a rival less than 1.5 times stronger does not take it...
+    var close=lighting.Scene {}
+    close.point(v.vec3(0.0,0.0,4.0),4.0,v.vec3(1.0,1.0,1.0))
+    close.point(v.vec3(0.0,0.0,3.6),4.0,v.vec3(1.0,1.0,1.0))
+    var last=layout.Placement {count:1}
+    last.slots[0].owner=0
+    let kept=allocate(&close,eye,1.0,1,512,&s,&last)
+    assert(kept.ranges[0]!=0 && kept.ranges[1]==0)
+    // ...but a clearly stronger one does.
+    close.lights[1].rgb=[4.0,4.0,4.0,close.lights[1].rgb[3]]
+    let taken=allocate(&close,eye,1.0,1,512,&s,&last)
+    assert(taken.ranges[0]==0 && taken.ranges[1]!=0)
+}

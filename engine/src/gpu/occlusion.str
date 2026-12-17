@@ -1,0 +1,89 @@
+//! Optional same-view depth proof. All draws are ordinary indexed draws.
+//! Only explicitly authored opaque, static, two-sided ranges qualify as
+//! occluders. Never consume a previous frame or another camera's image.
+use std.math
+use kit.vk.api as vk
+use kit.strata3d.gpu.rendering
+use kit.strata3d.gpu.barriers
+use kit.strata3d.gpu.resources.Lighting
+use kit.strata3d.gpu.resources.Buffer
+use kit.strata3d.gpu.visibility
+use kit.strata3d.gpu.family
+use kit.strata3d.core.material
+
+up fn bytes(width:u32,height:u32) -> u64 {
+    var w=width;var h=height;var size:u64=0
+    loop w>1 || h>1 {
+        w=(w+1)/2;h=(h+1)/2
+        size+=((w as u64*h as u64+3)/4)*16
+    }
+    return size
+}
+up fn ensure[Device](g:*Device,t:*Lighting) -> bool {
+    let a=&t.blockers
+    if a.frame.ready() {return true}
+    // Blockers are rebuilt every frame: one image shared by every view (vulkan ROLE_BLOCKERS).
+    if !g.shared_image(7,&a.color,visibility.FORMAT,vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|
+        vk.VK_IMAGE_USAGE_SAMPLED_BIT,vk.VK_IMAGE_ASPECT_COLOR_BIT,1,g.width,g.height) {return false}
+    a.frame=rendering.Target {depth:g.scratch.view,depth_image:g.scratch.handle}
+    a.frame.colors[0]=a.color.view; a.frame.images[0]=a.color.handle
+    return g.light.bind_image(g.d,&g.f,a.color.view,t.atlas.view,[a.color.view;3],
+        t.grid.handle,t.grid.size,t.materials.handle,t.materials.size,&a.pool,&a.descriptor)
+}
+up fn eligible[Device](g:*Device,i:i64) -> bool {
+    let d=&g.draws.ptr[i]
+    let mesh=&g.meshes.ptr[d.id]
+    if !mesh.occluder || d.cull || d.specialist!=2 || d.family_id==family.MASKED ||
+        mesh.prior_offset!=0 || d.maps!=0 {return false}
+    if !g.hint_occluders {return true}
+    loop j in 0..(d.count as i64) {if g.early_blocker(d.first as i64+j) {return true}}
+    return false
+}
+up fn any_draw[Device](g:*Device) -> bool {
+    loop i in 0..g.draws.len {if eligible(g,i) {return true}}
+    return false
+}
+up fn record[Device](g:*Device,t:*Lighting,cmd:vk.VkCommandBuffer,stream:*Buffer,start:u64) {
+    let a=&t.blockers
+    let layout=g.light.layout
+    var clear=[vk.VkClearValue {};2]
+    g.begin_rendering(cmd,&g.light.pass,&a.frame,vk.VkRect2D {extent:vk.VkExtent2D {width:g.width,height:g.height}},&clear[0])
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,g.light.linear_depth)
+    g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&t.descriptor,0,null)
+    g.f.cmdPushConstants(cmd,layout,visibility.STAGES,0,64,&g.camera as *u8)
+    loop i in 0..g.draws.len {
+        let d=&g.draws.ptr[i]
+        let mesh=&g.meshes.ptr[d.id]
+        if !eligible(g,i) {continue}
+        var buffers=[mesh.storage.handle,stream.handle,stream.handle]
+        var offsets=[mesh.storage.offset,start,start+g.instances.len as u64*sizeof(material.Instance) as u64]
+        g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_GRAPHICS,layout,1,1,&g.sampling_layout.table,0,null)
+        g.f.cmdBindVertexBuffers(cmd,0,3,&buffers[0],&offsets[0])
+        g.f.cmdBindIndexBuffer(cmd,mesh.storage.handle,mesh.storage.offset+mesh.index_offset,vk.VK_INDEX_TYPE_UINT32)
+        g.f.cmdDrawIndexed(cmd,mesh.index_count,d.count,0,0,d.first)
+        g.occluder_draws+=1
+        if g.profile.enabled {g.profile.commands+=1;g.profile.draws+=1;g.profile.sets+=1}
+    }
+    g.end_rendering(cmd)
+    var reuse=vk.VkMemoryBarrier {srcAccessMask:vk.VK_ACCESS_SHADER_READ_BIT,
+        dstAccessMask:vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT}
+    barriers.global(&g.f,cmd,vk.VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,&reuse)
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.pyramid)
+    g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&a.descriptor,0,null)
+    var w=g.width;var h=g.height
+    var src:u32=0;var dst=g.pyramid_start
+    let compute=vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    let write=vk.VK_ACCESS_SHADER_WRITE_BIT
+    var step=vk.VkMemoryBarrier {srcAccessMask:write,dstAccessMask:vk.VK_ACCESS_SHADER_READ_BIT|write}
+    if g.profile.enabled {g.profile.pipelines+=2;g.profile.sets+=2}
+    loop w>1 || h>1 {
+        var args=[0 as u32;16]
+        args[0]=math.f32_to_bits(w as f32);args[1]=math.f32_to_bits(h as f32);args[2]=src;args[3]=dst
+        g.f.cmdPushConstants(cmd,layout,visibility.STAGES,0,64,&args[0] as *u8)
+        w=(w+1)/2;h=(h+1)/2
+        g.f.cmdDispatch(cmd,(w+7)/8,(h+7)/8,1)
+        barriers.global(&g.f,cmd,compute,compute,&step)
+        if g.profile.enabled {g.profile.dispatches+=1}
+        src=dst;dst+=(w*h+3)/4
+    }
+}

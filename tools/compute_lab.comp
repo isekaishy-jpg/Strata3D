@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WRITE_MASKS
+#include "../shaders/lights.glsl"
+#include "../shaders/climate.glsl"
+// Tool-only parity checks using the production oceanVertex and grid ABI.
+// Simulation uses one alive prefix per group, preserving the source order.
+layout(local_size_x=128) in;
+shared uint alive[128];
+void main(){
+    uint i=gl_GlobalInvocationID.x, lane=gl_LocalInvocationID.x;
+    vec4 a=uintBitsToFloat(grid.masks[i*2u]);
+    vec4 b=uintBitsToFloat(grid.masks[i*2u+1u]);
+    if(grid.flags==0u){
+        vec3 p=a.xyz,n;
+        oceanVertex(p,n);
+        grid.masks[16384u+i*2u]=floatBitsToUint(vec4(p,0));
+        grid.masks[16385u+i*2u]=floatBitsToUint(vec4(n,0));
+        return;
+    }
+    float dt=grid.environment.z;
+    vec3 wind=vec3(1.2,0,.6);
+    b.xyz=wind+(b.xyz-wind)*exp(-dt*.2)+vec3(0,-9.81,0)*dt;
+    a.xyz+=b.xyz*dt;
+    if(a.y<0.){a.y=0.;if(b.y<0.) b.y*=-.32;}
+    a.w+=dt;
+    bool keep=a.w<b.w;
+    alive[lane]=keep?1u:0u;
+    barrier();
+    for(uint step=1u;step<128u;step*=2u){
+        uint add=lane>=step?alive[lane-step]:0u;
+        barrier();alive[lane]+=add;barrier();
+    }
+    if(keep){
+        uint offset=16384u+2u*(i-lane+alive[lane]-1u);
+        grid.masks[offset]=floatBitsToUint(a);
+        grid.masks[offset+1u]=floatBitsToUint(b);
+    }
+    if(lane==127u)grid.masks[32768u+gl_WorkGroupID.x]=uvec4(alive[lane]);
+}

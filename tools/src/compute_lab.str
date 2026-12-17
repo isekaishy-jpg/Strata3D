@@ -1,0 +1,155 @@
+//! Offline verification only. No diagnostic pipeline in the shipping kit.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vulkan as device
+use kit.strata3d.render.render
+use kit.strata3d.effects.particles
+use kit.strata3d.water.waves
+use kit.math.linalg as v
+use std.mem
+use std.time
+use std.fs
+use std.fmt
+use std.math as m
+
+let BASE:i64=(device.MASK_OFFSET/16) as i64
+let ROWS:i64=BASE+32768+64+136
+fn run(g:*device.Gpu,cmd:vk.VkCommandBuffer,fence:vk.VkFence) -> bool {
+    var c=cmd
+    var f=fence
+    var submission=vk.VkSubmitInfo {commandBufferCount:1,pCommandBuffers:&c}
+    return g.f.resetFences(g.d,1,&f)==0 && g.f.queueSubmit(g.queue,1,&submission,f)==0 &&
+        g.f.waitForFences(g.d,1,&f,1,vk.VK_WHOLE_SIZE)==0
+}
+fn row(a:v.Vec3,t:f64) -> [4]f32 {return [a.x as f32,a.y as f32,a.z as f32,t as f32]}
+fn distance(a:[4]f32,b:v.Vec3) -> f64 {
+    return v.vec3(a[0] as f64,a[1] as f64,a[2] as f64).sub(b).length()
+}
+fn compare(g:*device.Gpu,cmd:vk.VkCommandBuffer,fence:vk.VkFence,data:*[4]f32) -> i64 {
+    let ocean=waves.coastal()
+    var pos=0.0; var normal=0.0; var crest=0.0
+    loop j in 0..4 {
+        let w=ocean.waves[j]
+        data[ROWS-136+32+j]=[w.x as f32,w.z as f32,w.k as f32,w.omega as f32]
+        data[ROWS-136+36+j]=[w.a as f32,w.q as f32,0.0,0.0]
+    }
+    data[1]=[0.0;4]
+    loop i in 0..8192 {
+        let x=(i%128) as f64/64.0-1.0; let z=(i/128) as f64/32.0-1.0
+        data[BASE+2*i]=[(x*(0.16+0.84*x*x)*320.0) as f32,0.0,(z*(0.16+0.84*z*z)*320.0) as f32,0.0]
+        data[BASE+2*i+1]=[0.0;4]
+    }
+    let times=[0.0,2.5,9.25,103.0]
+    loop j in 0..4 {
+        data[2]=[0.0,0.0,times[j] as f32,0.0]
+        if !run(g,cmd,fence) {return 10}
+        loop i in 0..8192 {
+            let q=data[BASE+2*i]
+            let state=ocean.at(q[0] as f64,q[2] as f64,times[j])
+            crest=m.max_f64(crest,state.point.y)
+            let k=BASE+16384+2*i
+            pos=m.max_f64(pos,distance(data[k],state.point))
+            normal=m.max_f64(normal,distance(data[k+1],state.normal))
+        }
+    }
+    fmt.println("OCEAN 32768 samples max position={} nm, normal={} ppb crest={} mm",(pos*1e9) as i64,(normal*1e9) as i64,(crest*1000.0) as i64)
+    if pos>=0.0002 || normal>=0.0002 || crest<0.4 {return 11}
+    var pool=particles.Pool.new(&mem.heap,7471,8192); defer pool.destroy()
+    pool.floor=0.0; pool.wind=v.vec3(1.2,0.0,0.6)
+    let src=pool.add(particles.Emitter {lifetime:1.0,spread:6.0})
+    _=pool.burst(src,8192)
+    data[1][2]=1.0
+    let dt=1.0/60.0
+    data[2][2]=dt as f32
+    loop i in 0..8192 {
+        let a=&pool.items.ptr[i]
+        if i%7==0 {a.age=0.999}
+        data[BASE+2*i]=row(a.pos,a.age)
+        data[BASE+2*i+1]=row(a.velocity,a.life)
+    }
+    let start=time.now_ns()
+    pool.tick(dt)
+    let cpu=(time.now_ns()-start)/1000
+    if !run(g,cmd,fence) {return 12}
+    var n=0; var delta=0.0
+    loop j in 0..64 {
+        let count=(data as *u32)[4*(BASE+32768+j)] as i64
+        if count>128 || count+n>pool.items.len {return 13}
+        loop k in 0..count {
+            let a=&pool.items.ptr[n]
+            let i=BASE+16384+j*256+k*2
+            delta=m.max_f64(delta,distance(data[i],a.pos))
+            delta=m.max_f64(delta,distance(data[i+1],a.velocity))
+            n+=1
+        }
+    }
+    if n!=pool.items.len || delta>=0.00001 {return 14}
+    let start2=time.now_ns()
+    loop i in 0..40 {if !run(g,cmd,fence) {return 15}}
+    fmt.println("SIM alive={} max error={} ppb CPU tick={} us synchronous dispatch average={} us",n,(delta*1e9) as i64,cpu,(time.now_ns()-start2)/40000)
+    return 0
+}
+fn check_device(g:*device.Gpu) -> i64 {
+    var arena=mem.Arena.new(&mem.heap); defer arena.destroy()
+    let bytes=fs.read_file("build/renderer/compute.spv",&arena) catch {return 3}
+    var cs=vk.VkShaderModuleCreateInfo {codeSize:bytes.len as u64,pCode:bytes.ptr as *u32}
+    var module:vk.VkShaderModule=null
+    if g.f.createShaderModule(g.d,&cs,null,&module)!=0 {return 4}
+    defer g.f.destroyShaderModule(g.d,module,null)
+    var stage=vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_COMPUTE_BIT,module:module,pName:"main\0".ptr}
+    var info=vk.VkComputePipelineCreateInfo {stage:stage,layout:g.light.layout}
+    var pipeline:vk.VkPipeline=null
+    if g.f.createComputePipelines(g.d,g.f.cache,1,&info,null,&pipeline)!=0 {return 5}
+    defer g.f.destroyPipeline(g.d,pipeline,null)
+    let size=ROWS as u64*16
+    var create=vk.VkBufferCreateInfo {size:size,usage:vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT}
+    var buf:vk.VkBuffer=null
+    if g.f.createBuffer(g.d,&create,null,&buf)!=0 {return 6}
+    var memory:vk.VkDeviceMemory=null
+    var raw:?*u8=null
+    defer {
+        if raw!=null {g.f.unmapMemory(g.d,memory)}
+        g.f.destroyBuffer(g.d,buf,null)
+        if memory!=null {g.f.freeMemory(g.d,memory,null)}
+    }
+    var req=vk.VkMemoryRequirements {}
+    g.f.getBufferMemoryRequirements(g.d,buf,&req)
+    let host=vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    loop i in 0..(g.memory.memoryTypeCount as i64) {
+        if ((req.memoryTypeBits>>i)&1)==0 || (g.memory.memoryTypes[i].propertyFlags&host)!=host {continue}
+        var alloc=vk.VkMemoryAllocateInfo {allocationSize:req.size,memoryTypeIndex:i as u32}
+        if g.f.allocateMemory(g.d,&alloc,null,&memory)==0 {break}
+    }
+    if memory==null || g.f.bindBufferMemory(g.d,buf,memory,0)!=0 || g.f.mapMemory(g.d,memory,0,size,0,&raw)!=0 {return 7}
+    var pool:vk.VkDescriptorPool=null
+    var set:vk.VkDescriptorSet=null
+    let view=g.hdr.view
+    defer {if pool!=null {g.f.destroyDescriptorPool(g.d,pool,null)}}
+    if !g.light.bind_image(g.d,&g.f,view,view,[view;3],buf,size,buf,size,&pool,&set) {return 8}
+    var cp:vk.VkCommandPool=null
+    var cpi=vk.VkCommandPoolCreateInfo {queueFamilyIndex:g.family}
+    if g.f.createCommandPool(g.d,&cpi,null,&cp)!=0 {return 9}
+    defer g.f.destroyCommandPool(g.d,cp,null)
+    var cmd:vk.VkCommandBuffer=null
+    var ai=vk.VkCommandBufferAllocateInfo {commandPool:cp,commandBufferCount:1}
+    var start=vk.VkCommandBufferBeginInfo {}
+    if g.f.allocateCommandBuffers(g.d,&ai,&cmd)!=0 || g.f.beginCommandBuffer(cmd,&start)!=0 {return 16}
+    g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,pipeline)
+    g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.layout,0,1,&set,0,null)
+    g.f.cmdDispatch(cmd,64,1,1)
+    var barrier=vk.VkMemoryBarrier {srcAccessMask:vk.VK_ACCESS_SHADER_WRITE_BIT,dstAccessMask:vk.VK_ACCESS_HOST_READ_BIT}
+    g.f.cmdPipelineBarrier(cmd,vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,null,0,null)
+    var fence:vk.VkFence=null
+    var fi=vk.VkFenceCreateInfo {}
+    if g.f.endCommandBuffer(cmd)!=0 || g.f.createFence(g.d,&fi,null,&fence)!=0 {return 17}
+    defer g.f.destroyFence(g.d,fence,null)
+    let ptr=raw
+    if ptr==null {return 18}
+    return compare(g,cmd,fence,ptr as *[4]f32)
+}
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1}; defer r.destroy()
+    if !r.resize(64,64) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null || !g.compute || g.hdr.view==null {return 2}
+    return check_device(g)
+}

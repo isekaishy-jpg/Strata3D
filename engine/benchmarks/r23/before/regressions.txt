@@ -1,0 +1,6 @@
+A2 retry meshes=2 expected=3
+A1 rejected mask=2
+test glTF omitted inverse binds are identity even with translated joints [release] ... FAILED
+test glTF omitted inverse binds are identity even with translated joints [debug] ... FAILED
+test sampled morph envelope contains vertices under shear, reflection and singular scale [release] ... FAILED
+test sampled morph envelope contains vertices under shear, reflection and singular scale [debug] ... FAILED

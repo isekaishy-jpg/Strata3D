@@ -1,0 +1,124 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WRITE_MASKS
+#include "lights.glsl"
+#include "lighting/media.glsl"
+#include "lighting/profile.glsl"
+layout(set=0,binding=2) uniform sampler2D atlas;
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+
+#include "lighting/density.glsl"
+float visibility(uint index,vec3 p) {
+    if((grid.flags&32u)==0u) return 1.;
+    uint span=grid.shadowRanges[index>>2u][index&3u];
+    int start=int(span&255u),count=int(span>>8u);
+    for(int i=start;i<start+count;i++){
+        ShadowView m=grid.projections[i];
+        vec3 d=p-m.eye.xyz;
+        float z=dot(d,m.forward.xyz);
+        if(z<=0.) continue;
+        bool sun=m.forward.w<0.;
+        vec2 clip=vec2(dot(d,m.right.xyz)*m.right.w,dot(d,m.vertical.xyz)*m.vertical.w)/(sun?1.:z);
+        float ref=sun?1.+z*m.forward.w:m.forward.w/z;
+        if(ref<=0. || ref>1. || any(greaterThan(abs(clip),vec2(1.)))) continue;
+        ivec3 tile=ivec3(grid.shadowTiles[i].xyz);
+        ivec2 at=tile.xy+clamp(ivec2((clip*.5+.5)*float(tile.z)),ivec2(0),ivec2(tile.z-1));
+        vec2 split=texelFetch(atlas,at,0).rg;
+#ifdef SPLIT_DEPTH
+        if(grid.shadowConfig.z<0.) {
+            vec2 b=texelFetch(atlas,at-ivec2(0,int(grid.shadowConfig.z)),0).rg;
+            if(b.x+b.y>split.x+split.y) split=b;
+        }
+#endif
+        return step(split.x+split.y,ref+.00008);
+    }
+    return 1.;
+}
+MediumPair history(MediumPair fresh,vec3 world,uvec4 size,vec4 state,vec3 range){
+    if(state.x==0. || state.y==0.) return fresh;
+    vec4 r=mediumRow(11u),v=mediumRow(12u),f=mediumRow(13u);
+    vec3 d=world-mediumRow(14u).xyz;
+    float z=dot(d,f.xyz);
+    if(z<=range.x || z>=range.y) return fresh;
+    vec2 uv=.5+.5*vec2(dot(d,r.xyz)*r.w,dot(d,v.xyz)*v.w)/z;
+    vec3 q=vec3(uv,layerCoord(z,range))*vec3(size.xyz)-.5;
+    if(any(lessThan(q,vec3(0.))) || any(greaterThan(q,vec3(size.xyz)-1.))) return fresh;
+    uvec3 cell=uvec3(q);
+    uint offset=volumeStart()+(1u-uint(state.w))*size.w;
+    uint stride=size.x*size.y;
+    MediumPair a=bilinearMedium(offset+stride*cell.z,ivec2(cell.xy),fract(q.xy),size.xy);
+    MediumPair b=bilinearMedium(offset+stride*min(cell.z+1u,size.z-1u),ivec2(cell.xy),fract(q.xy),size.xy);
+    MediumPair old=blendMedium(a,b,fract(q.z));
+    if(any(greaterThan(abs(old.t-fresh.t),.12*fresh.t+.00005)) || abs(old.shadow-fresh.shadow)>.2 ||
+       any(greaterThan(abs(old.s-fresh.s),.25*fresh.s+.00001))) return fresh;
+    fresh.s=mix(fresh.s,old.s,state.y);
+    fresh.diagnostic=0.;
+    return fresh;
+}
+void main(){
+    uvec3 id=gl_GlobalInvocationID;
+    uvec4 size=uvec4(mediumRow(0u));
+    if(any(greaterThanEqual(id,size.xyz))) return;
+    vec4 state=mediumRow(10u),wind=mediumRow(6u),params=mediumRow(7u);
+    vec3 range=mediumRow(1u).xyz;
+    vec2 ndc=(vec2(id.xy)+.5)*2./vec2(size.xy)-1.;
+    vec3 ray=camera.forward.xyz+camera.right.xyz*(ndc.x/camera.right.w)+camera.vertical.xyz*(ndc.y/camera.vertical.w);
+    float a=boundary(float(id.z)/float(size.z),range);
+    float b=boundary(float(id.z+1u)/float(size.z),range);
+    vec3 p=camera.eye.xyz+ray*((a+b)*.5);
+    vec3 dir=normalize(ray);
+    vec3 drift=p-wind.xyz*wind.w;
+    vec4 scatter=mediumRow(2u),absorb=mediumRow(3u),emit=mediumRow(4u),ambient=mediumRow(5u);
+    float rho=exp(clamp((emit.w-p.y)*absorb.w,-16.,8.));
+    if(params.y>0.) rho*=mix(1.,density(drift/params.x).x*2.,params.y);
+    vec3 s=scatter.rgb*rho,t=(scatter.rgb+absorb.rgb)*rho;
+    vec3 light=emit.rgb*rho;
+    vec3 gSum=s*scatter.a;
+    bool advect=params.y>0.;
+    for(uint i=0u;i<uint(ambient.w);i++){
+        uint j=16u+5u*i;
+        vec4 region=mediumRow(j),extent=mediumRow(j+1u);
+        vec3 q=abs((p-region.xyz)/extent.xyz);
+        float radius=region.w>0.?length(q):max(q.x,max(q.y,q.z));
+        if(radius>=1.) continue;
+        vec4 l=mediumRow(j+2u),d=mediumRow(j+3u),e=mediumRow(j+4u);
+        float amount=1.-smoothstep(1.-max(.0001,extent.w),1.,radius);
+        if(d.w>0.) {amount*=mix(1.,density(drift/e.w).x*2.,d.w);advect=true;}
+        s+=amount*l.rgb;t+=amount*(l.rgb+d.rgb);light+=amount*e.rgb;
+        gSum+=amount*l.rgb*l.w;
+    }
+    vec4 cloud=mediumRow(8u),cfg=mediumRow(9u);
+    vec3 g=clamp(gSum/max(s,vec3(1e-10)),-.99,.99);
+    light+=ambient.rgb*s;
+    float shade=1.;
+    if(any(greaterThan(s,vec3(0.)))) {
+        for(uint i=0u;i<min(grid.count,uint(params.z));i++){
+            Light l=grid.lights[i];
+            vec3 L=l.source.xyz,energy=l.rgb.xyz;
+            if(i>=grid.distant){
+                vec3 delta=L-p;float d2=dot(delta,delta),r2=l.source.w*l.source.w;
+                if(d2>=r2 || d2<1e-8 || l.cone.w== -2.) continue;
+                L=delta*inversesqrt(d2);
+                float fade=1.-(d2/r2)*(d2/r2);
+                energy*=fade*fade/max(.01,d2);
+                if(l.axis.w>0.) energy*=projectedIntensity(l,-L);
+                if(l.cone.w>=0.) energy*=smoothstep(l.cone.w,l.rgb.w,dot(-L,l.cone.xyz));
+            }
+            float shadow=params.w>0.?visibility(i,p):1.;
+            if(i==0u && i<grid.distant && cfg.y>0. && L.y>.01 && drift.y<cloud.x+cloud.y) {
+                float start=max(0.,(cloud.x-drift.y)/L.y);
+                float stepM=min(1.5*cloud.y,((cloud.x+cloud.y-drift.y)/L.y-start)*.25);
+                float optical=0.;
+                for(int j=0;j<4;j++) optical+=mass(drift+L*(start+(float(j)+.5)*stepM),cloud,cfg.x)*stepM;
+                shadow*=exp(-optical);
+            }
+            shade=min(shade,shadow);
+            float mu=dot(L,dir);
+            light+=s*vec3(phase(g.r,mu),phase(g.g,mu),phase(g.b,mu))*energy*shadow;
+        }
+    }
+    MediumPair result=MediumPair(light,t,1.,shade);
+    result=history(result,p-(advect?wind.xyz*state.z:vec3(0.)),size,state,range);
+    uint offset=volumeStart()+uint(state.w)*size.w;
+    storeMedium(offset+volumeIndex(id,size.xyz),result);
+}

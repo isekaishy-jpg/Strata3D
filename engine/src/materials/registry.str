@@ -1,0 +1,5 @@
+//! Source-compatible facade for the device material registry.
+use std.mem
+use kit.strata3d.gpu.registry as storage
+up type Table = storage.Table
+up fn Table.new(a:mem.Allocator) -> Table {return storage.Table.new(a)}

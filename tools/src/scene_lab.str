@@ -1,0 +1,582 @@
+//! Independent engine-level retained versus immediate replay.
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.assets.world
+use kit.strata3d.assets.retained
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.render.render
+use kit.strata3d.render.scene
+use kit.strata3d.render.features
+use kit.strata3d.render.outdoors
+use kit.math.linalg as v
+use kit.strata3d.gpu.sampling
+use kit.strata3d.gpu.budget
+use kit.jobs.pool as jobs
+use kit.strata3d.assets.cook
+use kit.strata3d.render.palette
+use kit.strata3d.assets.texasset
+use kit.strata3d.core.texture
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.openpbr.surface as op
+use kit.texture.bake
+use kit.texture.recipe
+use std.mem
+use std.fmt
+use std.windows.Win32.System.Memory as winmem
+
+fn compare(a:*render.Renderer,b:*render.Renderer) -> bool {
+    let x=a.gpu; let y=b.gpu
+    if x==null || y==null || a.failed_gpu || b.failed_gpu {return false}
+    let p=x.output_pixels(); let q=y.output_pixels()
+    let h=x.linear_pixels(); let i=y.linear_pixels()
+    let m=x.motion_pixels(); let n=y.motion_pixels()
+    if p==null || q==null || h==null || i==null {return false}
+    let size=x.width as u64*x.height as u64
+    if m==null || n==null {
+        return !x.taa && !y.taa && m==null && n==null &&
+            winmem.RtlCompareMemory(p as *u8,q as *u8,size*4)==size*4 &&
+            winmem.RtlCompareMemory(h as *u8,i as *u8,size*8)==size*8
+    }
+    var pixels=0
+    loop k in 0..(size as i64) { if m[k*4+3]!=0 { pixels+=1 } }
+    let c=winmem.RtlCompareMemory(p as *u8,q as *u8,size*4)
+    let hdr=winmem.RtlCompareMemory(h as *u8,i as *u8,size*8)
+    let motion=winmem.RtlCompareMemory(m as *u8,n as *u8,size*8)
+    let match_all=pixels>0 && c==size*4 && hdr==size*8 && motion==size*8
+    if !match_all {fmt.println("pixels={} size={} first divergence color={} hdr={} motion={}",pixels,size,c,hdr,motion)}
+    return match_all
+}
+
+// Different SPIR-V programs can contract expressions differently. Bound
+// cross-program rounding separately from bit-exact submission replay.
+// Keep alpha, depth and motion exact. Reject even a one-step systematic bias.
+fn shader_parity(a:*render.Renderer,b:*render.Renderer) -> bool {
+    let x=a.gpu;let y=b.gpu
+    if x==null || y==null || a.failed_gpu || b.failed_gpu || x.width!=y.width || x.height!=y.height || x.taa!=y.taa {return false}
+    let count=x.width as i64*x.height as i64
+    let m=x.motion_pixels();let n=y.motion_pixels()
+    if x.taa {
+        let bytes=count as u64*8
+        if m==null || n==null || winmem.RtlCompareMemory(m as *u8,n as *u8,bytes)!=bytes {return false}
+    } else if m!=null || n!=null {return false}
+    let p=x.output_pixels();let q=y.output_pixels()
+    let h=x.linear_pixels();let i=y.linear_pixels()
+    if p==null || q==null || h==null || i==null {return false}
+    let left=p as *u8;let right=q as *u8
+    var hdr=0;var display=0
+    loop k in 0..(count*4) {
+        let u=h[k] as i64;let w=i[k] as i64
+        if (u&31744)==31744 || (w&31744)==31744 {return false}
+        if u!=w {
+            if k%4==3 || u-w>1 || w-u>1 {return false}
+            hdr+=1
+        }
+        let d=left[k] as i64-right[k] as i64
+        if d!=0 {
+            if k%4==3 || d>1 || d< -1 {return false}
+            display+=1
+        }
+    }
+    if hdr!=0 || display!=0 {fmt.println("A1 shader differences hdr={} display={} bound=1",hdr,display)}
+    return hdr*65536<=count*4 && display*65536<=count*4
+}
+
+// The immediate path is the oracle, including temporal identity on switches.
+fn outdoor_parity(a:*render.Renderer,b:*render.Renderer,data:*scene.Library,s:*retained.Scene,id:i64) -> bool {
+    let x=a.gpu; let y=b.gpu
+    if x==null || y==null {return false}
+    var left=outdoors.System {};var right=outdoors.System {}
+    let sky:u64=18446744073709551615
+    let masks=[0,1,2,3,2,1,3,0]
+    loop j in 0..16 {
+        let mask=masks[j%8]
+        let view=if j==4 || j==5 || j==11 {1 as u64} else {0 as u64}
+        if !a.select_view(view,480,270) || !b.select_view(view,480,270) {return false}
+        let cam=render.Camera {eye:v.vec3(0.1*j as f64,1.4,-6.0),focal:1.0}
+        let options=features.Options {sky:(mask&1)!=0,ocean:(mask&2)!=0}
+        x.view_exposure=1.0; y.view_exposure=1.0
+        if j==0 || j==3 || j==4 {x.cut_history();y.cut_history()}
+        x.taa=j<8;y.taa=j<8
+        a.begin(cam,0);b.begin(cam,0)
+        if !features.apply(a,&left,options) || !features.apply(b,&right,options) {return false}
+        if !data.submit(s,a,0) {fmt.println("A1 rejected mask={}",mask);return false}
+        var ids=[0 as u64;4]
+        var n=0
+        if options.sky {ids[n]=sky;n+=1}
+        if options.ocean {ids[n]=sky-1;n+=1}
+        loop k in 0..s.parts.len {ids[n]=s.parts.ptr[k].id;n+=1}
+        if x.taa {
+            if x.ids.len!=n {return false}
+            loop k in 0..n {if x.ids.ptr[k]!=ids[k] {return false}}
+        }
+        if !y.enqueue(id,s.rows.ptr[0..s.rows.len]) || (y.taa && !y.track(ids[0..n])) {return false}
+        a.finish();b.finish()
+        let same=if y.general_hybrid {shader_parity(a,b)} else {compare(a,b)}
+        if !same {fmt.println("A1 parity frame={} general={}",j,y.general_hybrid);return false}
+    }
+    a.begin(render.Camera {eye:v.vec3(0.0,1.4,-6.0)},0)
+    if !features.apply(a,&left,features.Options {ocean:true}) {return false}
+    if !x.enqueue(0,s.rows.ptr[0..1]) || data.submit(s,a,0) {return false}
+    a.finish()
+    if a.failed_gpu {return false}
+    return true
+}
+
+fn cancelled(a:*render.Renderer,s:*retained.Scene,mesh:*geometry.Mesh) -> bool {
+    let g=a.gpu
+    if g==null {return false}
+    var data=scene.Library.new(); defer data.destroy()
+    if !data.add(7,0,mesh,material.Surface {}) {return false}
+    let count=g.meshes.len
+    g.begin_uploads()
+    _=data.prepare(s,a)
+    g.cancel_uploads()
+    if g.end_uploads() || g.meshes.len!=count {return false}
+    var other=geometry.sphere(4,8); defer other.destroy()
+    if g.upload(&other)==null {return false}
+    g.begin_uploads()
+    let deferred=data.prepare(s,a)
+    if !g.end_uploads() || deferred || data.loaded!=0 {return false}
+    g.resources().upload_limit=1
+    let refused=data.prepare(s,a)
+    g.resources().upload_limit=0
+    if refused || g.meshes.len!=count+1 || !data.prepare(s,a) {return false}
+    fmt.println("A2 retry meshes={} expected={}",g.meshes.len,count+2)
+    if g.meshes.len!=count+2 || data.loaded!=1 {return false}
+    g.begin_uploads()
+    let ready=data.prepare(s,a)
+    if !g.end_uploads() || !ready {return false}
+    a.begin(render.Camera {eye:v.vec3(0.0,0.0,-6.0)},0)
+    if !data.submit(s,a,0) {return false}
+    a.finish()
+    if a.failed_gpu || g.meshes.len!=count+2 {return false}
+    let slot=g.meshes.len-1
+    if g.store_mesh(slot,&other)==null || !data.prepare(s,a) {return false}
+    return g.meshes.len==count+3 && g.meshes.ptr[slot+1].index_count as i64==mesh.indices.len && data.prepared==0
+}
+
+fn material_parity(a:*render.Renderer,b:*render.Renderer,mesh:*geometry.Mesh,id:i64) -> bool {
+    let x=a.gpu;let y=b.gpu
+    if x==null || y==null {return false}
+    var arena=mem.Arena.pages(1048576);defer arena.destroy()
+    let planes=mem.alloc_array[bake.Maps](&arena,2)
+    loop j in 0..2 {
+        let rec=recipe.Recipe {kind:if j==0 {recipe.PAINT} else {recipe.STEEL},seed:412+j as u64}
+        let maps=bake.generate(&rec,32,32,&arena,null)
+        if maps==null {return false}
+        planes[j]=maps
+    }
+    var coat=op.Surface.default()
+    coat.coat_weight=0.7
+    var finishes=[adapter.Finish {surface:coat,mapping:1};2]
+    finishes[1].source=1; finishes[1].amount=0.81
+    var dots=[255 as u8;256]
+    loop j in 0..64 {
+        dots[j*4+2]=18
+        if (j+j/8)%2==0 {dots[j*4+3]=0}
+    }
+    var px=texture.Pixels {width:8,height:8,rgba:dots[0..256]}
+    var tex=[texasset.make_embedded_rgba("grid",&px,texasset.ColorSpace.Srgb,texasset.SamplerDesc {})]
+    defer tex[0].destroy()
+    var imgs=palette.Images {assets:tex[0..1],channels:texasset.MaterialTextures {base_color:0}}
+    var edit=palette.Paint {slice:0,x:4,y:4,w:8,h:8,stride:32,rgba:dots[0..256]}
+    var marks=[material.Decal {center:[0.0,0.0,-1.0,1.0],facing:[0.0,0.0,-1.0,0.35],color:[1.0,0.12,0.03,0.94]}]
+    let cooked=cook.stack(planes[0..2],false,67108864,&arena)
+    if cooked==null {return false}
+    var files=cooked
+    var stack=palette.Stack {cooked:&files,planes:planes[0..2],finishes:finishes[0..2],resolution:16,paint:&edit,projectors:&marks[0],count:1}
+    var data=scene.Library.new();defer data.destroy()
+    var w=world.World.new();defer w.destroy()
+    var s=retained.Scene.new();defer s.destroy()
+    var glass=alpha.Paint {mode:alpha.GLASS,colour:v.vec3(0.2,0.54,0.6),opacity:0.23}
+    if !data.add(7,0,mesh,material.Surface {}) ||
+        !data.palette.add(palette.Definition {id:1,stack:&stack,textures:12,decals:7}) ||
+        !data.palette.add(palette.Definition {id:2,images:&imgs,textures:13}) ||
+        !data.palette.add(palette.Definition {id:3,transparent:&glass}) {return false}
+    var pane=geometry.Mesh.new();defer pane.destroy()
+    let normal=v.vec3(0.0,0.0,-1.0);let tangent=v.vec3(1.0,0.0,0.0)
+    _=pane.add(v.vec3(-1.4,-0.9,-1.5),normal,tangent,0.0,0.0)
+    _=pane.add(v.vec3(1.1,-0.9,-1.5),normal,tangent,1.0,0.0)
+    _=pane.add(v.vec3(0.2,0.95,-1.5),normal,tangent,0.5,1.0)
+    pane.face(0,1,2)
+    if !data.add(8,0,&pane,material.Surface {}) || !data.set_finish(8,0,3) {return false}
+    loop j in 0..3 {
+        let e=w.spawn("sample")
+        if !w.set_mesh(e,world.MeshComponent {asset_id:if j==2 {8 as u32} else {7 as u32},
+            refs:world.References {finish:if j==2 {0 as u64} else {j as u64+1}}}) {return false}
+        if j<2 && !w.set_position(e,v.vec3(j as f64*2.2-1.1,0.0,0.0)) {return false}
+    }
+    s.sync(&w)
+    let texid=y.upload_sampled(&px,true,sampling.Sampler {})
+    if texid==null {return false}
+    let mask=y.texture_set(texture.Maps {base:texid})
+    let stackid=y.stack_maps(planes[0..2],16)
+    if mask==null || stackid==null || !y.paint_region(stackid,0,4,4,8,8,dots[0..256],32) {return false}
+    var ids=[s.parts.ptr[0].id,s.parts.ptr[1].id]
+    x.taa=true;y.taa=true
+    x.cut_history();y.cut_history()
+    loop k in 0..8 {
+        let cam=render.look_at(v.vec3(0.04*k as f64,0.0,-5.0),v.Vec3 {},0.88)
+        if k==4 {
+            // Keep the old material live in a submitted reflection. The
+            // physical slot may be recycled, the descriptor may not.
+            x.live.slot=1;x.live.side=128;x.live.owner=97;x.live.diffuse=false
+            x.live.recording=true
+            a.begin(cam,0)
+            if !data.submit(&s,a,s.parts.ptr[2].id) || !x.capture_submit(true) {return false}
+            x.live.recording=false
+        }
+        a.begin(cam,0);b.begin(cam,0)
+        if k==0 {
+            let old=x.texture_limit
+            x.texture_limit=1
+            let ready=data.prepare(&s,a)
+            x.texture_limit=old
+            if ready || x.instances.len!=0 {return false}
+        }
+        if k==4 {
+            let old=x.texture_limit
+            x.texture_limit=x.texture_bytes
+            let evicted=x.evicted
+            let other=x.upload_sampled(&px,false,sampling.Sampler {})
+            x.texture_limit=old
+            if other==null || x.evicted==evicted || x.retired.len<2 {fmt.println("evict {} {}",x.evicted,x.retired.len);return false}
+        }
+        if !data.submit(&s,a,0) || x.decals.len!=1 || x.translucent.items.len!=1 {return false}
+        let bound=adapter.bind_stack(y,stackid,finishes[0..2],1.0)
+        if bound==null || !adapter.attach(y,bound.key,marks[0..1]) {return false}
+        var item=s.rows.ptr[0]
+        item.surface=bound.surface
+        if !y.enqueue_bound(id,item,bound.key) {return false}
+        var grid=[s.rows.ptr[1]]
+        grid[0].surface.maps=mask
+        if !y.enqueue(id,grid[0..1]) || !y.track(ids[0..2]) {return false}
+        let vtx=pane.vertices.ptr
+        if !y.translucent.quad(vtx[0].point(),vtx[1].point(),vtx[2].point(),vtx[2].point(),glass,3.5) {return false}
+        a.finish();b.finish()
+        if !compare(a,b) {fmt.println("material divergence frame {}",k);return false}
+    }
+    fmt.println("PALETTE_OK layered paint, decals, cutout and glass")
+    if data.runs_built!=2 || data.prepared!=0 || x.retired.len!=0 {return false}
+    let slots=x.map_sets.len;let images=x.textures.len;let bytes=x.texture_bytes
+    let cam=render.look_at(v.vec3(0.0,0.0,-5.0),v.Vec3 {},0.88)
+    let original=data.palette.entries.ptr[0].maps
+    let paint=x.map_sets.ptr[sampling.slot(original)].edits
+    let paint_view=x.textures.ptr[paint].image.view
+    loop j in 0..8 {
+        a.begin(cam,0)
+        let prev=data.palette.entries.ptr[0].maps
+        let prior=x.texture_bytes
+        let level=if j%2==0 {3} else {0}
+        x.ledger.upload_limit=1
+        if data.palette.detail(x,1,level) || x.texture_bytes!=prior {return false}
+        x.ledger.upload_limit=0
+        if !data.palette.detail(x,1,level) || x.map_sets.len!=slots || x.textures.len!=images {return false}
+        if x.paint_region(prev,0,0,0,8,8,dots[0..256],32) || x.textures.ptr[paint].image.view!=paint_view {return false}
+        if (level==0 && x.texture_bytes!=bytes) || (level>0 && x.texture_bytes>=bytes) {return false}
+        if !data.submit(&s,a,0) {return false}
+        a.finish()
+        if a.failed_gpu {return false}
+    }
+    fmt.println("STREAM_OK 8 swaps, unchanged paint, stale handle rejection")
+    return true
+}
+
+// Fail after allocating history but before the lighting descriptors
+// become usable. No unsubmitted initial layout may survive a retry.
+fn pressure(a:*render.Renderer,data:*scene.Library,s:*retained.Scene,cam:render.Camera) -> bool {
+    let x=a.gpu
+    if x==null {return false}
+    if !x.trim_captures() {return false}
+    let b=x.resources()
+    let base=b.usage[budget.HISTORY].reserved
+    let limits=[budget.HISTORY,budget.TARGET,budget.PALETTE,budget.PROBE]
+    loop i in 0..4 {
+        let kind=limits[i]
+        let u=&b.usage[kind]
+        let prior=u.reserved
+        let refused=b.refused
+        u.limit=prior+1
+        x.live.slot=1;x.live.side=128;x.live.owner=97;x.live.diffuse=false
+        x.live.recording=i==3
+        a.begin(cam,0)
+        if !data.submit(s,a,0) || x.stream(0)==null {return false}
+        let accepted=if i==3 {x.capture_submit(true)} else {x.submit(0,a.color.pixels.data_of())}
+        x.live.recording=false
+        u.limit=0
+        if accepted || b.refused<=refused || u.reserved!=prior || b.usage[budget.HISTORY].reserved!=base || x.history.valid {
+            fmt.println("admission failure {} ok={} reserved={} prior={} history={} base={}",kind,accepted,u.reserved,prior,b.usage[budget.HISTORY].reserved,base)
+            return false
+        }
+    }
+    x.live.slot=1;x.live.side=128;x.live.owner=97;x.live.diffuse=false
+    x.live.recording=true
+    a.begin(cam,0)
+    if !data.submit(s,a,0) || !x.capture_submit(true) {return false}
+    x.live.recording=false
+    a.begin(cam,0)
+    if !data.submit(s,a,0) {return false}
+    a.finish()
+    if a.failed_gpu || !x.history.valid || !x.capture_ready() || b.usage[budget.PROBE].reserved==0 {return false}
+    x.drop_capture()
+    if b.usage[budget.PROBE].reserved!=0 {return false}
+    fmt.println("PRESSURE_OK history target palette probe refused and recovered")
+    return true
+}
+
+// Keep the motion, shadow and post passes enabled. A one pixel slot
+// through two moving walls and a disoccluding camera are the hard cases.
+fn wall_case(a:*render.Renderer,b:*render.Renderer) -> bool {
+    let x=a.gpu;let y=b.gpu
+    if x==null || y==null {return false}
+    if !x.indirect_first || x.light.pyramid==null {fmt.println("HIZ_UNAVAILABLE");return true}
+    var wall=geometry.Mesh.new();defer wall.destroy()
+    let normal=v.vec3(0.0,0.0,-1.0);let tangent=v.vec3(1.0,0.0,0.0)
+    loop k in 0..4 {
+        _=wall.add(v.vec3(if k%2==0 {-3.0} else {3.0},if k<2 {-2.0} else {2.0},0.0),normal,tangent,0.0,0.0)
+    }
+    wall.face(0,2,1);wall.face(1,2,3)
+    var orb=geometry.sphere(5,8);defer orb.destroy()
+    let left=x.upload(&wall);let right=y.upload(&wall)
+    let ix=x.upload(&orb);let iy=y.upload(&orb)
+    if left==null || right==null || ix==null || iy==null || !x.occluder(left,true) {return false}
+    if !a.select_view(0,481,271) || !b.select_view(0,481,271) {return false}
+    x.taa=true;y.taa=true;x.indirect=true;y.indirect=true;x.shadows=true;y.shadows=true
+    x.ssgi=true;y.ssgi=true;x.temporal_indirect=true;y.temporal_indirect=true
+    x.general_hybrid=false;y.general_hybrid=false
+    x.shadow_radius=y.shadow_radius
+    x.scene.clear();y.scene.clear()
+    x.scene.directional(v.vec3(0.0,4.0,-3.0),v.vec3(6.0,6.0,6.0))
+    y.scene.directional(v.vec3(0.0,4.0,-3.0),v.vec3(6.0,6.0,6.0))
+    x.batch_opaque=true;x.indexed_packets=true;x.compute_packets=true;x.occlude=true
+    x.profile.statistics=true;y.profile.statistics=true
+    x.cut_history();y.cut_history()
+    var ids=[0 as u64;146]
+    loop i in 0..ids.len {ids[i]=i as u64+1}
+    var lower=false
+    loop frame in 0..48 {
+        let tick=frame%16
+        x.hint_occluders=frame>=16 && frame<32
+        x.occlude=frame<32
+        if tick==0 {x.cut_history();y.cut_history()}
+        let eye=if tick==6 {5.0} else if tick==7 {-4.0} else if tick==8 {0.8} else {0.0}
+        var cam=render.Camera {eye:v.vec3(eye,0.0,0.0),focal:if tick==9 {0.6} else {1.0}}
+        a.begin(cam,0);b.begin(cam,0)
+        let shift=if tick==2 {0.0074} else if tick==3 {0.032} else if tick==4 {0.75} else if tick==5 {4.0} else {-0.05}
+        var items=[material.Instance {};17]
+        let n=if tick==13 {0} else if tick==14 {17} else {2}
+        loop j in 0..n {
+            items[j].x[3]=((if j==0 {-1.0} else {1.0})*(3.0+shift)) as f32
+            items[j].z[3]=if tick==10 {9.0} else {4.0}
+            if n==17 {items[j].x=[0.0025,0.0,0.0,((j-8) as f64*0.18) as f32]}
+        }
+        if n>0 && (!x.enqueue(left,items[0..n]) || !y.enqueue(right,items[0..n])) {return false}
+        loop i in 0..129 {
+            var row=[material.Instance {}]
+            row[0].x=[0.12,0.0,0.0,((i%13-6) as f64*0.41) as f32]
+            row[0].y=[0.0,0.12,0.0,((i/13-5) as f64*0.3) as f32]
+            row[0].z=[0.0,0.0,0.12,if i==71 && tick==11 {0.085} else {6.5}]
+            row[0].surface.base_color=[0.95,0.04,0.02]
+            if !x.enqueue(ix,row[0..1]) || !y.enqueue(iy,row[0..1]) {return false}
+        }
+        if !x.track(ids[(17-n)..146]) || !y.track(ids[(17-n)..146]) {return false}
+        a.finish();b.finish()
+        if tick==0 {fmt.println("occluders={} compact={} vertices={}/{}",x.occluder_draws,x.compact_active,x.profile.vertices,y.profile.vertices)}
+        if !x.compact_active || (x.occlude && !x.hint_occluders && x.occluder_draws!=(if n>0 {1} else {0})) || !compare(a,b) {fmt.println("hiz diverged {}",tick);return false}
+        if x.profile.vertices<y.profile.vertices {lower=true}
+    }
+    if !x.timeline.export_csv("wall-frames.csv") {return false}
+    if x.profile.vertices>0 && !lower {return false}
+    fmt.println("HIZ_OK 3 x 16 views incl odd size, moving occluder, fence, disappearance, near crossing, FOV")
+    return true
+}
+
+up fn main() -> i64 {
+    var w=world.World.new(); defer w.destroy()
+    var s=retained.Scene.new(); defer s.destroy()
+    var data=scene.Library.new(); defer data.destroy()
+    var mesh=geometry.sphere(12,20); defer mesh.destroy()
+    if !data.add(7,0,&mesh,material.Surface {}) {return 1}
+    data.spatial_bounds=true
+    let east=w.spawn("east")
+    let west=w.spawn("west")
+    if !w.set_mesh(east,world.MeshComponent {asset_id:7,local_bounds:meshopt.compute_bounds(&mesh)}) || !w.set_mesh(west,world.MeshComponent {asset_id:7,local_bounds:meshopt.compute_bounds(&mesh)}) {return 2}
+    let cam=render.Camera {eye:v.vec3(0.0,0.0,-6.0),focal:1.0}
+    let workers=jobs.Pool.new(&mem.heap,4); defer workers.destroy()
+    var a=render.Renderer {samples:1,workers:workers}; defer a.destroy()
+    var b=render.Renderer {samples:1}; defer b.destroy()
+    if !a.resize(480,270) || !b.resize(480,270) || !a.select(render.Backend.Vulkan) || !b.select(render.Backend.Vulkan) {return 3}
+    let x=a.gpu; let y=b.gpu
+    if x==null || y==null {return 4}
+    fmt.println("Pipeline us parallel={} serial={}",x.profile.pipeline_us,y.profile.pipeline_us)
+    x.taa=true; x.capture_hdr=true; x.capture_motion=true; x.profile.enabled=true
+    y.taa=true; y.capture_hdr=true; y.capture_motion=true; y.profile.enabled=true
+    x.indirect=true; y.indirect=true; x.ssgi=true; y.ssgi=true
+    x.temporal_indirect=true; y.temporal_indirect=true
+    x.shadows=true; y.shadows=true
+    let mesh_id=y.upload(&mesh)
+    if mesh_id==null {return 5}
+    let ids=[1 as u64,2]
+    var rows=[material.Instance {};2]
+    rows[1].x[3]= -1.25
+    if !w.set_position(west,v.vec3(-1.25,0.0,0.0)) {return 6}
+    var stable_calls:u64=0
+    loop k in 0..18 {
+        if k<9 {
+            let t=1.25+k as f64*0.05
+            if !w.set_position(east,v.vec3(t,0.0,0.0)) {return 7}
+            rows[0].x[3]=t as f32
+        }
+        s.sync(&w)
+        if !a.select_view(0,480,270) {return 8}
+        a.begin(cam,0)
+        if !data.submit(&s,&a,0) {return 9}
+        a.finish()
+        b.begin(cam,0)
+        if !y.enqueue(mesh_id,rows[0..2]) || !y.track(ids[0..2]) {return 10}
+        b.finish()
+        if !compare(&a,&b) {fmt.println("mismatch frame {}",k);return 11}
+        if k>10 && data.prepared!=0 {return 12}
+        if k>=14 {
+            if k==15 {stable_calls=x.heap.calls}
+            if k>15 && x.heap.calls!=stable_calls {return 44}
+            // k=14 restores the primary layout. k=15 establishes its
+            // settled pose after alternating between two different lists.
+            if k>15 && (x.store.copied!=0 || x.pose_bytes!=0 || x.profile.material_bytes!=0) {return 21}
+            continue
+        }
+        let phase=x.history.phase
+        if !a.select_view(1,if k<10 {160} else {208},128) {return 13}
+        x.view_exposure=0.6
+        x.stable_history=true
+        a.begin(render.Camera {eye:v.vec3(-1.0,0.0,-5.0)},0)
+        if !data.submit(&s,&a,2) {return 14}
+        a.finish()
+        if a.failed_gpu || x.instances.len!=1 || x.timeline.view!=1 {return 15}
+        if k==7 { x.cut_history() }
+        if !a.select_view(0,480,270) || !x.history.valid || x.history.phase!=phase || x.view_exposure!=1.0 || x.stable_history {return 16}
+    }
+    fmt.println("IDLE instance={} material={} pose={} calls={}",x.store.copied,x.profile.material_bytes,x.pose_bytes,x.heap.calls-stable_calls)
+    if !material_parity(&a,&b,&mesh,mesh_id) {return 61}
+    y.general_hybrid=true
+    if !outdoor_parity(&a,&b,&data,&s,mesh_id) {return 45}
+    y.general_hybrid=false
+    let switches=outdoor_parity(&a,&b,&data,&s,mesh_id)
+    let retry=cancelled(&a,&s,&mesh)
+    if !retry || !switches {return 45}
+    fmt.println("A1/A2 retained outdoor parity and cancelled publication passed")
+    x.taa=true
+    if !a.select_view(1,208,128) {return 46}
+    x.taa=true
+    if !a.select_view(0,480,270) {return 47}
+    a.begin(cam,0)
+    if !data.submit(&s,&a,0) {return 48}
+    a.finish()
+    if !a.select_view(1,208,128) {return 41}
+    var dummy:u32=0
+    if x.submit_batches(0,1,0,&dummy) || x.history.valid {return 42}
+    if !a.select_view(0,480,270) || !x.history.valid {return 43}
+    let before=x.history.phase
+    if !a.select_view(2,80,72) || !a.select_view(3,72,80) {return 22}
+    if !pressure(&a,&data,&s,cam) {return 62}
+    if a.select_view(4,64,64) || a.select_view(3,0,80) || x.active_view!=3 {return 23}
+    let ledger=x.resources()
+    let count=x.meshes.len
+    let bytes=ledger.mesh_bytes
+    x.begin_uploads()
+    x.begin_uploads()
+    if x.upload(&mesh)==null {return 24}
+    x.cancel_uploads()
+    if !x.end_uploads() || x.end_uploads() || x.meshes.len!=count || ledger.mesh_bytes!=bytes {return 25}
+    ledger.upload_limit=1
+    if x.store_mesh(0,&mesh)!=null || ledger.refused==0 || ledger.mesh_bytes!=bytes {return 26}
+    ledger.upload_limit=0; ledger.usage[budget.MESH].limit=1
+    if x.upload(&mesh)!=null || x.meshes.len!=count || !x.resources().usage[budget.MESH].pressure {return 27}
+    ledger.usage[budget.MESH].limit=0
+    if !a.select_view(0,480,270) || !x.history.valid || x.history.phase!=before || x.view_exposure!=1.0 {return 28}
+    if !x.release_view(2) || !x.release_view(3) || x.resources().usage[budget.MESH].pressure {return 29}
+    if !x.release_view(1) || x.parked.len!=0 {return 17}
+    // A sphere above and in front of the receiver casts diagonally down.
+    // It is entirely above the camera frustum. Only shadow coverage changes.
+    x.taa=false; x.indirect=false; x.shadow_radius=10.0
+    if !w.set_position(east,v.Vec3 {}) || !w.set_position(west,v.vec3(0.0,4.0,-3.0)) {return 30}
+    var values=[0 as i64;4]
+    loop j in 0..4 {
+        if !w.set_visible(west,j%2==1) {return 31}
+        s.sync(&w)
+        x.shadows=j>=2
+        a.begin(cam,0)
+        x.scene.clear()
+        x.scene.directional(v.vec3(0.0,4.0,-3.0),v.vec3(6.0,6.0,6.0))
+        if !data.submit(&s,&a,0) {return 32}
+        a.finish()
+        let pixel=x.output_pixels()
+        if pixel==null || a.failed_gpu {return 33}
+        loop k in 0..129600 {values[j]+=((pixel[k]>>16)&255) as i64}
+        fmt.println("caster {} red={} rejected={} shadow={}",j,values[j],x.rejected,x.profile.shadow_triangles)
+    }
+    if values[0]!=values[1] || values[2]<=values[3] {return 34}
+    x.shadows=false
+    let hits=data.hits
+    loop j in 0..2 {
+        a.begin(cam,0)
+        if !data.submit(&s,&a,0) || x.instances.len!=1 {return 63}
+    }
+    if data.hits!=hits+1 {return 64}
+    x.shadows=true
+    if !w.destroy_entity(west) {return 35}
+    s.sync(&w)
+    var prefab=world.Prefab.new(); defer prefab.destroy()
+    _=prefab.add_node(-1,"parent",world.Transform {})
+    _=prefab.add_node(0,"middle",world.Transform {position:v.vec3(0.25,0.0,0.0)})
+    _=prefab.add_node(1,"child",world.Transform {})
+    prefab.nodes.ptr[2].has_mesh=true; prefab.nodes.ptr[2].mesh.asset_id=7
+    let parent=w.instantiate(&prefab,world.INVALID_ENTITY,world.Transform {})
+    x.taa=true
+    loop frame in 0..48 {
+        let child=w.instantiate(&prefab,parent,world.Transform {position:v.vec3(-1.0,0.0,0.0)})
+        if !w.set_visible(parent,frame%2==0) {return 36}
+        s.sync(&w)
+        if s.parts.len!=(if frame%2==0 {3} else {1}) {return 37}
+        a.begin(cam,0)
+        if !data.submit(&s,&a,0) {return 38}
+        a.finish()
+        if a.failed_gpu || !w.destroy_entity(child) {return 39}
+    }
+    if !w.destroy_entity(parent) {return 40}
+    s.sync(&w)
+    // Thresholds exercise both sides of a multi-link chain. A missing
+    // proxy must immediately leave the available finer mesh selected.
+    var medium=geometry.sphere(8,12);defer medium.destroy()
+    var coarse=geometry.sphere(4,7);defer coarse.destroy()
+    let fine=x.upload(&mesh);let mid=x.upload(&medium);let low=x.upload(&coarse)
+    if fine==null || mid==null || low==null || !x.set_lod(fine,mid,0.005) || !x.set_lod(mid,low,0.05) ||
+        x.set_lod(low,fine,0.0001) {return 65}
+    var one=[material.Instance {}]
+    let levels=[0.1,2.0,20.0,2.0,0.1]
+    let expect=[fine,mid,low,mid,fine]
+    loop j in 0..levels.len {
+        x.camera_error=levels[j]
+        a.begin(cam,0)
+        if !x.enqueue(fine,one[0..1]) {return 66}
+        a.finish()
+        if a.failed_gpu || x.visible.len!=1 || x.visible.ptr[0].id!=expect[j] {return 67}
+    }
+    if x.store_mesh(mid,&medium)==null {return 68}
+    x.camera_error=100.0
+    a.begin(cam,0)
+    if !x.enqueue(fine,one[0..1]) {return 69}
+    a.finish()
+    if a.failed_gpu || x.visible.ptr[0].id!=fine {return 70}
+    fmt.println("LOD_OK three levels and replacement fallback")
+    x.camera_error=0.0
+    if !wall_case(&a,&b) {return 71}
+    if !a.select(render.Backend.Software) || !a.select(render.Backend.Vulkan) {return 18}
+    a.begin(cam,0)
+    if !data.submit(&s,&a,0) {return 19}
+    a.finish()
+    if a.failed_gpu {return 20}
+    fmt.println("SCENE_OK 18 frames HDR, motion, depth, alpha and color matched, resize, history isolation, device rebake passed")
+    return 0
+}

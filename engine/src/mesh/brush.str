@@ -1,0 +1,83 @@
+//! Picking and vertex strokes in object space. Transform the camera ray
+//! through the inverse instance transform before calling hit.
+use kit.strata3d.core.geometry
+use kit.math.linalg as v
+use kit.texture.paint
+use std.mem
+use std.math as m
+
+up type Hit = { point:v.Vec3, normal:v.Vec3, u:f64,v:f64, distance:f64 }
+fn normal(a:geometry.Vertex) -> v.Vec3 {
+    return v.vec3(a.normal[0] as f64,a.normal[1] as f64,a.normal[2] as f64)
+}
+up fn hit(mesh:*geometry.Mesh,eye:v.Vec3,dir:v.Vec3) -> ?Hit {
+    var best:?Hit=null
+    var depth=1.0e30
+    let idx=mesh.indices.ptr
+    let vs=mesh.vertices.ptr
+    loop t in 0..(mesh.indices.len/3) {
+        let a=vs[idx[3*t]]; let b=vs[idx[3*t+1]]; let c=vs[idx[3*t+2]]
+        let ab=b.point().sub(a.point()); let ac=c.point().sub(a.point())
+        let h=dir.cross(ac)
+        let det=ab.dot(h)
+        if m.abs_f64(det)<1.0e-12 { continue }
+        let s=eye.sub(a.point())
+        let x=s.dot(h)/det
+        if x<0.0 || x>1.0 { continue }
+        let q=s.cross(ab)
+        let y=dir.dot(q)/det
+        if y<0.0 || y+x>1.0 { continue }
+        let z=ac.dot(q)/det
+        if z<=0.0 || z>=depth { continue }
+        let w=1.0-x-y
+        let n=normal(a).scale(w).add(normal(b).scale(x)).add(normal(c).scale(y)).normalize()
+        depth=z
+        best=Hit { point:eye.add(dir.scale(z)),normal:n,distance:z,
+            u:a.uv[0] as f64*w+b.uv[0] as f64*x+c.uv[0] as f64*y,
+            v:a.uv[1] as f64*w+b.uv[1] as f64*x+c.uv[1] as f64*y }
+    }
+    return best
+}
+
+up fn stroke(c:*paint.Canvas,mesh:*geometry.Mesh,br:*paint.Brush,h:Hit) {
+    if mesh.vertices.len!=c.vertices { return }
+    if br.mode==3 { c.snapshot() }
+    loop i in 0..c.vertices {
+        let a=mesh.vertices.ptr[i]
+        let d=a.point().sub(h.point).length()
+        if br.mode!=4 && (d>br.radius || normal(a).dot(h.normal)<0.2) { continue }
+        var near=[0 as i64;64]
+        var count:i64=0
+        if br.mode==3 {
+            loop k in 0..mesh.indices.len {
+                if mesh.indices.ptr[k] as i64==i && count<64 {
+                    near[count]=mesh.indices.ptr[3*(k/3)+(k+1)%3] as i64
+                    count+=1
+                }
+            }
+        }
+        c.dab(br,true,i,d,near[0..count])
+    }
+}
+
+// Reapply vertex paint to regenerated meshes. Unmatched vertices retain
+// their defaults. UV-space edits transfer only when charts are compatible.
+up fn reproject(src:*geometry.Mesh,a:*paint.Canvas,dst:*geometry.Mesh,b:*paint.Canvas,radius:f64,charts:bool) -> i64 {
+    if src.vertices.len!=a.vertices || dst.vertices.len!=b.vertices || a.side!=b.side || radius<=0.0 { return 0 }
+    if charts { mem.copy_bytes(b.bytes,a.bytes,a.offset(3)) }
+    var count:i64=0
+    loop i in 0..b.vertices {
+        let vtx=dst.vertices.ptr[i]
+        var best=radius; var index:i64=-1
+        loop j in 0..a.vertices {
+            let other=src.vertices.ptr[j]
+            let d=vtx.point().sub(other.point()).length()
+            if d<best && normal(vtx).dot(normal(other))>0.5 { best=d; index=j }
+        }
+        if index<0 { continue }
+        loop k in 3..6 { mem.copy_bytes(&b.bytes[b.offset(k)+4*i],&a.bytes[a.offset(k)+4*index],4) }
+        count+=1
+    }
+    b.invalidate()
+    return count
+}

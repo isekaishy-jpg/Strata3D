@@ -1,0 +1,86 @@
+//! Deterministic walking route with the real host, native presentation,
+//! game geometry, signed distance text, HUD and a live device change.
+use std.mem
+use std.fmt
+use kit.window.run
+use kit.math.linalg as v
+use kit.strata3d.render.host
+use kit.strata3d.render.render
+use kit.strata3d.render.settings
+use kit.strata3d.core.controls
+use kit.strata3d.play.intent
+use tide_world
+use tide_art
+use tide_scene
+use tide_hud
+
+type Route = {
+    win:controls.Window=controls.Window {client_input:true},
+    s:tide_world.Station, assets:tide_art.Art, hud:tide_hud.Hud=tide_hud.Hud {},
+    ticks:i64=0, valid:bool=true,
+}
+fn Route.window(self:*Route) -> *controls.Window { return &self.win }
+fn Route.running(self:*Route) -> bool { return true }
+fn Route.event(self:*Route,ev:run.Event,r:*render.Renderer) -> bool { return false }
+fn Route.update(self:*Route,app:*run.App) {
+    self.s.tick(intent.Intent {world:true,wish:v.vec3(0.0,0.0,1.0)},false)
+    self.ticks+=1
+}
+fn Route.draw(self:*Route,r:*render.Renderer) {
+    self.valid=tide_scene.stage(&self.assets,&self.s,r) && tide_hud.draw(&self.hud,&self.assets.book,r,&self.s,false)
+    r.finish()
+}
+
+up fn main() -> i64 {
+    var route=Route {s:tide_world.start(),assets:tide_art.create()}
+    defer route.s.destroy(); defer route.assets.destroy(); defer route.hud.free()
+    var h=host.Host {game:&route,config:run.WindowConfig {visible:false,width:1280,height:720}}
+    let app=run.App.new(&mem.heap) catch {return 1}
+    defer app.free()
+    let r=&h.renderer
+    defer r.destroy()
+    var cx=run.Context {app:app,flow:run.ControlFlow.Poll,exit:false,close_on_request:true,
+        exit_when_no_windows:true,frame:0,dt:0.016,time:0.0}
+    var want=settings.RenderSettings {samples:1,profile:true,vsync:false,ao:false,gi:false,taa:false,shadows:false}
+    if !r.apply(want) { return 2 }
+    h.ready(&cx)
+    if h.failed || !r.select(render.Backend.Vulkan) { return 3 }
+    r.panel.path="route.graphics"
+    loop i in 0..156 {
+        if i==4 || i==10 { h.event(&cx,run.Event {window:h.id,mods:0,kind:run.EventKind.KeyDown(run.F8,0,false)}) }
+        if i==12 {
+            let old=route.assets.device
+            if !r.select(render.Backend.Software) || !r.select(render.Backend.Vulkan) { return 4 }
+            let live=r.gpu
+            if live==null || old==live.device_key { return 5 }
+        }
+        if i==16 {
+            want.samples=4
+            if !r.apply(want) { return 6 }
+        }
+        if i==76 {
+            want.vsync=true
+            if !r.apply(want) { return 7 }
+        }
+        if i==132 {
+            h.event(&cx,run.Event {window:h.id,mods:0,kind:run.EventKind.Focused(false)})
+            route.win.request_size(960)
+        }
+        if i==140 {
+            h.event(&cx,run.Event {window:h.id,mods:0,kind:run.EventKind.Focused(true)})
+            route.win.request_size(1280)
+        }
+        h.dirty=true
+        h.frame(&cx)
+        if !route.valid || h.failed || !h.native || r.failed_gpu { return 8 }
+        let g=r.gpu
+        if g==null || route.assets.device!=g.device_key { return 9 }
+    }
+    if route.ticks==0 || !r.export_csv("route.csv") { return 10 }
+    let last=r.latest()
+    if last==null || !last.presented || last.readback_us!=0 || last.frame<130 || last.overlay_us<=0 { return 11 }
+    fmt.println("TIDEBREAK_ROUTE_OK ticks={} frames={} {}x{} samples={} draws={} hud_us={}",
+        route.ticks,last.frame,last.width,last.height,last.samples,last.draws,last.overlay_us)
+    h.event(&cx,run.Event {window:h.id,mods:0,kind:run.EventKind.CloseRequested})
+    return 0
+}

@@ -1,0 +1,422 @@
+[
+  {
+    "trial": "study",
+    "build": "base",
+    "pairs": 3,
+    "GPU total": [
+      4109,
+      4130,
+      4138
+    ],
+    "Queued frame": [
+      4125,
+      4257,
+      4433
+    ],
+    "Draw preparation": [
+      24,
+      31,
+      57
+    ],
+    "CPU record": [
+      176,
+      217,
+      261
+    ],
+    "Surface source": [
+      2013,
+      2035,
+      2039
+    ],
+    "Horizon AO + GI": [
+      1219,
+      1227,
+      1229
+    ]
+  },
+  {
+    "trial": "study",
+    "build": "candidate",
+    "pairs": 3,
+    "GPU total": [
+      3997,
+      4016,
+      4020
+    ],
+    "Queued frame": [
+      4007,
+      4195,
+      4540
+    ],
+    "Draw preparation": [
+      24,
+      37,
+      43
+    ],
+    "CPU record": [
+      186,
+      234,
+      262
+    ],
+    "Surface source": [
+      1902,
+      1919,
+      1922
+    ],
+    "Horizon AO + GI": [
+      1220,
+      1227,
+      1230
+    ]
+  },
+  {
+    "trial": "simple",
+    "build": "base",
+    "pairs": 3,
+    "GPU total": [
+      683,
+      686,
+      688
+    ],
+    "Queued frame": [
+      694,
+      764,
+      800
+    ],
+    "Draw preparation": [
+      17,
+      21,
+      25
+    ],
+    "CPU record": [
+      47,
+      80,
+      90
+    ],
+    "Surface source": [
+      1,
+      1,
+      1
+    ],
+    "Horizon AO + GI": [
+      1,
+      2,
+      2
+    ]
+  },
+  {
+    "trial": "simple",
+    "build": "candidate",
+    "pairs": 3,
+    "GPU total": [
+      683,
+      688,
+      692
+    ],
+    "Queued frame": [
+      694,
+      770,
+      794
+    ],
+    "Draw preparation": [
+      16,
+      20,
+      31
+    ],
+    "CPU record": [
+      47,
+      71,
+      81
+    ],
+    "Surface source": [
+      1,
+      1,
+      1
+    ],
+    "Horizon AO + GI": [
+      1,
+      2,
+      2
+    ]
+  },
+  {
+    "trial": "texture1",
+    "build": "base",
+    "pairs": 3,
+    "GPU total": [
+      4259,
+      4283,
+      4291
+    ],
+    "Queued frame": [
+      4275,
+      4433,
+      4516
+    ],
+    "Draw preparation": [
+      24,
+      31,
+      43
+    ],
+    "CPU record": [
+      176,
+      208,
+      242
+    ],
+    "Surface source": [
+      2096,
+      2116,
+      2121
+    ],
+    "Horizon AO + GI": [
+      1228,
+      1234,
+      1240
+    ]
+  },
+  {
+    "trial": "texture1",
+    "build": "candidate",
+    "pairs": 3,
+    "GPU total": [
+      4261,
+      4299,
+      4312
+    ],
+    "Queued frame": [
+      4275,
+      4414,
+      4510
+    ],
+    "Draw preparation": [
+      24,
+      35,
+      39
+    ],
+    "CPU record": [
+      181,
+      214,
+      236
+    ],
+    "Surface source": [
+      2098,
+      2123,
+      2134
+    ],
+    "Horizon AO + GI": [
+      1228,
+      1240,
+      1242
+    ]
+  },
+  {
+    "trial": "texture4",
+    "build": "base",
+    "pairs": 3,
+    "GPU total": [
+      4754,
+      4791,
+      4798
+    ],
+    "Queued frame": [
+      4767,
+      4891,
+      4966
+    ],
+    "Draw preparation": [
+      24,
+      32,
+      45
+    ],
+    "CPU record": [
+      178,
+      224,
+      258
+    ],
+    "Surface source": [
+      2417,
+      2445,
+      2452
+    ],
+    "Horizon AO + GI": [
+      1341,
+      1349,
+      1354
+    ]
+  },
+  {
+    "trial": "texture4",
+    "build": "candidate",
+    "pairs": 3,
+    "GPU total": [
+      4749,
+      4792,
+      4804
+    ],
+    "Queued frame": [
+      4763,
+      4907,
+      4973
+    ],
+    "Draw preparation": [
+      24,
+      36,
+      43
+    ],
+    "CPU record": [
+      184,
+      228,
+      260
+    ],
+    "Surface source": [
+      2416,
+      2445,
+      2455
+    ],
+    "Horizon AO + GI": [
+      1340,
+      1349,
+      1352
+    ]
+  },
+  {
+    "trial": "full",
+    "build": "base",
+    "pairs": 3,
+    "GPU total": [
+      7473,
+      7504,
+      7511
+    ],
+    "Queued frame": [
+      7480,
+      7644,
+      7703
+    ],
+    "Draw preparation": [
+      21,
+      35,
+      39
+    ],
+    "CPU record": [
+      147,
+      185,
+      241
+    ],
+    "Surface source": [
+      2037,
+      2056,
+      2058
+    ],
+    "Horizon AO + GI": [
+      4350,
+      4375,
+      4381
+    ]
+  },
+  {
+    "trial": "full",
+    "build": "candidate",
+    "pairs": 3,
+    "GPU total": [
+      7360,
+      7389,
+      7396
+    ],
+    "Queued frame": [
+      7370,
+      7538,
+      7576
+    ],
+    "Draw preparation": [
+      22,
+      35,
+      38
+    ],
+    "CPU record": [
+      166,
+      236,
+      249
+    ],
+    "Surface source": [
+      1924,
+      1939,
+      1946
+    ],
+    "Horizon AO + GI": [
+      4353,
+      4379,
+      4384
+    ]
+  },
+  {
+    "trial": "instances100k",
+    "build": "base",
+    "pairs": 3,
+    "GPU total": [
+      1953,
+      1979,
+      2009
+    ],
+    "Queued frame": [
+      4375,
+      4634,
+      5037
+    ],
+    "Draw preparation": [
+      2824,
+      2960,
+      3241
+    ],
+    "CPU record": [
+      1452,
+      1558,
+      1654
+    ],
+    "Surface source": [
+      1,
+      1,
+      1
+    ],
+    "Horizon AO + GI": [
+      1,
+      2,
+      2
+    ]
+  },
+  {
+    "trial": "instances100k",
+    "build": "candidate",
+    "pairs": 3,
+    "GPU total": [
+      1947,
+      1982,
+      2020
+    ],
+    "Queued frame": [
+      4371,
+      4898,
+      5157
+    ],
+    "Draw preparation": [
+      2814,
+      3079,
+      3292
+    ],
+    "CPU record": [
+      1454,
+      1715,
+      2136
+    ],
+    "Surface source": [
+      0,
+      1,
+      1
+    ],
+    "Horizon AO + GI": [
+      1,
+      2,
+      2
+    ]
+  }
+]

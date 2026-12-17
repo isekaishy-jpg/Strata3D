@@ -1,0 +1,47 @@
+//! Integrate the canonical response for a grazing camera, with the
+//! projected tangent reflected. Midpoint quadrature of f*cos(theta) dOmega.
+use kit.openpbr.color as opcol
+use kit.openpbr.surface as opsurf
+use kit.openpbr.bsdf as opbsdf
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.math.linalg as v
+use std.math as m
+use std.fmt
+
+fn furnace(s:*opsurf.Surface,side:f64,cosine:f64) -> f64 {
+    let n=v.vec3(0.0,0.0,1.0)
+    let view=v.vec3(m.sqrt(1.0-cosine*cosine),0.0,cosine)
+    let point=opcol.ShadingPoint.make(v.Vec3 {},n,n,v.vec3(side,0.0,0.0),side,view)
+    let prepared=opbsdf.prepare(s,point)
+    var total=0.0
+    loop y in 0..80 {
+        let z=(y as f64+0.5)/80.0
+        let radius=m.sqrt(1.0-z*z)
+        loop x in 0..128 {
+            let a=(x as f64+0.5)*2.0*m.PI/128.0
+            let l=v.vec3(radius*m.cos(a),radius*m.sin(a),z)
+            let rgb=opbsdf.evaluate(&prepared,l).f_cos
+            assert(rgb.r>=0.0 && rgb.g>=0.0 && rgb.b>=0.0)
+            total+=rgb.r
+        }
+    }
+    return total*2.0*m.PI/10240.0
+}
+test "angled white furnace, sparse inheritance and mirrored tangent" {
+    var base=opsurf.Surface.default()
+    base.base_color=opcol.gray(1.0)
+    base.specular_roughness=0.55; base.coat_roughness=0.52
+    base.specular_roughness_anisotropy=0.45
+    var changes=opsurf.Surface {}
+    assert(changes.set_float(24,0.6))
+    loop i in 0..4 {
+        base.base_metalness=(i%2) as f64
+        let edit=adapter.inherit(&base,&changes)
+        assert(edit!=null)
+        var s=if i<2 {base} else {edit}
+        let a=furnace(&s,1.0,0.21)
+        let b=furnace(&s,-1.0,0.21)
+        fmt.println("grazing case={} response={} mirror_error={}",i,a,m.abs_f64(a-b))
+        assert(a>0.05 && a<=1.01 && m.abs_f64(a-b)<1e-6)
+    }
+}

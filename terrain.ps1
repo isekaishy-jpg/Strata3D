@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 
 Push-Location $PSScriptRoot
 try {
-    $env:STRATA_HOME = 'C:\Users\Weaver\.gemini\antigravity\scratch\strata'
+    if (!$env:STRATA_HOME) { $env:STRATA_HOME = (Resolve-Path (Join-Path $PSScriptRoot '../strata')).Path }
     $compiler = Join-Path $env:STRATA_HOME 'target/release/strata.exe'
     if (-not (Test-Path $compiler)) { throw "Compiler not found: $compiler" }
 
@@ -31,14 +31,14 @@ try {
         $outRel | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw "Failed release: $s" }
         foreach ($line in $outRel) {
-            if ($line -match '^(\d+) test\(s\) passed\.') { $relPassed += [int]$Matches[1] }
+            if ($line -match '^(\d+) test\(s\) passed') { $relPassed += [int]$Matches[1] }
         }
         Write-Host "--- $s (--debug) ---"
         $outDbg = & $compiler test --debug $s 2>&1
         $outDbg | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw "Failed debug: $s" }
         foreach ($line in $outDbg) {
-            if ($line -match '^(\d+) test\(s\) passed\.') { $dbgPassed += [int]$Matches[1] }
+            if ($line -match '^(\d+) test\(s\) passed') { $dbgPassed += [int]$Matches[1] }
         }
     }
     Write-Host "Terrain suites summary: release=$relPassed passed, debug=$dbgPassed passed"

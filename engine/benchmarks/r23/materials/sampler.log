@@ -1,0 +1,10 @@
+GRID flux=0.00377905845968074 pdf=0.0059478417822918 max=0.932052774452644 change=0.000654643557792323
+test integrated density, directional albedo, reciprocal reflection and convergence [release] ... ok
+test white furnace for multiple scattering, tint and grazing [release] ... ok
+test rough exit still has transmissive facets past the smooth critical angle [release] ... ok
+3 test(s) passed.
+GRID flux=0.00377905845968074 pdf=0.0059478417822918 max=0.932052774452644 change=0.000654643557792323
+test integrated density, directional albedo, reciprocal reflection and convergence [debug] ... ok
+test white furnace for multiple scattering, tint and grazing [debug] ... ok
+test rough exit still has transmissive facets past the smooth critical angle [debug] ... ok
+3 test(s) passed.

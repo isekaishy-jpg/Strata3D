@@ -28,7 +28,7 @@ float sunLight(vec3 p) {
     float lit=0.;
     for(int i=-1;i<=1;i++) for(int j=-1;j<=1;j++) {
         vec2 v=clamp(1.5-abs(vec2(i,j)+.5-w),0.,1.);
-        vec2 rg=texelFetch(ormMap,ivec2(texel)+ivec2(i,j),0).rg;
+        vec2 rg=texelFetch(ormMap,ivec3(ivec2(texel)+ivec2(i,j),0),0).rg;
         float h=dot(rg,vec2(256.,1.))*255./1024.-12.;
         lit+=v.x*v.y*step(h,p.y+.054);
     }

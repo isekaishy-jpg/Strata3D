@@ -1,0 +1,58 @@
+#version 450
+// Half-resolution screen-space reflection trace for hybrid frames (F3 A4). One invocation per
+// 2×2 block traces the block's top-left pixel and stores F × (traced − fallback) with the pixel's
+// depth; reflect.frag upsamples it by depth similarity. The march is the shared trace (texel
+// fetches only), so it runs in compute unchanged.
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=8,local_size_y=8) in;
+// Shared includes read the pixel position from gl_FragCoord: supply it for the traced pixel.
+vec4 fragCoord=vec4(0.);
+#define gl_FragCoord fragCoord
+#include "lights.glsl"
+#define MEDIUM_FRAGMENT
+#include "climate.glsl"
+layout(set=0,binding=0) uniform sampler2D incident;
+layout(set=0,binding=3) uniform sampler2D horizons;
+layout(set=0,binding=6,rgba16f) uniform writeonly image2D traced;
+layout(set=0,binding=8) uniform sampler2D materialImage;
+vec3 view;
+#include "lighting/reflection.glsl"
+#include "lighting/trace.glsl"
+#define COMPOSITION
+#include "lighting/reconstruct.glsl"
+void main() {
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 full=ivec2(grid.viewport.zw);
+    if(any(greaterThanEqual(cell*2,full))) return;
+    ivec2 p=ivec2(grid.viewport.xy)+cell*2;
+    fragCoord=vec4(vec2(p)+.5,0.,1.);
+    float depth=texelFetch(incident,p,0).a;
+    vec4 m=texelFetch(materialImage,p,0);
+    float rough=m.a;
+    if(depth<=0. || rough>=.65 || grid.environment.w>=1.) {imageStore(traced,cell,vec4(0.,0.,0.,depth));return;}
+    vec3 f0=m.rgb;
+    vec2 ndc=(vec2(p)+.5-vec2(grid.viewport.xy))*2./vec2(grid.viewport.zw)-1.;
+    if((grid.flags&256u)!=0u) ndc-=grid.jitter.xy;
+    vec3 ray=camera.forward.xyz+camera.right.xyz*(ndc.x/camera.right.w)+camera.vertical.xyz*(ndc.y/camera.vertical.w);
+    view=-depth*ray;
+    vec3 N=surfaceNormalAt(p,depth,textureSize(incident,0));
+    vec3 V=normalize(view);
+    if(dot(N,V)<0.) N=-N;
+    vec3 R=reflect(-V,N);
+    float nv=max(dot(N,V),0.);
+    vec3 schlick=f0+(1.-f0)*pow(1.-nv,5.);
+    vec3 sky;
+    vec3 envF=schlick*(1.-rough*.6);
+    if((grid.flags&64u)!=0u) {
+        sky=specProbe(camera.eye.xyz-view,R,rough);
+        envF=(grid.flags&1048576u)!=0u?splitSum(f0,nv,rough):schlick*(1.-rough*.55);
+    } else if(outdoors() && climate(54).w>0.) {
+        sky=outdoorSpecular(R,rough);
+    } else {
+        sky=mix(vec3(.025,.033,.06),vec3(.48,.65,.94),smoothstep(-.15,.8,R.y));
+        sky+=vec3(2.2,1.8,1.4)*smoothstep(.80,.96-rough*.1,dot(R,normalize(vec3(-.75,.6,-.2))))*(1.-rough);
+        sky+=vec3(.95,.52,.21)*smoothstep(.54,.98,R.x)*smoothstep(-.7,.2,-R.y)*(1.-rough);
+    }
+    vec3 hit=reflectionTrace(sky,N,R,rough);
+    imageStore(traced,cell,vec4((hit-sky)*envF,depth));
+}

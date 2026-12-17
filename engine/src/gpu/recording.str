@@ -1,0 +1,43 @@
+//! Record an acquired swapchain target. Does not submit or present.
+use kit.vk.api as vk
+use kit.strata3d.gpu.resources.Frame
+use kit.strata3d.gpu.resources.Target
+
+up fn record[Device](g:*Device, frame: *Frame, target: *Target, count: u32, background: u32, world: u32, iw: u32, ih: u32) -> bool {
+    if g.f.resetCommandPool(g.d, frame.pool, 0) != 0 { return false }
+    let cmd = frame.cmd
+    var begin = vk.VkCommandBufferBeginInfo { flags: vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+    if g.f.beginCommandBuffer(cmd, &begin) != 0 { return false }
+    g.open_ring(&frame.ring)
+    defer g.close_ring()
+    var w = g.width
+    var h = g.height
+    if w * ih > h * iw { w = h * iw / ih } else { h = w * ih / iw }
+    if w == 0 { w = 1 }
+    if h == 0 { h = 1 }
+    let x = (g.width - w) / 2
+    let y = (g.height - h) / 2
+    var viewport = vk.VkViewport { x: x as f32, y: y as f32, width: w as f32, height: h as f32, maxDepth: 1.0 }
+    var clip = vk.VkRect2D { offset: vk.VkOffset2D { x: x as i32, y: y as i32 },
+        extent: vk.VkExtent2D { width: w, height: h } }
+    g.f.cmdSetViewport(cmd, 0, 1, &viewport)
+    g.f.cmdSetScissor(cmd, 0, 1, &clip)
+    var dw=g.display_w
+    var dh=g.display_h
+    if dw*ih>dh*iw { dw=dh*iw/ih } else { dh=dw*ih/iw }
+    if dw<1 { dw=1 }
+    if dh<1 { dh=1 }
+    g.output_rect=[(g.display_w-dw)/2,(g.display_h-dh)/2,dw,dh]
+    frame.queries.begin(g.d,&g.f,cmd,&g.profile)
+    g.record_edits(cmd,&frame.stream,count)
+    frame.queries.mark(&g.f,cmd,18)
+    if !g.prepare_meshes(cmd,&frame.stream,count,&g.lighting,x,y,w,h,&frame.queries) { return false }
+    if g.plan.screens==0 { frame.queries.mark(&g.f,cmd,19) }
+    frame.queries.mark(&g.f,cmd,2)
+    g.record_ui(cmd,&frame.stream,count)
+    frame.queries.mark(&g.f,cmd,20)
+    g.draw_frame(cmd,&frame.stream,count,background,world,&target.framebuffer,&g.lighting,&target.output,&frame.queries)
+    frame.queries.close_labels(&g.f,cmd)
+    return g.f.endCommandBuffer(cmd) == 0
+}
+

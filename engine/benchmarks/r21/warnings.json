@@ -1,0 +1,22 @@
+[
+"horizon.frag SPIR-V grew from 1072 to 1578 instructions",
+"horizon.comp SPIR-V grew from 1096 to 1602 instructions",
+"display.frag SPIR-V grew from 123 to 144 instructions",
+"fifo Queued frame p95 increased from 12087 to 16534 us",
+"simple-multi CPU record p50 increased from 65 to 103 us",
+"simple-multi CPU record p95 increased from 85 to 165 us",
+"simple-multi Queued frame p99 increased from 2882 to 4446 us",
+"direct CPU record p50 increased from 77 to 99 us",
+"no-shadows CPU record p50 increased from 78 to 101 us",
+"ao Queued frame p99 increased from 5732 to 8815 us",
+"sun CPU record p50 increased from 75 to 110 us",
+"empty-fifo CPU record p95 increased from 55 to 133 us",
+"empty-fifo Queued frame p99 increased from 7245 to 8732 us",
+"visibility CPU record p50 increased from 110 to 133 us",
+"flat10m GPU total p95 increased from 2023 to 2377 us",
+"flat10m CPU record p50 increased from 33 to 57 us",
+"sectors CPU record p99 increased from 192 to 367 us",
+"instances100 Queued frame p95 increased from 1386 to 1672 us",
+"instances-jobs CPU record p99 increased from 243 to 584 us",
+"terrain-FLIGHT step_med increased from 60 to 70 us"
+]

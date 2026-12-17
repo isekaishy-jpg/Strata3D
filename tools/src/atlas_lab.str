@@ -1,0 +1,154 @@
+//! Reproduce forced redraw, swept tiles and split depth with identical inputs.
+//! Pass --time for interleaved 24+120 frame no-readback trials.
+use kit.strata3d.core.material
+use kit.strata3d.core.shadow
+use kit.strata3d.core.geometry
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use kit.strata3d.gpu.shaders
+use std.mem
+use std.env
+use std.hash
+use std.fmt
+use std.math as m
+
+fn wall() -> geometry.Mesh {
+    var mesh=geometry.Mesh.new()
+    loop j in 0..4 {
+        let x=if j%2==0 { -1.0 } else {1.0}
+        let y=if j<2 { -1.0 } else {1.0}
+        _=mesh.add(v.vec3(x,y,0.0),v.vec3(0.0,0.0,-1.0),v.vec3(1.0,0.0,0.0),x,y)
+    }
+    mesh.face(0,2,1);mesh.face(1,2,3)
+    return mesh
+}
+
+fn linear(x:u16) -> f32 {
+    let b=x as u32
+    let e=b>>10
+    if e>=31 { return 0.0 }
+    if e==0 { return b as f32/16777216.0 }
+    return m.f32_from_bits(((e+112)<<23) | ((b&1023)<<13))
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let timing=args.len>1
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(320,180) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    var panel=wall();defer panel.destroy()
+    var ball=geometry.sphere(14,16);defer ball.destroy()
+    var low=geometry.sphere(6,8);defer low.destroy()
+    let plane=g.upload(&panel);let sphere=g.upload(&ball);let proxy=g.upload(&low)
+    if plane==null || sphere==null || proxy==null {return 3}
+    if !g.set_lod(sphere,proxy,0.045) {return 4}
+    g.taa=false;g.shadows=true;g.profile.enabled=true;g.capture_hdr=!timing
+    g.shadow_radius=9.0;g.shadow_resolution=256;g.shadow_cascades=4
+    g.shadow_center=v.vec3(0.0,0.0,4.0)
+    fmt.println("trial,workload,route,frame,slots,dropped,dirty,pixels,triangles,atlas_us,world_us,gpu_us,cpu_us,reserved,hdr")
+    let reference=mem.heap_alloc(if timing || !shaders.SPLIT_DEPTH {2} else {48*460800}) as *u16
+    defer mem.heap_free(reference as *u8)
+    loop trial in 0..(if timing {3} else {1}) {
+        loop workload in 0..(if timing {2} else {3}) {
+            var hashes=[0 as u64;64]
+            var split_hash=[0 as u64;64]
+            loop k in 0..(if !shaders.SPLIT_DEPTH {2} else if timing {3} else {4}) {
+                let mode=if timing {(k+trial)%(if shaders.SPLIT_DEPTH {3} else {2})} else {k}
+                g.partial_shadows=mode==1 || mode==2
+                g.shadow_static_count=if mode>=2 {66} else {0}
+                g.shadow_order=shadow.Selection {width:2048,height:1024,guard:3,
+                    suns:2,limit:if workload==2 {32} else {8}}
+                g.lighting.cached_tiles=0
+                loop tick in 0..(if timing {144} else {48}) {
+                    let phase=if timing {0} else {tick/4}
+                    let z=tick as f64*0.13
+                    g.penumbra=phase==6
+                    g.contact=phase==7
+                    g.indirect=g.contact;g.hybrid=false
+                    g.shadow_order.camera_fit=phase==3
+                    g.shadow_order.fade=if phase==4 {5.3} else {0.0}
+                    g.shadow_order.bias=if phase==5 {0.25} else {1.25}
+                    g.shadow_error=if phase==9 {8.0} else {0.5}
+                    r.begin(render.Camera {near:if phase==11 {0.001} else {0.04},
+                        eye:v.vec3(if timing {0.0} else {0.05*m.sin(z)},0.0,0.0)},0)
+                    g.scene.clear()
+                    let white=v.vec3(1.0,1.0,1.0)
+                    g.scene.directional(v.vec3(if phase==10 {0.22} else {0.55},0.14,-1.0),white)
+                    if workload==2 {
+                        g.scene.directional(v.vec3(-0.8,0.0,-1.0),white)
+                        loop j in 2..133 {
+                            g.shadow_order.stable[j]=1000+j as u64
+                            g.shadow_order.requested[j]=128
+                            if j<6 {
+                                g.scene.point(v.vec3((j-4) as f64,1.1+0.1*m.sin(z*j as f64),1.0),8.0,white)
+                            } else {
+                                g.scene.spot(v.vec3(if j>=127 {0.3} else {45.0},0.0,1.0),
+                                    v.vec3(0.0,0.0,1.0),8.0,white,0.93,0.7)
+                            }
+                            g.shadow_order.priority[j]=if j>=127 {5} else if j<6 {3} else {0}
+                        }
+                        g.shadow_order.disabled[2]=phase==8
+                    }
+                    var walls=[material.Instance {};2]
+                    walls[0].z[3]=5.0;walls[0].x[0]=5.0;walls[0].y[1]=3.0
+                    walls[1].z[3]=3.5;walls[1].x[0]=0.019;walls[1].x[3]=0.1
+                    walls[1].surface.geometry_opacity=if phase==1 {0.25} else {1.0}
+                    var balls=[material.Instance {};72]
+                    loop j in 0..72 {
+                        let p=&balls[j]
+                        p.x[0]=0.1;p.y[1]=0.1;p.z[2]=0.1
+                        p.x[3]=(j%8-4) as f32*0.4;p.y[3]=(j/8-4) as f32*0.27;p.z[3]=4.3
+                        if j>=64 {
+                            p.z[3]=3.2;p.y[3]=0.0
+                            p.x[3]=(0.9*m.sin(z+(j-64) as f64)) as f32
+                        }
+                    }
+                    let n=if phase==2 {64} else if workload==0 {65} else {72}
+                    if !g.enqueue(plane,walls[0..2]) || !g.enqueue(sphere,balls[0..n]) {return 5}
+                    var digest:u64=0
+                    if timing {
+                        if !g.measure_meshes() || g.output_pixels()!=null {return 6}
+                    } else {
+                        r.finish()
+                        let data=g.linear_pixels()
+                        if data==null || r.failed_gpu {return 7}
+                        let bytes=data as *u8
+                        digest=hash.fnv1a_64_bytes(bytes[0..460800])
+                        if mode==0 {
+                            hashes[tick]=digest
+                            if shaders.SPLIT_DEPTH {loop i in 0..230400 {reference[tick*230400+i]=data[i]}}
+                        }
+                        if mode==2 {
+                            split_hash[tick]=digest
+                            if digest!=hashes[tick] {
+                                var peak=0.0;var sum=0.0;var changed=0
+                                loop i in 0..57600 {
+                                    var diff=0.0
+                                    loop j in 0..3 {
+                                        let offset=i*4+j
+                                        let delta=m.abs_f64(linear(reference[tick*230400+offset]) as f64-linear(data[offset]) as f64)
+                                        diff=m.max_f64(diff,delta)
+                                    }
+                                    if diff>0.0 {changed+=1;sum+=diff;peak=m.max_f64(peak,diff)}
+                                }
+                                fmt.println("DIFF,{},{},{},{},{}",workload,tick,changed,peak,sum/57600.0)
+                            }
+                        }
+                    }
+                    let f=g.timeline.recent(0)
+                    if f==null || (timing && f.readback_us!=0) {return 8}
+                    if !timing || tick>=24 {
+                        fmt.println("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",trial,workload,mode,tick,g.shadow_slots,
+                            f.unshadowed,g.profile.shadow_views,f.shadow_pixels,f.shadow_triangles,f.atlas_us,f.world_us,
+                            f.gpu_us,f.record_us,f.reserved,digest)
+                    }
+                    if !timing && ((mode==1 && digest!=hashes[tick]) || (mode==3 && digest!=split_hash[tick])) {return 9}
+                    if workload==2 && (g.shadow_slots!=32 || g.shadow_assignments[132]==0 || f.unshadowed==0) {return 10}
+                    if g.contact && (g.scene.flags&67108864)==0 {return 11}
+                }
+            }
+        }
+    }
+    return 0
+}

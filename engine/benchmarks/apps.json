@@ -1,0 +1,10 @@
+[
+  {"trial":"skytrail","width":1920,"height":1080,"gpu_med":251,"gpu_p95":259,"gpu_p99":287,"frame_med":8890,"frame_p95":10180,"frame_p99":10825,"record_med":67,"record_p95":88,"record_p99":107},
+  {"trial":"tidebreak","width":1920,"height":1080,"gpu_med":4965,"gpu_p95":5884,"gpu_p99":5945,"frame_med":11694,"frame_p95":12678,"frame_p99":12991,"record_med":312,"record_p95":430,"record_p99":535},
+  {"trial":"terrain-vista","width":1280,"height":720,"gpu_med":400.0,"gpu_p95":410.0,"cpu_stage_med":1180.0,"frame_wall_med":3350.0,"frame_wall_p95":3710.0},
+  {"trial":"terrain-arch","width":1280,"height":720,"gpu_med":430.0,"gpu_p95":440.0,"cpu_stage_med":1140.0,"frame_wall_med":3310.0,"frame_wall_p95":3860.0},
+  {"trial":"terrain-tunnel","width":1280,"height":720,"gpu_med":740.0,"gpu_p95":740.0,"cpu_stage_med":1130.0,"frame_wall_med":3520.0,"frame_wall_p95":4100.0},
+  {"trial":"terrain-overview","width":1280,"height":720,"gpu_med":560.0,"gpu_p95":560.0,"cpu_stage_med":1130.0,"frame_wall_med":3390.0,"frame_wall_p95":3860.0},
+  {"trial":"terrain-horizon","width":1280,"height":720,"gpu_med":420.0,"gpu_p95":420.0,"cpu_stage_med":1200.0,"frame_wall_med":3390.0,"frame_wall_p95":3850.0},
+  {"trial":"terrain-FLIGHT","width":1280,"height":720,"step_med":60.0,"step_p99":490.0,"step_max":910.0,"frame_med":3370.0,"frame_p99":4540.0,"published":330}
+]

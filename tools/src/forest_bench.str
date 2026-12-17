@@ -1,0 +1,225 @@
+//! Bounded CPU candidate tiles, resident radius and rendered geometry
+//! are reported separately. Frame zero samples pipeline statistics.
+use kit.strata3d.mesh.botany
+use kit.strata3d.mesh.model
+use kit.strata3d.core.geometry
+use kit.strata3d.render.render
+use kit.strata3d.core.texture
+use kit.strata3d.core.material
+use kit.procgen.sample
+use kit.math.linalg as v
+use std.mem
+use std.time
+use std.fmt
+use std.hash
+use std.math as m
+use std.vec
+use std.env
+
+type Model={slot:i64,base:material.Surface}
+fn load(r:*render.Renderer,a:mem.Allocator,kind:i64,level:i64) -> ?Model {
+    let g=r.gpu
+    if g==null {return null}
+    var mesh=botany.build(kind,142228769,level);defer mesh.destroy()
+    let slot=g.upload(&mesh)
+    if slot==null {return null}
+    var surf=botany.finish(kind,0.45)
+    if kind==botany.CROWN {
+        var px=botany.mask(a,256,level==2)
+        let id=g.upload_cutout(&px,128)
+        if id==null {return null}
+        let token=g.texture_set(texture.Maps {base:id})
+        if token==null {return null}
+        surf.maps=token
+    }
+    return Model {slot:slot,base:surf}
+}
+type Tree={x:f64,z:f64,id:u64,size:f64,angle:f64}
+fn plant(width:i64,height:i64,out:*vec.Vec[Tree]) -> i64 {
+    let cells=sample.Cells {seed:142228769,spacing:3.6,separation:2.8}
+    var block=[sample.Candidate {x:0,y:0,id:0,point:sample.Point2 {},rank:0,level:0.0};100]
+    var count=0
+    loop j in 0..(height/10) {
+        loop i in 0..(width/10) {
+            let n=cells.query(i*10-width/2,j*10-height/2,10,10,block[0..100])
+            if n==null {return -1}
+            count+=n
+            loop k in 0..n {
+                let p=&block[k]
+                let x=p.point.x;let z=p.point.y
+                if m.abs_f64(x)<3.2 || x*x+z*z>74.0*74.0 {continue}
+                out.push(Tree {x:x,z:z,id:p.id,size:0.62+0.76*p.level,angle:(p.id&65535) as f64*0.00009587})
+            }
+        }
+    }
+    return count
+}
+fn row(t:*Tree,s:material.Surface) -> material.Instance {
+    let c=(m.cos(t.angle)*t.size) as f32;let b=(m.sin(t.angle)*t.size) as f32
+    return material.Instance {x:[c,0.0,b,t.x as f32],y:[0.0,t.size as f32,0.0,0.0],
+        z:[-b,0.0,c,t.z as f32],surface:s}
+}
+fn stand(r:*render.Renderer,width:i64,height:i64,models:[]Model,frames:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var trees=vec.Vec.new[Tree](&mem.heap);defer trees.free()
+    let begin=time.now_ns()
+    let accepted=plant(width,height,&trees)
+    let placement=(time.now_ns()-begin)/1000
+    if accepted<=0 || trees.len==0 {return false}
+    var ids=vec.Vec.new[u64](&mem.heap);defer ids.free()
+    var items=vec.Vec.new[material.Instance](&mem.heap);defer items.free()
+    loop mode in 0..5 {
+        let solo=mode<3
+        var starts=[0;7];items.len=0;ids.len=0
+        loop k in 0..6 {
+            let level=k/2
+            starts[k]=items.len
+            if solo && level!=mode {continue}
+            loop j in 0..trees.len {
+                let t=&trees.ptr[j]
+                let d=t.x*t.x+t.z*t.z
+                if !solo && level!=(if d<225.0 {0} else if d<1521.0 {1} else {2}) {continue}
+                if mode==4 && level==2 && (t.id&4)!=0 {continue}
+                items.push(row(t,models[k].base));ids.push(t.id*%2+(k%2) as u64)
+            }
+        }
+        starts[6]=items.len
+        g.cut_history()
+        loop tick in 0..frames {
+            let eye=if tick<frames/3 {v.vec3(0.0,1.7,0.0)}
+                else if tick<2*frames/3 {v.vec3(0.0,2.8,22.0-(tick-frames/3) as f64*0.64)}
+                else {v.vec3(18.0,49.0,18.0)}
+            let target=if eye.y>10.0 {v.vec3(-14.0,0.0,-5.0)} else {eye.add(v.vec3(0.14,0.07,-1.0))}
+            if tick==frames/3 || tick==2*frames/3 {g.cut_history()}
+            r.begin(render.look_at(eye,target,0.92),0x304255)
+            g.profile.statistics=tick==0
+            g.scene.clear();g.scene.directional(v.vec3(-0.42,0.53,0.82),v.vec3(4.7,4.5,3.9))
+            g.wind.weather(8.4,3.1,tick as f64/60.0)
+            _=g.wind.mover(0,eye.x,eye.y,eye.z,5.0)
+            loop k in 0..6 {
+                if starts[k+1]>starts[k] && !g.enqueue(models[k].slot,items.ptr[starts[k]..starts[k+1]]) {return false}
+            }
+            if !g.track(ids.ptr[0..ids.len]) {return false}
+            r.finish()
+            let f=g.timeline.recent(0)
+            if f==null || r.failed_gpu {return false}
+            fmt.println("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",width*height,accepted,placement,
+                trees.cap*sizeof(Tree)+sizeof(sample.Candidate)*100,trees.len,mode,tick,f.submitted,f.rejected,
+                f.triangles,f.shadow_triangles,f.gpu_us,f.record_us,f.atlas_us,f.world_us,f.reserved,f.fragments,f.vertices)
+        }
+    }
+    return true
+}
+fn shadows(r:*render.Renderer,models:[]Model) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    g.taa=false;g.shadow_radius=19.0
+    var mesh=geometry.Mesh.new();defer mesh.destroy()
+    model.block(&mesh,v.vec3(0.0,-0.12,0.0),v.vec3(38.0,0.12,38.0),0.0)
+    let ground=g.upload(&mesh)
+    if ground==null {return false}
+    let reference=mem.alloc_array[u8](&mem.heap,230400)
+    defer mem.free_array[u8](&mem.heap,reference,230400)
+    loop level in 0..3 {
+        loop shadow in 0..2 {
+            r.begin(render.look_at(v.vec3(0.0,14.0,3.0),v.vec3(0.0,0.0,0.0),0.91),0)
+            g.wind.weather(6.4,2.0,1.7)
+            g.scene.clear();g.scene.directional(v.vec3(-0.92,0.88,0.22),v.vec3(4.7,4.5,3.9))
+            var row=[material.Instance {}]
+            if !g.enqueue(ground,row[0..1]) {return false}
+            loop i in 0..2 {
+                let item=&models[level*2+i]
+                row[0].surface=item.base
+                if shadow==0 {row[0].surface.flags=row[0].surface.flags|material.NO_SHADOW}
+                if !g.enqueue(item.slot,row[0..1]) {return false}
+            }
+            r.finish()
+            let out=g.output_pixels()
+            if out==null || r.failed_gpu {return false}
+            var dark=0;var energy=0
+            loop i in 0..230400 {
+                if i%640>270 && i%640<369 {continue}
+                let value=((out[i]>>8)&255) as i64
+                if shadow==0 {reference[i]=value as u8} else {
+                    let loss=reference[i] as i64-value
+                    if loss>4 {dark+=1;energy+=loss}
+                }
+            }
+            if shadow==1 {
+                fmt.println("shadow,{},{},{}",level,dark,energy)
+                if dark<100 {return false}
+            }
+        }
+    }
+    g.taa=true;g.shadow_radius=48.0
+    return true
+}
+fn audit(r:*render.Renderer,models:[]Model) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var refs=[0 as u64;9]
+    g.capture_motion=true
+    loop level in 0..3 {
+        loop pass in 0..2 {
+            loop k in 0..9 {
+                let view=if k==3 || k==4 {1 as u64} else {0 as u64}
+                if !r.select_view(view,640,360) {return false}
+                if k==0 || k==3 || k==8 {g.cut_history()}
+                let camera=render.look_at(v.vec3(0.0,4.0,14.0),v.vec3(0.0,4.0,0.0),0.93)
+                r.begin(camera,0)
+                let seconds=if k<2 || k==8 {0.0} else if view==1 {2.0} else {1.0}
+                g.wind.weather(12.0,0.0,seconds)
+                if k==6 {_=g.wind.mover(0,-1.0,0.0,0.0,4.0)}
+                var ids=[200 as u64,201 as u64]
+                loop i in 0..2 {
+                    let model=&models[level*2+i]
+                    var item=[material.Instance {surface:model.base}]
+                    if !g.enqueue(model.slot,item[0..1]) {return false}
+                }
+                if !g.track(ids[0..2]) {return false}
+                r.finish()
+                let motion=g.motion_pixels();let out=g.output_pixels()
+                if motion==null || out==null || r.failed_gpu {return false}
+                let bytes=out as *u8
+                let digest=hash.fnv1a_64_bytes(bytes[0..921600])
+                if pass==0 {refs[k]=digest}
+                if refs[k]!=digest || (k==8 && digest!=refs[0]) {return false}
+                var pixels=0;var moving=0
+                loop i in 0..230400 {
+                    if motion[i*4+3]==0 {continue}
+                    pixels+=1
+                    if (motion[i*4]&32767)>15360 {moving+=1}
+                }
+                if pass==0 {fmt.println("motion,{},{},{},{},{}",level,k,pixels,moving,digest)}
+                if pixels<80 || ((k==2 || k==6 || k==7) && moving<10) ||
+                    ((k==1 || k==4 || k==5) && moving>2) {return false}
+            }
+        }
+    }
+    g.capture_motion=false
+    return true
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(640,360) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.taa=true;g.profile.enabled=true;g.shadows=true;g.shadow_radius=48.0;g.indirect=false
+    var a=mem.Arena.pages(8388608);defer a.destroy()
+    var models=vec.Vec.new[Model](&mem.heap);defer models.free()
+    loop i in 0..6 {
+        let model=load(&r,&a,if i%2==0 {botany.TRUNK} else {botany.CROWN},i/2)
+        if model==null {return 3}
+        models.push(model)
+    }
+    if !shadows(&r,models.ptr[0..6]) {return 6}
+    if !audit(&r,models.ptr[0..6]) {return 4}
+    fmt.println("cells,accepted,placement_us,scratch_bytes,resident,mode,frame,submitted,rejected,triangles,shadow_tris,gpu_us,record_us,atlas_us,world_us,reserved,fragments,vertices")
+    let dims=[100,1000,1000]
+    loop i in 0..3 {
+        if !stand(&r,dims[i],if i<2 {100} else {1000},models.ptr[0..6],if args.len>1 {144} else {9}) {return 5}
+    }
+    return 0
+}

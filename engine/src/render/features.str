@@ -1,0 +1,167 @@
+//! Per-view feature negotiation. Apply between begin and scene submission.
+//! Query after finish/present to distinguish a requested mode from actual
+//! producers. Headless simulations have no need to import this module.
+use kit.strata3d.render.settings
+use kit.strata3d.gpu.timing
+use kit.strata3d.render.render
+use kit.strata3d.render.outdoors
+use kit.strata3d.core.colour
+use kit.strata3d.gpu.framegraph as graph
+use kit.strata3d.gpu.budget
+up let NO_DEVICE:u32=1
+up let NO_FLOAT_TARGET:u32=2
+up let NO_CAPTURE:u32=4
+up let NO_PYRAMID:u32=8
+up let SORTED_ONLY:u32=16
+up let NO_HISTORY:u32=32
+up let NO_ATLAS:u32=64
+up let EXHAUSTED:u32=128
+up let USER_DISABLED:u32=256
+up let MISSING_INPUT:u32=4096
+up let UNSUPPORTED:u32=8192
+up let VIEW_CONFLICT:u32=16384
+up type Options = {
+    overrides:settings.Override=settings.Override {},
+    sky:bool=false, ocean:bool=false, probe:bool=false, planar:bool=false, trace:bool=false,
+    contact:bool=false,specular_filter:bool=false,stable:bool=false, transparent:bool=true,weighted:bool=false,quads:i64=65536,
+    finish:colour.Finish=colour.Finish {},
+}
+up type Status = {
+    quality:settings.RenderSettings=settings.RenderSettings {},resolved:settings.Effective=settings.Effective {},
+    authored:u32=0,allowed:u32=0,mode:u32=0,percent:u32=100,requested:Options,selected:Options,supported:u32=0,executed:u32=0,cost:?timing.FrameStats=null,effective:Options,reasons:u32=0,submitted:i64=0,dropped:i64=0}
+up fn requested(options:Options) -> u32 {
+    var mask:u32=0
+    if options.sky {mask=mask|settings.SKY}
+    if options.ocean {mask=mask|settings.OCEAN}
+    if options.probe {mask=mask|settings.PROBE}
+    if options.planar {mask=mask|settings.MIRROR}
+    if options.trace {mask=mask|settings.TRACE}
+    if options.contact {mask=mask|settings.CONTACT}
+    if options.specular_filter {mask=mask|settings.SPECULAR}
+    if options.stable {mask=mask|settings.STABLE}
+    if options.transparent {mask=mask|settings.ALPHA}
+    if options.weighted {mask=mask|settings.WEIGHTED}
+    if options.finish.enabled {mask=mask|settings.FINISH}
+    return mask
+}
+fn select_options(r:*render.Renderer,options:Options) -> Options {
+    let allow=options.overrides.select(r.requested.effects)
+    var want=options
+    want.sky=want.sky && (allow&settings.SKY)!=0
+    want.ocean=want.ocean && (allow&settings.OCEAN)!=0
+    want.probe=want.probe && (allow&settings.PROBE)!=0
+    want.planar=want.planar && (allow&settings.MIRROR)!=0
+    want.trace=want.trace && (allow&settings.TRACE)!=0
+    want.contact=want.contact && (allow&settings.CONTACT)!=0
+    want.specular_filter=want.specular_filter && (allow&settings.SPECULAR)!=0
+    want.stable=want.stable && (allow&settings.STABLE)!=0
+    want.transparent=want.transparent && (allow&settings.ALPHA)!=0
+    want.weighted=want.weighted && (allow&settings.WEIGHTED)!=0
+    want.finish.enabled=want.finish.enabled && (allow&settings.FINISH)!=0
+    if !want.transparent {want.weighted=false}
+    return want
+}
+up fn apply(r:*render.Renderer,sky:*outdoors.System,options:Options) -> bool {
+    if !r.view_quality(options.overrides) {return false}
+    let want=select_options(r,options)
+    let g=r.gpu
+    sky.enabled=want.sky || want.ocean
+    if g==null {sky.effective=false;return true}
+    g.timeline.fallback=if requested(want)==requested(options) {0 as u32} else {USER_DISABLED}
+    g.finish=want.finish; g.stable_history=want.stable;g.contact=want.contact;g.specular_filter=want.specular_filter
+    g.use_probe=want.probe; g.use_plane=want.planar; g.trace=want.trace
+    g.split_environment=sky.enabled; g.translucent.weighted=want.weighted
+    var limit=if want.transparent && g.compositor.composite!=null && want.quads>0 {want.quads} else {0}
+    let bytes=g.ledger.usage[budget.PARTICLE].limit
+    if bytes>0 && bytes/112<limit as u64 {limit=(bytes/112) as i64}
+    g.translucent.limit=limit
+    if !sky.apply_layers(r,want.sky,want.ocean) {return false}
+    // Row 43.y is 0 for no water, 1 for environment/planar, 2 for local SSR.
+    // The ocean draws after opaques. Full-scene TRACE needs a separate prepass.
+    if want.ocean {
+        let local=sky.screen_reflections && !want.planar && !want.trace && (options.overrides.select(r.requested.effects)&settings.TRACE)!=0
+        g.climate[43][1]=if local {2.0} else {1.0}
+    }
+    return true
+}
+up fn status(r:*render.Renderer,want:Options) -> Status {
+    let selected=select_options(r,want)
+    var out=Status {requested:want,selected:selected,effective:selected}
+    out.quality=want.overrides.quality(r.requested)
+    out.resolved=settings.resolve(out.quality,if r.configured {r.effective.caps} else {r.capabilities()})
+    out.authored=requested(want);out.allowed=requested(selected)
+    if requested(want)!=requested(selected) {out.reasons=USER_DISABLED}
+    let g=r.gpu
+    if g==null {out.reasons=out.reasons|NO_DEVICE;out.effective=Options {transparent:false,quads:0};return out}
+    out.supported=settings.SKY|settings.OCEAN|settings.SPECULAR|settings.DIFFUSE
+    if g.light.inject!=null {out.supported=out.supported|settings.VOLUME}
+    if g.light.cloud!=null {out.supported=out.supported|settings.CLOUDS}
+    if g.light.pyramid!=null && g.indirect_first && g.samples==1 {out.supported=out.supported|settings.OCCLUSION}
+    if g.compositor.composite!=null {out.supported=out.supported|settings.ALPHA|settings.WEIGHTED}
+    if g.compositor.temporal!=null {out.supported=out.supported|settings.STABLE}
+    if g.light.filter_probe!=null {out.supported=out.supported|settings.PROBE|settings.MIRROR}
+    if g.light.horizon!=null {out.supported=out.supported|settings.TRACE|settings.CONTACT}
+    if g.compositor.post!=null {out.supported=out.supported|settings.FINISH}
+    if g.profile.enabled {
+        let latest=g.timeline.recent(0)
+        if latest!=null && latest.view==g.active_view && latest.settings==g.timeline.settings {out.cost=latest}
+    }
+    let e=&out.effective
+    e.sky=g.outdoors && g.sky_visible; e.ocean=g.outdoors && g.water
+    e.quads=g.translucent.limit
+    out.submitted=g.translucent.items.len;out.dropped=g.translucent.dropped
+    if out.dropped>0 {out.reasons=out.reasons|EXHAUSTED}
+    e.transparent=selected.transparent && g.compositor.composite!=null
+    e.weighted=selected.weighted && e.transparent && g.translucent.compatible
+    e.finish.enabled=(g.plan.key&graph.GRADE)!=0
+    if (selected.transparent && !e.transparent) || (selected.finish.enabled && !e.finish.enabled) ||
+        (selected.ocean && !g.plan.has(graph.RADIANCE|graph.HYBRID)) {out.reasons=out.reasons|NO_FLOAT_TARGET}
+    if selected.weighted && !e.weighted {out.reasons=out.reasons|SORTED_ONLY}
+    e.probe=selected.probe && g.live.ready(g.reflections.first,false)
+    e.planar=selected.planar && g.live.ready(g.reflections.plane,true) && g.water
+    if (selected.probe && !e.probe) || (selected.planar && !e.planar) {out.reasons=out.reasons|NO_CAPTURE}
+    e.trace=selected.trace && (g.plan.key&graph.TRACE)!=0 && g.plan.has(graph.QUARTER) && g.plan.has(graph.RADIANCE)
+    if selected.trace && !e.trace {out.reasons=out.reasons|NO_PYRAMID}
+    e.contact=selected.contact && g.plan.has(graph.RADIANCE) && !g.plan.has(graph.HYBRID)
+    e.specular_filter=selected.specular_filter && !g.visibility_trial
+    if (selected.contact && !e.contact) || (selected.specular_filter && !e.specular_filter) {out.reasons=out.reasons|NO_FLOAT_TARGET}
+    e.stable=selected.stable && g.plan.has(graph.TEMPORAL)
+    if selected.stable && !e.stable {out.reasons=out.reasons|NO_HISTORY}
+    if selected.finish.lut!=0 && !g.has_ui_image(selected.finish.lut) {out.reasons=out.reasons|NO_ATLAS; e.finish.lut=0}
+    // Availability and work performed differ on empty views. Alpha
+    // composition, for example, can be selected without any particles.
+    var actual=out.effective
+    actual.transparent=g.plan.has(graph.ALPHA)
+    actual.weighted=g.plan.has(graph.OIT)
+    actual.sky=e.sky && g.visible.len>0
+    actual.ocean=e.ocean && g.visible.len>0
+    actual.probe=e.probe && (g.scene.flags&1048576)!=0
+    actual.planar=e.planar && (g.scene.flags&4194304)!=0
+    actual.trace=e.trace && (g.scene.flags&2097152)!=0
+    actual.contact=e.contact && (g.scene.flags&67108864)!=0
+    actual.specular_filter=e.specular_filter && (g.scene.flags&33554432)!=0
+    out.executed=requested(actual)
+    // Per-view inputs describe authored work, independent of preference
+    // masks. A prepared grid alone is not proof of an executed pass.
+    var extra:u32=0
+    if g.medium.enabled {extra=extra|settings.VOLUME;if g.medium.clouds {extra=extra|settings.CLOUDS}}
+    if g.field.enabled {extra=extra|settings.DIFFUSE}
+    if g.occlude {extra=extra|settings.OCCLUSION}
+    out.authored=out.authored|extra
+    var allow=extra&out.quality.effects
+    if (allow&settings.VOLUME)==0 {allow=allow&(settings.ALL^settings.CLOUDS)}
+    out.allowed=out.allowed|allow
+    if allow!=extra {out.reasons=out.reasons|USER_DISABLED}
+    if (allow&out.supported)!=allow {out.reasons=out.reasons|UNSUPPORTED}
+    if g.plan.has(graph.INTEGRATE) {out.executed=out.executed|settings.VOLUME}
+    if g.plan.has(graph.CLOUD) {out.executed=out.executed|settings.CLOUDS}
+    if g.plan.field_bytes>0 && (g.scene.optics[1]&16)!=0 {out.executed=out.executed|settings.DIFFUSE}
+    if g.pyramid_bytes>0 && g.occluder_draws>0 {out.executed=out.executed|settings.OCCLUSION}
+    if g.denied!=0 {out.reasons=out.reasons|EXHAUSTED|g.denied}
+    if (allow&out.supported&out.executed)!=(allow&out.supported) && g.denied==0 {out.reasons=out.reasons|MISSING_INPUT}
+    if g.raster.active {
+        out.mode=if g.raster.automatic {settings.AUTOMATIC} else {settings.RECONSTRUCT}
+        if g.raster.enabled {out.percent=g.raster.feedback.scale as u32}
+    } else if out.resolved.value.mode!=settings.NATIVE {out.reasons=out.reasons|VIEW_CONFLICT}
+    return out
+}

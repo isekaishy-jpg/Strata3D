@@ -1,0 +1,94 @@
+//! Batch construction is camera-local. A pool may feed many views.
+use kit.strata3d.core.geometry
+use kit.strata3d.effects.particles
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use std.math as m
+
+up fn sprites(t:*alpha.Batch,cam:render.Camera,p:*particles.Pool,trails:bool,tiles:i64) {
+    let count=if p.items.len>p.budget {p.budget} else {p.items.len}
+    if count<=0 {return}
+    loop i in 0..count {
+        let a=&p.items.ptr[i]
+        let e=&p.sources[a.emitter]
+        let point=p.world(a.emitter,a.pos)
+        let depth=cam.forward.dot(point.sub(cam.eye))
+        let k=a.age/a.life
+        let r=e.radius.at(k)
+        if depth+r<cam.near || r<=0.0 {continue}
+        var ink=alpha.Paint {mode:e.mode,colour:e.colour,opacity:e.alpha.at(k),round:true,soft:e.soft}
+        if tiles>1 {
+            let f=m.floor(k*tiles as f64*tiles as f64) as i64
+            let inv=(1.0/tiles as f64) as f32
+            ink.uv=[(f%tiles) as f32*inv,(f/tiles) as f32*inv,inv,inv]
+        }
+        if trails {
+            let axis=point.sub(p.world(a.emitter,a.previous)).scale(1.5)
+            let side=axis.cross(cam.forward)
+            if side.length()>1e-6 {
+                _=t.panel(point.sub(axis),side.normalize().scale(r),axis,ink,depth)
+                continue
+            }
+        }
+        _=t.panel(point,cam.right.scale(r),cam.vertical.scale(r),ink,depth)
+    }
+}
+up fn ribbon(t:*alpha.Batch,cam:render.Camera,path:[]v.Vec3,width:f64,ink:alpha.Paint) {
+    var last=cam.right.scale(width)
+    loop i in 1..path.len {
+        let a=path[i-1]; let b=path[i]
+        let dir=b.sub(a).cross(cam.forward)
+        let next=if dir.length()>1e-6 {dir.normalize().scale(width)} else {last}
+        if i==1 {last=next}
+        _=t.quad(a.sub(last),a.add(last),b.add(next),b.sub(next),ink,cam.forward.dot(a.lerp(b,0.5).sub(cam.eye)))
+        last=next
+    }
+}
+
+// Indexed mesh batches are expanded for per-triangle ordering. A repeated
+// final vertex makes the second triangle of each quad degenerate.
+up fn mesh(t:*alpha.Batch,cam:render.Camera,source:*geometry.Mesh,origin:v.Vec3,size:f64,ink:alpha.Paint) -> bool {
+    if !source.valid() || source.indices.len/3>t.limit-t.items.len {return false}
+    let verts=source.vertices.ptr; let ids=source.indices.ptr
+    loop i in 0..(source.indices.len/3) {
+        let a=verts[ids[i*3]].point().scale(size).add(origin)
+        let b=verts[ids[i*3+1]].point().scale(size).add(origin)
+        let c=verts[ids[i*3+2]].point().scale(size).add(origin)
+        let z=cam.forward.dot(a.add(b).add(c).scale(1.0/3.0).sub(cam.eye))
+        if !t.quad(a,b,c,c,ink,z) {return false}
+    }
+    return true
+}
+
+// Emitter zero carries ballistic droplets. The first few milliseconds of
+// each burst form a short fan. Secondary emitters are diffuse mist.
+up fn spray(t:*alpha.Batch,cam:render.Camera,p:*particles.Pool,light:v.Vec3) {
+    loop i in 0..m.min_i64(p.items.len,p.budget) {
+        let a=&p.items.ptr[i]
+        let e=&p.sources[a.emitter]
+        let point=p.world(a.emitter,a.pos)
+        let depth=cam.forward.dot(point.sub(cam.eye))
+        let k=a.age/a.life
+        let r=e.radius.at(k)
+        if depth+r<cam.near || r<=0.0 {continue}
+        let ink=alpha.Paint {colour:v.vec3(e.colour.x*light.x,e.colour.y*light.y,e.colour.z*light.z),
+            opacity:e.alpha.at(k),round:true,soft:e.soft}
+        if a.emitter==0 {
+            let streak=a.velocity.scale(0.006)
+            let side=streak.cross(cam.forward)
+            if side.length()>1e-6 {
+                let width=side.normalize().scale(r)
+                let sheet=m.max_f64(0.0,1.0-6.0*k)
+                if sheet>0.0 {
+                    var wash=ink;wash.opacity*=0.28*sheet
+                    _=t.quad(point.sub(streak.scale(3.0)).sub(width),point.sub(streak.scale(3.0)).add(width),
+                        point.add(width.scale(4.0)),point.sub(width.scale(4.0)),wash,depth)
+                }
+                _=t.panel(point,width,streak,ink,depth)
+                continue
+            }
+        }
+        _=t.panel(point,cam.right.scale(r),cam.vertical.scale(r),ink,depth)
+    }
+}

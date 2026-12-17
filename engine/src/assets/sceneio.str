@@ -14,7 +14,7 @@ use std.mem
 use std.vec
 
 up let MAGIC: u32 = 0x53533353 // "S3SS"
-up let VERSION: u32 = 1
+up let VERSION: u32 = 2
 let HEADER_BYTES: i64 = 28
 
 up type SceneErr =
@@ -211,6 +211,7 @@ up fn encode(w: *world.World, assets: []AssetRef) -> vec.Vec[u8] {
     }
 
     // 2. Live entities
+    var version:u32=1
     loop di in 0..dense_to_slot.len {
         let s = &w.slots.ptr[dense_to_slot.ptr[di] as i64]
         let p_dense: i32 = if s.parent >= 0 && (s.parent as i64) < slot_to_dense.len {
@@ -223,6 +224,7 @@ up fn encode(w: *world.World, assets: []AssetRef) -> vec.Vec[u8] {
         if s.active { mask = mask | (1 as u8) }
         if s.visible { mask = mask | (2 as u8) }
         if s.has_mesh { mask = mask | (4 as u8) }
+        if s.has_mesh && s.mesh.refs.present() {mask=mask|32;version=VERSION}
         if s.has_light { mask = mask | (8 as u8) }
         if s.has_camera { mask = mask | (16 as u8) }
         payload.write_u8(mask)
@@ -246,6 +248,11 @@ up fn encode(w: *world.World, assets: []AssetRef) -> vec.Vec[u8] {
             payload.write_u8(if s.mesh.has_override { 1 as u8 } else { 0 as u8 })
             if s.mesh.has_override { write_surface(&payload, s.mesh.material_override) }
             write_bounds(&payload, s.mesh.local_bounds)
+            if (mask&32)!=0 {
+                let a=s.mesh.refs
+                let ids=[a.instance,a.region,a.lod,a.finish,a.textures,a.decals,a.rig,a.generation]
+                loop j in 0..8 {payload.write_u64_le(ids[j])}
+            }
         }
         if s.has_light {
             payload.write_u8(s.light.kind as u8)
@@ -254,8 +261,12 @@ up fn encode(w: *world.World, assets: []AssetRef) -> vec.Vec[u8] {
             write_f64(&payload, s.light.color.z)
             write_f64(&payload, s.light.intensity)
             write_f64(&payload, s.light.radius)
-            write_f64(&payload, s.light.inner_cos)
-            write_f64(&payload, s.light.outer_cos)
+            // The final pair is specific to the tag. Old scenes are unchanged.
+            if s.light.kind==world.LightKind.Rectangle {
+                write_f64(&payload,s.light.width);write_f64(&payload,s.light.height)
+            } else {
+                write_f64(&payload,s.light.inner_cos);write_f64(&payload,s.light.outer_cos)
+            }
         }
         if s.has_camera {
             write_f64(&payload, s.camera.focal)
@@ -270,7 +281,7 @@ up fn encode(w: *world.World, assets: []AssetRef) -> vec.Vec[u8] {
 
     var out = bin.Writer.new(&mem.heap, HEADER_BYTES + pbytes.len)
     out.write_u32_le(MAGIC)
-    out.write_u32_le(VERSION)
+    out.write_u32_le(version)
     out.write_u32_le(crc)
     out.write_u32_le(assets.len as u32)
     out.write_u32_le(dense_to_slot.len as u32)
@@ -294,7 +305,7 @@ up fn decode(data: []u8) -> SceneDocument ! SceneErr {
     let magic = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
     if magic != MAGIC { return err(SceneErr.BadMagic) }
     let ver = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
-    if ver != VERSION { return err(SceneErr.UnsupportedVersion) }
+    if ver != 1 && ver != VERSION { return err(SceneErr.UnsupportedVersion) }
     let crc = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
     let asset_count = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
     let entity_count = hr.read_u32_le() catch { return err(SceneErr.Truncated) }
@@ -337,6 +348,7 @@ up fn decode(data: []u8) -> SceneDocument ! SceneErr {
         let p_dense = (r.read_u32_le() catch { return err(SceneErr.Truncated) }) as i32
         if p_dense < -1 || p_dense >= (entity_count as i32) { return err(SceneErr.InvalidParent) }
         let mask = r.read_u8() catch { return err(SceneErr.Truncated) }
+        if (mask&192)!=0 || ((mask&32)!=0 && (ver==1 || (mask&4)==0)) {return err(SceneErr.InvalidValue)}
         let nlen = r.read_u8() catch { return err(SceneErr.Truncated) }
         if nlen > 32 { return err(SceneErr.InvalidCount) }
         var name_buf: [32]u8 = [0; 32]
@@ -377,7 +389,13 @@ up fn decode(data: []u8) -> SceneDocument ! SceneErr {
             var surf = material.Surface {}
             if hov != 0 { surf = try read_surface(&r) }
             let lb = try read_bounds(&r)
+            var ids=[0 as u64;8]
+            if (mask&32)!=0 {
+                loop j in 0..8 {ids[j]=r.read_u64_le() catch {return err(SceneErr.Truncated)}}
+            }
             _ = doc.world.set_mesh(e, world.MeshComponent {
+                refs:world.References {instance:ids[0],region:ids[1],lod:ids[2],finish:ids[3],
+                    textures:ids[4],decals:ids[5],rig:ids[6],generation:ids[7]},
                 asset_id: aid,
                 part_index: pidx,
                 has_override: hov != 0,
@@ -398,13 +416,16 @@ up fn decode(data: []u8) -> SceneDocument ! SceneErr {
             let ic = try read_f64(&r)
             let oc = try read_f64(&r)
             if inten < 0.0 || rad < 0.0 { return err(SceneErr.InvalidValue) }
+            let area=kind==world.LightKind.Rectangle
+            if area && !(ic>0.0 && oc>0.0 && rad>0.0) {return err(SceneErr.InvalidValue)}
             _ = doc.world.set_light(e, world.LightComponent {
                 kind: kind,
                 color: v.vec3(cr, cg, cb),
                 intensity: inten,
                 radius: rad,
-                inner_cos: ic,
-                outer_cos: oc,
+                inner_cos: if area {0.92} else {ic},
+                outer_cos: if area {0.78} else {oc},
+                width:if area {ic} else {1.0}, height:if area {oc} else {1.0},
             })
         }
 

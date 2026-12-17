@@ -1,0 +1,72 @@
+[
+  {
+    "trial": "study",
+    "build": "base",
+    "pairs": 3,
+    "GPU total": [
+      4201,
+      4518,
+      4568
+    ],
+    "Queued frame": [
+      5466,
+      5798,
+      5993
+    ],
+    "Draw preparation": [
+      24,
+      38,
+      46
+    ],
+    "CPU record": [
+      142,
+      176,
+      215
+    ],
+    "Surface source": [
+      2157,
+      2381,
+      2436
+    ],
+    "Horizon AO + GI": [
+      1237,
+      1358,
+      1366
+    ]
+  },
+  {
+    "trial": "study",
+    "build": "candidate",
+    "pairs": 3,
+    "GPU total": [
+      4172,
+      4414,
+      4541
+    ],
+    "Queued frame": [
+      5429,
+      5879,
+      6092
+    ],
+    "Draw preparation": [
+      23,
+      34,
+      58
+    ],
+    "CPU record": [
+      129,
+      195,
+      291
+    ],
+    "Surface source": [
+      2133,
+      2349,
+      2401
+    ],
+    "Horizon AO + GI": [
+      1237,
+      1336,
+      1358
+    ]
+  }
+]

@@ -1,0 +1,126 @@
+//! One GPU-owned pool and one sorted alpha draw. Loaded only by the trial.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.gpu.resources.Buffer
+use kit.strata3d.gpu.visibility
+use kit.strata3d.effects.particles
+use kit.strata3d.core.transparent
+use std.mem
+use std.fs
+use std.math as m
+use std.fmt
+
+let CAP:i64=8192
+let STATE:i64=16*(3+64)
+let KEYS:i64=STATE+CAP*(64+4)
+up let VERTICES:i64=KEYS+CAP*2*8
+let TOTAL:i64=VERTICES+CAP*112
+up type Device={
+    g:*vulkan.Gpu,storage:Buffer=Buffer {},copy:Buffer=Buffer {},
+    pool:vk.VkDescriptorPool=null,set:vk.VkDescriptorSet=null,
+    pipeline:vk.VkPipeline=null,
+    capacity:u32=0,births:u32=0,radius:f32=0.0,reset:bool=false,
+    key_page:i64=0,peak:f64=0.0,ties:i64=0,checked:i64=0,
+}
+up fn Device.close(p:*Device) {
+    let g=p.g
+    if p.pipeline!=null {g.f.destroyPipeline(g.d,p.pipeline,null)}
+    if p.pool!=null {g.f.destroyDescriptorPool(g.d,p.pool,null)}
+    g.release_buffer(&p.storage);g.release_buffer(&p.copy)
+}
+up fn Device.open(p:*Device,verify:bool) -> bool {
+    let g=p.g
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let code=fs.read_file("particles.spv",&arena) catch {return false}
+    var ci=vk.VkShaderModuleCreateInfo {codeSize:code.len as u64,pCode:code.ptr as *u32}
+    var module:vk.VkShaderModule=null
+    if g.f.createShaderModule(g.d,&ci,null,&module)!=0 {return false}
+    defer g.f.destroyShaderModule(g.d,module,null)
+    let stage=vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_COMPUTE_BIT,module:module,pName:"main\0".ptr}
+    var info=vk.VkComputePipelineCreateInfo {stage:stage,layout:g.light.layout}
+    if g.f.createComputePipelines(g.d,g.f.cache,1,&info,null,&p.pipeline)!=0 {return false}
+    let usage=vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT|
+        vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT|vk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+    if !g.local_buffer(&p.storage,TOTAL as u64,usage) {return false}
+    if verify && !g.buffer(&p.copy,TOTAL as u64,vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT) {return false}
+    let view=g.hdr.view
+    return g.light.bind_image(g.d,&g.f,view,view,[view;3],p.storage.handle,p.storage.size,p.storage.handle,p.storage.size,&p.pool,&p.set)
+}
+
+type Args={phase:u32=0,capacity:u32,births:u32,reset:u32,radius:f32,run:u32=128,src:u32=0,pad:u32=0}
+fn sync(g:*vulkan.Gpu,cmd:vk.VkCommandBuffer,src:u32,dst:u32,reads:u32,writes:u32) {
+    var barrier=vk.VkMemoryBarrier {srcAccessMask:reads,dstAccessMask:writes}
+    g.f.cmdPipelineBarrier(cmd,src,dst,0,1,&barrier,0,null,0,null)
+}
+up fn record(context:*u8,cmd:vk.VkCommandBuffer) {
+    let p=context as *Device
+    let g=p.g;let f=&g.f
+    let cs=vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    let access=vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT
+    let bind=vk.VK_PIPELINE_BIND_POINT_COMPUTE
+    let targets=vk.VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|vk.VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|vk.VK_PIPELINE_STAGE_TRANSFER_BIT
+    let reads=vk.VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|vk.VK_ACCESS_INDIRECT_COMMAND_READ_BIT|vk.VK_ACCESS_TRANSFER_READ_BIT
+    sync(g,cmd,targets|cs,cs,reads|access,access)
+    f.cmdBindPipeline(cmd,bind,p.pipeline)
+    f.cmdBindDescriptorSets(cmd,bind,g.light.layout,0,1,&p.set,0,null)
+    var cfg=Args {capacity:p.capacity,births:p.births,reset:if p.reset {1} else {0},radius:p.radius}
+    loop {
+        f.cmdPushConstants(cmd,g.light.layout,visibility.STAGES,0,sizeof(Args) as u32,&cfg as *u8)
+        f.cmdDispatch(cmd,if cfg.phase==1 {1 as u32} else {p.capacity/128},1,1)
+        if g.profile.enabled {g.profile.dispatches+=1}
+        if cfg.phase==5 {break}
+        sync(g,cmd,cs,cs,access,access)
+        if cfg.phase==4 {
+            cfg.src=8192-cfg.src;cfg.run*=2
+            if cfg.run>=p.capacity {cfg.phase=5}
+        } else {cfg.phase+=1}
+    }
+    p.key_page=cfg.src as i64
+    sync(g,cmd,cs,targets,access,reads)
+    if p.copy.handle!=null {
+        var region=vk.VkBufferCopy {size:TOTAL as u64}
+        f.cmdCopyBuffer(cmd,p.storage.handle,p.copy.handle,1,&region)
+        sync(g,cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,
+            vk.VK_ACCESS_TRANSFER_WRITE_BIT,vk.VK_ACCESS_HOST_READ_BIT)
+    }
+}
+
+up fn Device.compare(p:*Device,cpu:*particles.Pool,batch:*transparent.Batch) -> bool {
+    let ptr=p.copy.mapped
+    if ptr==null {return false}
+    let u=ptr as *u32
+    if u[0]!=6 || u[1] as i64!=cpu.items.len || u[6]!=cpu.seed || u[7] as i64!=cpu.dropped || u[8] as i64!=cpu.bounces {
+        fmt.println("counts {} {} random {} {} dropped {} {} bounces {} {}",u[1],cpu.items.len,u[6],cpu.seed,u[7],cpu.dropped,u[8],cpu.bounces)
+        return false
+    }
+    let items=&ptr[STATE] as *[4]f32
+    let order=&ptr[KEYS] as *[2]u32
+    let quads=&ptr[VERTICES] as *transparent.Quad
+    batch.sort()
+    var previous=1.0e10;var prev_id= -1
+    loop i in 0..cpu.items.len {
+        let state=items[i];let velocity=items[CAP+i]
+        let a=&cpu.items.ptr[i]
+        let reference=[a.pos.x,a.pos.y,a.pos.z,a.age,a.velocity.x,a.velocity.y,a.velocity.z]
+        loop j in 0..7 {
+            let got=if j<3 {state[j] as f64} else if j==3 {state[3] as f64/60.0} else {velocity[j-4] as f64}
+            p.peak=m.max_f64(p.peak,m.abs_f64(reference[j]-got))
+        }
+        let key=order[p.key_page+i]
+        let index=key[1] as i64
+        let depth=m.f32_from_bits(key[0]) as f64
+        if index>=cpu.items.len || depth>previous || (depth==previous && index<=prev_id) {return false}
+        if index!=batch.order.ptr[i].index {
+            if m.abs_f64(depth-batch.order.ptr[i].depth)>0.00002 {return false}
+            p.ties+=1
+        }
+        prev_id=index;previous=depth
+        let actual=&quads[i] as *f32
+        let expected=&batch.items.ptr[index] as *f32
+        loop j in 0..28 {
+            p.peak=m.max_f64(p.peak,m.abs_f64(actual[j] as f64-expected[j] as f64))
+        }
+        p.checked+=1
+    }
+    return p.peak<0.00002
+}

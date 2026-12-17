@@ -1,0 +1,239 @@
+use kit.strata3d.assets.sceneio
+use kit.strata3d.assets.retained
+use kit.strata3d.assets.world
+use kit.strata3d.assets.spatial
+use kit.strata3d.core.camera
+use kit.strata3d.mesh.lod
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.meshopt
+use kit.math.linalg as v
+use kit.jobs.pool as jp
+use std.vec
+use std.mem
+
+type Queries = { snap:*spatial.Snapshot, results:[16]i64=[0;16] }
+fn job(i:i64,raw:*u8) {
+    let q=raw as *Queries
+    var stack=vec.Vec.new[i32](&mem.heap); defer stack.free()
+    var hits=vec.Vec.new[i32](&mem.heap); defer hits.free()
+    let ray=spatial.Ray.new(v.vec3(-5.0,0.0,0.0),v.vec3(1.0,0.0,0.0))
+    q.snap.tree.read_ray(ray,200.0,&stack,&hits)
+    q.results[i]=hits.len
+}
+fn outstanding(raw:*u8) {job(0,raw)}
+test "concurrent spatial readers use a stable snapshot and discard stale results" {
+    var w=world.World.new(); defer w.destroy()
+    loop j in 0..128 {
+        let e=w.spawn("node")
+        assert(w.set_mesh(e,world.MeshComponent {asset_id:1,local_bounds:meshopt.Bounds {extents:v.vec3(0.4,0.4,0.4)}}))
+        assert(w.set_position(e,v.vec3(j as f64,0.0,0.0)))
+    }
+    _=w.update_transforms()
+    var s=spatial.Snapshot.new(); defer s.destroy()
+    s.capture(&w)
+    var ctx=Queries {snap:&s}
+    let pool=jp.Pool.new(&mem.heap,3)
+    defer pool.destroy()
+    jp.parallel_for(pool,16,job,&ctx as *u8)
+    loop j in 0..16 { assert(ctx.results[j]==128) }
+    assert(s.accept(&w,2)!=null)
+    assert(w.set_position(w.entity_at(2),v.vec3(2.0,5.0,0.0)))
+    _=w.update_transforms()
+    assert(s.accept(&w,2)==null)
+    s.capture(&w)
+    assert(s.tree.touched>0 && s.tree.touched<s.tree.nodes.len)
+    job(0,&ctx as *u8); assert(ctx.results[0]==127)
+    let revision=s.epoch
+    assert(s.deliver(&w,3,revision,2,2)!=null && s.deliver(&w,3,revision,2,3)==null)
+    var done=jp.WaitGroup {}
+    done.add(1)
+    pool.submit(outstanding,&ctx as *u8,&done)
+    assert(w.set_parent(w.entity_at(4),w.entity_at(3)))
+    assert(w.destroy_entity(w.entity_at(0)))
+    _=w.spawn("replacement")
+    pool.wait(&done)
+    assert(ctx.results[0]==127 && s.deliver(&w,3,revision,2,2)==null)
+    assert(s.accept(&w,0)==null)
+    job(0,&ctx as *u8); assert(ctx.results[0]==127)
+    s.capture(&w)
+    job(0,&ctx as *u8); assert(ctx.results[0]==126)
+    assert(s.deliver(&w,3,revision,3,3)==null)
+}
+
+use kit.strata3d.assets.retained
+test "retained scene follows world edits, idle frames, cameras and membership" {
+    var w=world.World.new(); defer w.destroy()
+    var s=retained.Scene.new(); defer s.destroy()
+    let a=w.spawn("a"); let b=w.spawn("b")
+    assert(w.set_mesh(a,world.MeshComponent {asset_id:7}))
+    assert(w.set_mesh(b,world.MeshComponent {asset_id:8}))
+    assert(w.set_camera(a,world.CameraComponent {}))
+    assert(w.set_light(b,world.LightComponent {}))
+    s.sync(&w)
+    assert(s.lights.count==1 && s.has_camera && s.rows.len==2)
+    let id=s.parts.ptr[1].id
+    let first=s.parts.ptr[0].id
+    s.sync(&w); assert(s.changes.len==0)
+    assert(w.set_position(b,v.vec3(7.0,4.0,1.0)))
+    s.sync(&w)
+    assert(s.changes.len==1 && s.rows.ptr[1].x[3]==7.0 && s.lights.lights[0].source[0]==7.0)
+    assert(w.set_visible(a,false))
+    s.sync(&w)
+    assert(s.rows.len==1 && s.parts.ptr[0].id==id && !s.has_camera)
+    assert(w.set_mesh(b,world.MeshComponent {asset_id:8,part_index:2}))
+    s.sync(&w)
+    assert(s.parts.ptr[0].id!=id)
+    assert(w.set_visible(a,true))
+    s.sync(&w)
+    assert(s.parts.ptr[0].id==first)
+    assert(w.destroy_entity(a))
+    let c=w.spawn("replacement")
+    assert(w.set_mesh(c,world.MeshComponent {asset_id:7}))
+    s.sync(&w)
+    assert(s.parts.ptr[0].id!=first)
+}
+
+test "journal overflow preserves the partition and recovers edits older than the ring" {
+    var w=world.World.new(); defer w.destroy()
+    var s=retained.Scene.new(); defer s.destroy()
+    let a=w.spawn("moving"); let b=w.spawn("static"); let c=w.spawn("light")
+    assert(w.set_mesh(a,world.MeshComponent {asset_id:1}))
+    assert(w.set_mesh(b,world.MeshComponent {asset_id:2}))
+    s.sync(&w)
+    let id=s.parts.ptr[0].id
+    let builds=s.tree.rebuilds
+    assert(w.set_position(a,v.vec3(9.0,0.0,0.0)))
+    _=w.update_transforms()
+    loop i in 0..(world.CAPACITY+1) { assert(w.set_light(c,world.LightComponent {})) }
+    assert(!w.incremental(s.cursor))
+    s.sync(&w)
+    assert(s.rebuilds==1 && s.tree.rebuilds==builds && s.tree.touched==s.tree.nodes.len)
+    assert(s.changes.len==1 && s.parts.ptr[0].id==id && s.rows.ptr[0].x[3]==9.0)
+    assert(s.tree.nodes.ptr[0].hi.x==9.0 && s.lights.count==1)
+    assert(w.set_visible(b,false))
+    s.sync(&w)
+    assert(s.rebuilds==2 && s.rows.len==1 && s.tree.items.len==1)
+}
+
+test "light and camera edits refresh values without changing emitter membership" {
+    var w=world.World.new(); defer w.destroy()
+    var s=retained.Scene.new(); defer s.destroy()
+    let e=w.spawn("fixture")
+    s.sync(&w)
+    assert(w.set_light(e,world.LightComponent {}))
+    s.sync(&w)
+    let revision=w.emitter_revision
+    assert(w.set_camera(e,world.CameraComponent {}))
+    assert(w.set_light(e,world.LightComponent {radius:12.0}))
+    assert(w.set_camera(e,world.CameraComponent {near:0.25}))
+    s.sync(&w)
+    assert(w.emitter_revision==revision && s.emitters.len==1)
+    assert(s.has_camera && s.camera.near==0.25 && s.lights.lights[0].source[3]==12.0)
+}
+
+test "sparse and dense refits match brute force frustum, ray and nearest hit" {
+    var w=world.World.new(); defer w.destroy()
+    var b=spatial.Bvh.new(); defer b.destroy()
+    var hits=vec.Vec.new[i32](&mem.heap); defer hits.free()
+    loop j in 0..512 {
+        let e=w.spawn("grid")
+        assert(w.set_mesh(e,world.MeshComponent {asset_id:1,local_bounds:meshopt.Bounds {extents:v.vec3(0.4,0.4,0.4)}}))
+        assert(w.set_position(e,v.vec3((j%32) as f64,0.0,(j/32) as f64)))
+    }
+    loop k in 0..20 {
+        let count=if k%4==0 {128} else {3}
+        loop j in 0..count {
+            let index=(j*67+k*29)%512
+            assert(w.set_position(w.entity_at(index as i32),v.vec3((index%32) as f64,0.0,(index/32) as f64+k as f64*0.17)))
+        }
+        _=w.update_transforms(); b.refit_from_world(&w)
+        let eye=v.vec3(k as f64+0.1,0.0,-1.0)
+        let f=spatial.Frustum.from_camera(camera.Camera {eye:eye},1.65,13.0)
+        let ray=spatial.Ray.new(eye,v.vec3(0.0,0.0,1.0))
+        var expected=[false;512]; var expected_ray=[false;512]
+        var near=100.0
+        loop i in 0..512 {
+            let box=&w.slots.ptr[i].world_bounds
+            expected[i]=f.contains_aabb(box.lo,box.hi)
+            let d=spatial.ray_aabb(ray,box.lo,box.hi,100.0)
+            if d!=null {expected_ray[i]=true; if d<near {near=d}}
+        }
+        hits.len=0; b.query_frustum(&f,&hits)
+        loop i in 0..hits.len {let j=hits.ptr[i];assert(expected[j]);expected[j]=false}
+        hits.len=0; b.query_ray(ray,100.0,&hits)
+        loop i in 0..hits.len {let j=hits.ptr[i];assert(expected_ray[j]);expected_ray[j]=false}
+        loop i in 0..512 {assert(!expected[i] && !expected_ray[i])}
+        let best=spatial.pick_entity_aabb(&b,&w,ray,100.0)
+        assert(near==best.distance)
+    }
+}
+
+test "LOD uses the transformed sphere center exactly once" {
+    var chain=lod.LodChain {levels:vec.Vec.new[lod.LodLevel](&mem.heap)}
+    defer chain.destroy()
+    chain.bounds.sphere.radius=1.0; chain.bounds.sphere.center.z=100.0
+    loop i in 0..4 {
+        chain.levels.push(lod.LodLevel {mesh:geometry.Mesh.new(),geometric_error:i as f64*0.02})
+    }
+    var box=meshopt.Bounds {}
+    box.sphere.radius=2.0
+    loop j in 0..512 {
+        box.sphere.center.z=j as f64*0.25
+        let dist=box.sphere.center.z-2.0
+        var best=0
+        loop i in 1..4 {
+            if dist>0.01 && i as f64*0.04*1000.0/dist<=1.0 {best=i}
+        }
+        assert(spatial.select_lod_for_entity(&chain,v.Vec3 {},box,1000.0,1.0,1.0)==best)
+    }
+}
+
+test "scene v1 remains byte compatible and v2 keeps authoring keys independent of device handles" {
+    var w=world.World.new();defer w.destroy()
+    let e=w.spawn("gantry")
+    var mesh=world.MeshComponent {asset_id:41,part_index:2,has_override:true}
+    mesh.material_override.maps=88
+    mesh.material_override.flags=64
+    var refs=vec.Vec.new[sceneio.AssetRef](&mem.heap);defer refs.free()
+    var s=retained.Scene.new();defer s.destroy()
+    var id:u64=0
+    loop k in 0..2 {
+        if k==1 {mesh.refs=world.References {instance:99,region:10,lod:1,finish:2,textures:3,decals:4,rig:5,generation:6}}
+        assert(w.set_mesh(e,mesh))
+        s.sync(&w)
+        assert(s.parts.len==1 && s.parts.ptr[0].id!=id)
+        id=s.parts.ptr[0].id
+        var bytes=sceneio.encode(&w,refs.ptr[0..0]);defer bytes.free()
+        assert(bytes.ptr[4]==(k+1) as u8)
+        var doc=sceneio.decode(bytes.ptr[0..bytes.len]) catch {panic("decode failed")}
+        defer doc.destroy()
+        let a=doc.world.slots.ptr[0].mesh
+        assert(a.asset_id==41 && a.part_index==2 && a.has_override)
+        assert(a.material_override.maps==0 && a.material_override.flags==0)
+        assert(a.refs.present()==(k==1))
+        var copy=sceneio.encode(&doc.world,refs.ptr[0..0]);defer copy.free()
+        assert(copy.len==bytes.len)
+        loop j in 0..bytes.len {assert(copy.ptr[j]==bytes.ptr[j])}
+        if k==1 {
+            assert(a.refs.instance==99 && a.refs.decals==4 && s.parts.ptr[0].refs.rig==5)
+            bytes.ptr[4]=1
+            var bad=sceneio.decode(bytes.ptr[0..bytes.len]) catch {continue}
+            bad.destroy()
+            panic("accepted invalid downgrade")
+        }
+    }
+}
+
+test "retained rectangle round trips physical dimensions and projects along forward" {
+    var w=world.World.new();defer w.destroy()
+    let e=w.spawn("worklight")
+    assert(w.set_light(e,world.LightComponent {kind:world.LightKind.Rectangle,width:2.1,height:0.45,intensity:17.0}))
+    var refs=vec.Vec.new[sceneio.AssetRef](&mem.heap);defer refs.free()
+    var data=sceneio.encode(&w,refs.ptr[0..0]);defer data.free()
+    var doc=sceneio.decode(data.ptr[0..data.len]) catch {panic("bad panel")}
+    defer doc.destroy()
+    var s=retained.Scene.new();defer s.destroy()
+    s.sync(&doc.world)
+    let l=s.lights.lights[0]
+    assert(s.lights.count==1 && l.cone[3]== -2.0 && l.cone[0]==1.05 && l.axis[1]==0.225 && l.rgb[0]==17.0)
+}

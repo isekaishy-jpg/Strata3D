@@ -1,0 +1,80 @@
+//! Persistent atlas placement on an aligned 128-texel grid. Logical
+//! projection indices stay consecutive even when their rectangles do not.
+//! A failed light request never reserves a partial cube or cascade set.
+use std.math as m
+
+up let LIMIT:i64=32
+up type Slot={
+    owner:u64=0,explicit_id:bool=false,face:i64=0,
+    x:i64=0,y:i64=0,cells:i64=0,
+}
+up type Placement={slots:[32]Slot=[Slot {};32],count:i64=0}
+up type Space={
+    width:i64,height:i64,budget:i64,limit:i64,
+    busy:[32]u32=[0;32],prior:[32]u32=[0;32],next:Placement=Placement {},
+}
+up fn extent(request:i64) -> i64 {return m.max_i64(512,m.min_i64(request,4096)/128*128)}
+fn bits(x:i64,n:i64) -> u32 {return (((1 as u32)<<(n as u32))-1)<<(x as u32)}
+fn inside(slot:Slot,w:i64,h:i64) -> bool {
+    return slot.cells>=1 && slot.cells<=8 && slot.x>=0 && slot.y>=0 &&
+        slot.x<=w-slot.cells && slot.y<=h-slot.cells
+}
+up fn Space.new(width:i64,height:i64,pixels:i64,limit:i64,old:*Placement) -> Space {
+    let w=extent(width);let h=extent(height)
+    var space=Space {width:w/128,height:h/128,limit:m.min_i64(LIMIT,m.max_i64(0,limit)),
+        budget:if pixels<0 {w*h} else {m.min_i64(w*h,pixels)}}
+    loop i in 0..m.min_i64(LIMIT,old.count) {
+        let slot=old.slots[i]
+        if !inside(slot,w/128,h/128) {continue}
+        let mask=bits(slot.x,slot.cells)
+        loop k in slot.y..(slot.y+slot.cells) {space.prior[k]=space.prior[k]|mask}
+    }
+    return space
+}
+fn Space.reserve(s:*Space,slot:Slot,protect:bool) -> bool {
+    if !inside(slot,s.width,s.height) {return false}
+    let mask=bits(slot.x,slot.cells)
+    loop k in slot.y..(slot.y+slot.cells) {
+        if (s.busy[k]&mask)!=0 || (protect && (s.prior[k]&mask)!=0) {return false}
+    }
+    loop k in slot.y..(slot.y+slot.cells) {s.busy[k]=s.busy[k]|mask}
+    s.next.slots[s.next.count]=slot
+    s.next.count+=1
+    return true
+}
+fn Space.place(s:*Space,owner:u64,explicit_id:bool,face:i64,cells:i64,old:*Placement) -> bool {
+    loop i in 0..m.min_i64(LIMIT,old.count) {
+        let prior=old.slots[i]
+        if prior.owner==owner && prior.explicit_id==explicit_id && prior.face==face &&
+            prior.cells==cells && s.reserve(prior,false) {return true}
+    }
+    var slot=Slot {owner:owner,explicit_id:explicit_id,face:face,cells:cells}
+    loop pass in 0..2 {
+        var y=0
+        loop y+cells<=s.height {
+            var x=0
+            loop x+cells<=s.width {
+                slot.x=x;slot.y=y
+                if s.reserve(slot,pass==0) {return true}
+                x+=cells
+            }
+            y+=cells
+        }
+    }
+    return false
+}
+up fn Space.claim(s:*Space,old:*Placement,index:i64,id:u64,faces:i64,pitch:i64) -> bool {
+    if faces<1 || faces>6 || (pitch!=128 && pitch!=256 && pitch!=512 && pitch!=1024) ||
+        s.next.count+faces>s.limit {return false}
+    let price=faces*pitch*pitch
+    if price>s.budget {return false}
+    let start=s.next.count
+    let saved=s.busy
+    loop i in 0..faces {
+        if !s.place(if id!=0 {id} else {index as u64},id!=0,i,pitch/128,old) {
+            s.next.count=start;s.busy=saved;return false
+        }
+    }
+    s.budget-=price
+    return true
+}

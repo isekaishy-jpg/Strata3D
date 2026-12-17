@@ -92,6 +92,7 @@ fn coast() -> geometry.Mesh {
 }
 
 up type Art = {
+    device:u64=0,
     book: outlines.Book = outlines.Book.new(7002),
     lettering: vec.Vec[overlay.WorldVertex] = vec.Vec.new[overlay.WorldVertex](&mem.heap),
     fixed_letters: i64 = 0,
@@ -194,6 +195,7 @@ up fn Art.bake(a: *Art,g: *vulkan.Gpu) -> bool {
     a.maps = set
     a.cube = b
     a.pipe = t
+    a.device = g.device_key
     loop i in 0..a.nb { a.boxes.ptr[i].surface.maps = a.maps }
     loop i in 0..a.nt { a.tubes.ptr[i].surface.maps = a.maps }
     return true

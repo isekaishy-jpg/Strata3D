@@ -1,0 +1,116 @@
+//! Directional depth maps for flat geometry. Build from casters before
+//! submitting receivers. Nested, texel-snapped orthographic light volumes.
+use kit.math.linalg as v
+use std.math
+use std.mem
+
+up type Maps = {
+    depth: ?*f32 = null, size: i64 = 0,
+    origin: v.Vec3 = v.Vec3 {}, light: v.Vec3 = v.Vec3 {},
+    u: v.Vec3 = v.Vec3 {}, w: v.Vec3 = v.Vec3 {},
+    scale: f64 = 1.0, casting: bool = false, receiving: bool = false,
+    bias: f64 = 0.8, strength: f64 = 0.62,
+}
+
+up fn Maps.free(m: *Maps) {
+    mem.heap_free(m.depth as ?*u8)
+    m.* = Maps {}
+}
+
+up fn Maps.begin(m: *Maps, center: v.Vec3, direction: v.Vec3, near_width: f64, pixels: i64) {
+    let n = if pixels<32 { 32 } else { if pixels>2048 { 2048 } else { pixels } }
+    if n!=m.size {
+        m.free()
+        m.size = n
+        m.depth = mem.heap_alloc((n*n*3*4) as u64) as *f32
+    }
+    let data = m.depth
+    if data==null { return }
+    loop i in 0..(n*n*3) { data[i] = -1e20 as f32 }
+    m.light = if direction.length()>0.00001 { direction.normalize() } else { v.vec3(0.0,1.0,0.0) }
+    let axis = if math.abs_f64(m.light.y)<0.99 { v.vec3(0.0,1.0,0.0) } else { v.vec3(0.0,0.0,1.0) }
+    m.u = axis.cross(m.light).normalize()
+    m.w = m.light.cross(m.u)
+    m.scale = n as f64/math.max_f64(0.01,near_width)
+    let snap = m.scale/16.0
+    m.origin = v.vec3(math.floor(center.dot(m.u)*snap)/snap, math.floor(center.dot(m.w)*snap)/snap,0.0)
+    m.casting = true
+    m.receiving = false
+}
+
+fn Maps.project(m: *Maps, p: v.Vec3) -> v.Vec3 {
+    return v.vec3((p.dot(m.u)-m.origin.x)*m.scale,(p.dot(m.w)-m.origin.y)*m.scale,p.dot(m.light))
+}
+
+up fn Maps.cast(m: *Maps, p: v.Vec3, q: v.Vec3, s: v.Vec3) {
+    let data = m.depth
+    if data==null { return }
+    let a = m.project(p)
+    let b = m.project(q).sub(a)
+    let c = m.project(s).sub(a)
+    let det = b.x*c.y-b.y*c.x
+    if math.abs_f64(det)<0.00001 { return }
+    let n = m.size
+    let half = n as f64*0.5
+    var k = 1.0
+    loop layer in 0..3 {
+        let x0 = half+a.x*k
+        let y0 = half+a.y*k
+        let left = math.max_f64(0.0,x0+math.min_f64(0.0,math.min_f64(b.x,c.x))*k) as i64
+        let right = math.min_f64(n as f64,x0+math.max_f64(0.0,math.max_f64(b.x,c.x))*k+1.0) as i64
+        let top = math.max_f64(0.0,y0+math.min_f64(0.0,math.min_f64(b.y,c.y))*k) as i64
+        let bottom = math.min_f64(n as f64,y0+math.max_f64(0.0,math.max_f64(b.y,c.y))*k+1.0) as i64
+        let inv = 1.0/(det*k)
+        loop j in top..bottom {
+            let y = j as f64+0.5-y0
+            loop i in left..right {
+                let x = i as f64+0.5-x0
+                let u = (x*c.y-y*c.x)*inv
+                let w = (y*b.x-x*b.y)*inv
+                if u>=0.0 && w>=0.0 && u+w<=1.0 {
+                    let h = (a.z+u*b.z+w*c.z) as f32
+                    let index = (layer*n+j)*n+i
+                    if h>data[index] { data[index] = h }
+                }
+            }
+        }
+        k *= 0.25
+    }
+}
+
+up fn Maps.visibility(m: *Maps, p: v.Vec3, slope: f64) -> f64 {
+    let data = m.depth
+    if data==null { return 1.0 }
+    let a = m.project(p)
+    let n = m.size
+    var step = 1.0
+    loop k in 0..3 {
+        let x = n/2+math.floor(a.x/step) as i64
+        let y = n/2+math.floor(a.y/step) as i64
+        if x>=1 && x<n-1 && y>=1 && y<n-1 {
+            let z = a.z+(m.bias+slope)*step/m.scale
+            var hits = 0
+            loop j in 0..3 {
+                loop i in 0..3 {
+                    if data[(k*n+y+j-1)*n+x+i-1] as f64>z { hits += 1 }
+                }
+            }
+            return 1.0-m.strength*hits as f64/9.0
+        }
+        step *= 4.0
+    }
+    return 1.0
+}
+
+up fn tint(ink: u32,t: f64) -> u32 {
+    let k = (t*256.0) as u32
+    let blue = (0.47*t*256.0+135.68) as u32
+    return ((((ink & 0xff0000)*k)>>8) & 0xff0000) | ((((ink & 0xff00)*k)>>8) & 0xff00) | (((ink & 255)*blue)>>8)
+}
+
+up fn Maps.shade(m: *Maps, a: v.Vec3, b: v.Vec3, c: v.Vec3, ink: u32) -> u32 {
+    let n = b.sub(a).cross(c.sub(a))
+    let slope = 1.0-math.abs_f64(n.dot(m.light))/math.max_f64(1e-9,n.length())
+    let t = m.visibility(a.add(b).add(c).scale(1.0/3.0),slope*2.0)
+    return tint(ink,t)
+}

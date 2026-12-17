@@ -1,0 +1,192 @@
+//! Bounded front-to-back ordering for opaque indexed draws. Overlapping
+//! depth intervals keep submission order, including coplanar surfaces.
+//! Order-independent views may compact opaque packets. The source stream
+//! remains in game order for visibility, previous poses and shadow queries.
+use std.mem
+use std.vec
+use kit.strata3d.gpu.family
+up type Range = { near:f64=0.0, far:f64=0.0, state:u64=0 }
+
+up type Draw = { depth:Range=Range {}, specialist:i64= -1, cull:bool=false, family_id:i64=0, id:i64, first:u32, count:u32, maps:u32 }
+
+// Compare the culling state of the selected LOD, including open proxies.
+up fn append_visible(rows:*vec.Vec[Draw],d:*Draw,chosen:i64,closed:bool,i:u32) {
+    let cull=d.cull && closed
+    if rows.len>0 {
+        let last=&rows.ptr[rows.len-1]
+        if last.specialist==d.specialist && last.cull==cull && last.family_id==d.family_id &&
+            last.id==chosen && last.maps==d.maps && last.first+last.count==i {
+            last.count+=1
+            return
+        }
+    }
+    rows.push(Draw {specialist:d.specialist,cull:cull,family_id:d.family_id,id:chosen,maps:d.maps,first:i,count:1})
+}
+test "open LOD proxies batch contiguous instances and respect culling transitions" {
+    var rows=vec.Vec.new[Draw](&mem.heap); defer rows.free()
+    var d=Draw {id:1,first:0,count:1024,maps:0,cull:true}
+    loop i in 0..1024 { append_visible(&rows,&d,2,false,i as u32) }
+    assert(rows.len==1 && rows.ptr[0].count==1024 && !rows.ptr[0].cull)
+    append_visible(&rows,&d,1,true,1024)
+    d.cull=false
+    append_visible(&rows,&d,1,true,1025)
+    append_visible(&rows,&d,1,true,1027)
+    assert(rows.len==4 && rows.ptr[1].cull && !rows.ptr[2].cull)
+}
+
+up type Packets = {
+    blocks:i64=0,
+    runs:vec.Vec[Draw], slots:vec.Vec[i64], owners:vec.Vec[i64],
+    source:vec.Vec[u32], active:bool=false,
+}
+up fn Packets.new(a:mem.Allocator) -> Packets {
+    return Packets { runs:vec.Vec.new[Draw](a),slots:vec.Vec.new[i64](a),owners:vec.Vec.new[i64](a),source:vec.Vec.new[u32](a) }
+}
+up fn Packets.free(p:*Packets) { p.runs.free(); p.slots.free(); p.owners.free(); p.source.free() }
+fn barrier(d:*Draw) -> bool {
+    return d.family_id==family.MASKED || d.specialist==0 || d.specialist==1
+}
+fn equal(a:*Draw,b:*Draw) -> bool {
+    return a.id==b.id && a.maps==b.maps && a.family_id==b.family_id && a.cull==b.cull && a.specialist==b.specialist
+}
+// The default path merges adjacent runs only. Source order matters
+// even with no coplanar geometry. Two very close intersections may
+// quantize to the same depth at a single pixel.
+up fn Packets.stable(p:*Packets,visible:*vec.Vec[Draw],enabled:bool) {
+    p.active=false;p.source.len=0
+    if !enabled || visible.len==0 {return}
+    p.runs.len=0
+    loop j in 0..visible.len {
+        let d=&visible.ptr[j]
+        if p.runs.len>0 && equal(&p.runs.ptr[p.runs.len-1],d) {
+            p.runs.ptr[p.runs.len-1].count+=d.count
+        } else {
+            var row=d.*
+            row.first=p.source.len as u32
+            p.runs.push(row)
+        }
+        p.source.reserve(d.count as i64)
+        loop i in 0..(d.count as i64) {p.source.push(d.first+i as u32)}
+    }
+    p.active=p.source.len>0
+}
+test "stable path keeps intersecting alternating objects in exact order" {
+    var p=Packets.new(&mem.heap);defer p.free()
+    var src=vec.Vec.new[Draw](&mem.heap);defer src.free()
+    loop j in 0..129 {src.push(Draw {id:j%2,maps:0,first:j as u32*2,count:2})}
+    p.stable(&src,true)
+    assert(p.runs.len==129 && p.partition(258))
+    loop j in 0..258 {assert(p.source.ptr[j]==j as u32)}
+}
+up fn Packets.build(p:*Packets,visible:*vec.Vec[Draw],enabled:bool) {
+    p.active=false
+    p.source.len=0
+    if !enabled || visible.len<64 { return }
+    var size=128
+    loop size<visible.len*2 { size*=2 }
+    p.slots.len=0; p.slots.reserve(size); p.slots.len=size
+    mem.zero_bytes(p.slots.ptr as *u8,size*8)
+    p.runs.len=0; p.owners.len=0
+    var lower=0
+    var total=0
+    loop j in 0..visible.len {
+        let d=&visible.ptr[j]
+        var k=p.runs.len
+        if barrier(d) { lower=k+1 } else {
+            var pos=(((d.id as u64*%2654435761) ^ (d.maps as u64*%2246822519)) & (size-1) as u64) as i64
+            loop p.slots.ptr[pos]>lower {
+                let prior=p.slots.ptr[pos]-1
+                if equal(&p.runs.ptr[prior],d) { k=prior; break }
+                pos=(pos+1)&(size-1)
+            }
+            p.slots.ptr[pos]=k+1
+        }
+        if k==p.runs.len { p.runs.push(d.*) } else { p.runs.ptr[k].count+=d.count }
+        p.owners.push(k)
+        total+=d.count as i64
+    }
+    if p.runs.len*2>visible.len { return }
+    var base:u32=0
+    loop j in 0..p.runs.len { p.runs.ptr[j].first=base; base+=p.runs.ptr[j].count }
+    p.source.reserve(total); p.source.len=total
+    loop j in 0..visible.len {
+        let d=&visible.ptr[j]
+        let out=&p.runs.ptr[p.owners.ptr[j]]
+        loop i in 0..(d.count as i64) { p.source.ptr[out.first as i64+i]=d.first+i as u32 }
+        out.first+=d.count
+    }
+    loop j in 0..p.runs.len { p.runs.ptr[j].first-=p.runs.ptr[j].count }
+    p.active=true
+}
+
+// VkDispatch has a portable 65535 limit per dimension. Preflight the
+// input AND output before any command recording or indirect write.
+up fn Packets.partition(p:*Packets,n:i64) -> bool {
+    p.blocks=0
+    if n<1 || n>262144 || p.runs.len<1 || p.runs.len>65535 || p.source.len!=n {return false}
+    var used=0;var blocks=0
+    loop i in 0..p.runs.len {
+        let run=&p.runs.ptr[i]
+        let count=run.count as i64
+        if run.first as i64!=used || count==0 || count>n-used {return false}
+        used+=count
+        blocks+=(count+511)/512
+    }
+    if blocks>65535 || used!=n {return false}
+    p.blocks=blocks
+    return true
+}
+test "indirect partition validates spans before dispatch and crosses old run limits" {
+    var p=Packets.new(&mem.heap);defer p.free()
+    let counts=[0,1,127,128,129,65535,65536]
+    p.source.reserve(262144)
+    loop j in 0..counts.len {
+        let n=counts[j]
+        p.runs.len=0;p.source.len=n
+        loop i in 0..n {p.runs.push(Draw {id:0,first:i as u32,count:1,maps:0})}
+        assert(p.partition(n)==(n>0 && n<=65535))
+    }
+    let sizes=[511,512,513,262143,262144,262145]
+    loop j in 0..sizes.len {
+        let n=sizes[j]
+        p.runs.len=1;p.runs.ptr[0].count=n as u32
+        p.source.len=if n>262144 {262144} else {n}
+        assert(p.partition(n)==(n<=262144))
+        if n<=262144 {assert(p.blocks==(n+511)/512)}
+        p.runs.ptr[0].count=4294967295
+        assert(!p.partition(n) && p.blocks==0)
+    }
+}
+
+test "compaction remaps every source exactly once and respects ordering barriers" {
+    var p=Packets.new(&mem.heap); defer p.free()
+    var src=vec.Vec.new[Draw](&mem.heap); defer src.free()
+    loop i in 0..101 {
+        src.push(Draw {id:1,first:i as u32,count:1,maps:(i%2) as u32,family_id:if i==50 {family.MASKED} else {family.STANDARD}})
+    }
+    p.build(&src,true)
+    assert(p.active && p.runs.len==5 && p.source.len==101 && p.source.ptr[50]==50)
+    var seen=[false;101]
+    loop i in 0..101 {
+        let k=p.source.ptr[i]
+        assert(!seen[k] && (i<50)==(k<50))
+        seen[k]=true
+    }
+    p.build(&src,false); assert(!p.active)
+}
+
+
+up fn earlier(a:Range,b:Range) -> bool {
+    if a.far+0.0001>=b.near { return false }
+    // Favour state locality among nearby surfaces, then early Z.
+    if a.near>0.0 && b.far-a.near<0.2*a.near && a.state!=b.state { return a.state<b.state }
+    return true
+}
+
+test "depth ties and intersections stay stable" {
+    let a=Range {near:3.0,far:4.0}
+    assert(earlier(a,Range {near:8.0,far:9.0}))
+    assert(!earlier(a,Range {near:4.0,far:4.5}))
+    assert(!earlier(a,Range {near:2.0,far:3.5}))
+    assert(!earlier(a,a))
+}

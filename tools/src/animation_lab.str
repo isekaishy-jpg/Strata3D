@@ -1,0 +1,112 @@
+//! CPU animation and asset client. No GPU or window dependency.
+use articulation
+use kit.strata3d.assets.gltf
+use kit.strata3d.assets.bundle
+use kit.anim.rig
+use kit.anim.skin
+use kit.anim.math as am
+use kit.anim.bake
+use kit.math.linalg as v
+use std.mem
+use std.fmt
+use std.fs
+use std.math
+use std.hash
+fn near(x:f64,y:f64) -> bool {return math.abs_f64(x-y)<1e-5}
+fn inspect(sc:*gltf.Scene) -> bool {
+    let m=sc.animation
+    if m==null || m.nodes.len!=6 || m.rigs.len!=2 || m.clips.len!=1 {return false}
+    let primitive=&sc.meshes.ptr[0].primitives.ptr[0]
+    let shape=primitive.shape
+    if shape==null || shape.targets!=1 || shape.required!=2 || shape.source.len!=4 ||
+        !near(shape.deltas[3].pos.z,0.5) || !near(shape.deltas[3].normal.y,0.125) ||
+        !near(shape.deltas[3].tangent.y,0.125) || primitive.mesh.vertices.ptr[3].uv[1]!=1.0 {return false}
+    if m.nodes.ptr[4].weights[0]!=0.5 || m.nodes.ptr[5].weights[0]!=0.125 {return false}
+    let clip=&m.clips.ptr[0]
+    loop j in 0..2 {
+        let skeleton=&m.rigs.ptr[j]
+        var pose=rig.Pose.new(&mem.heap,skeleton);defer pose.destroy()
+        let node=&m.nodes.ptr[4+j]
+        if node.skin_id!=j || skeleton.eval_index(0)==0 {return false}
+        loop i in 0..5 {
+            let t=i as f64*0.25
+            rig.sample_clip_to_pose(clip,skeleton,null,t,&pose)
+            pose.eval_globals(skeleton)
+            let global=pose.global.ptr[node.eval]
+            let inv=am.mat4_inverse(global)
+            if inv==null {return false}
+            var matrices=[v.Mat4.identity();2]
+            if pose.compute_skin_palette(skeleton,inv,matrices[0..2])!=2 {return false}
+            var morph=[0.0]
+            clip.sample_morphs((4+j) as u32,t,node.weights,morph[0..1],null)
+            if !near(morph[0],if j==0 {t} else {0.125}) {return false}
+            var out=[skin.DeformedVertex {};4]
+            let bounds=skin.deform_mesh(shape.source,shape.deltas,morph[0..1],matrices[0..2],out[0..4])
+            if !bounds.valid {return false}
+            let socket=pose.global.ptr[skeleton.eval_index(2)].transform_point(v.Vec3 {})
+            let x=if i==4 {2.0} else {0.0}
+            let angle=1.5707963267948966*t
+            if !near(socket.x,x+math.cos(angle)) || !near(socket.y,1.0+math.sin(angle)) {return false}
+            let point=global.transform_point(out[3].pos)
+            let px=1.0+0.25*morph[0];let py=1.2-j as f64
+            if !near(point.x,x+px*math.cos(angle)-py*math.sin(angle)) ||
+                !near(point.y,1.0+px*math.sin(angle)+py*math.cos(angle)) || !near(point.z,morph[0]*0.5) {return false}
+        }
+    }
+    return true
+}
+fn rejected(data:[]u8) -> bool {
+    var sc=gltf.decode_glb(data) catch {return true}
+    sc.destroy()
+    return false
+}
+up fn main() -> i64 {
+    var bytes=articulation.payload();defer bytes.free()
+    var json=articulation.json(bytes.slice(),true);defer json.free()
+    var encoded=articulation.binary(bytes.slice());defer encoded.free()
+    var a=gltf.decode_gltf(json.as_str()) catch |e| {fmt.println("json {}",e as i64);return 1}
+    defer a.destroy()
+    var b=gltf.decode_glb(encoded.slice()) catch {return 2}
+    defer b.destroy()
+    if !inspect(&a) || !inspect(&b) {return 3}
+    let lib=b.animation
+    if lib==null {return 4}
+    let clip=&lib.clips.ptr[0]
+    var file=bake.bake_clip(&mem.heap,clip,0);defer file.free()
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let key=hash.fnv1a_64_bytes(encoded.slice())
+    let sources=[bundle.Source {kind:bundle.RIG,id:1,generator:1,dependency:key,data:encoded.ptr[0..encoded.len]},
+        bundle.Source {kind:bundle.CLIP,id:2,generator:1,dependency:key,data:file.ptr[0..file.len]}]
+    let expected=bundle.fingerprint(sources[0..2])
+    let pack=bundle.cook(sources[0..2],1048576,&arena)
+    if expected==null || pack==null {return 5}
+    let dir=bundle.inspect(pack,pack.len,expected,1048576)
+    if dir==null {return 6}
+    let page=dir.find(2,bundle.CLIP);let body=dir.find(1,bundle.RIG)
+    if page==null || body==null {return 7}
+    let payload=page.read(pack);let model=body.read(pack)
+    if payload==null || model==null {return 8}
+    var c=gltf.decode_glb(model) catch {return 9}
+    defer c.destroy()
+    if !inspect(&c) {return 10}
+    var restored=bake.load_clip(&mem.heap,payload) catch {return 11}
+    defer restored.free()
+    let error=bake.compare_clips(clip,&restored,241)
+    fmt.println("241 samples position={} radians={} morph={}",error.max_pos_err,error.max_rot_err_rad,error.max_scalar_err)
+    if error.max_pos_err>1e-6 || error.max_rot_err_rad>1e-6 || error.max_scalar_err>1e-6 {return 12}
+    let s=json.as_str()
+    fs.write_file("articulation.gltf",s.ptr[0..s.len]) catch {return 13}
+    fs.write_file("articulation.glb",encoded.slice()) catch {return 14}
+    fs.write_file("articulation.s3pk",pack) catch {return 15}
+    let bin=encoded.len-bytes.len
+    let offsets=[220,40,44,296]
+    let bad=[4 as u8,3,0,127]
+    loop i in 0..offsets.len {
+        let k=bin+offsets[i];let prior=encoded.ptr[k]
+        encoded.ptr[k]=bad[i]
+        if !rejected(encoded.slice()) {return 16+i}
+        encoded.ptr[k]=prior
+    }
+    fmt.println("RIG_OK shuffled nodes, helper socket, shared joints, bind omission, sparse morph, 3 interpolations")
+    return 0
+}

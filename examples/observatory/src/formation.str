@@ -1,0 +1,112 @@
+//! Deterministic pose cohorts. All movers tick independently. Only the
+//! local geometry may be shared, and only for identical gait/contact phase.
+use inspector
+use machine
+use kit.strata3d.assets.world
+use kit.strata3d.assets.retained
+use kit.strata3d.render.render
+use kit.strata3d.render.animation
+use kit.strata3d.render.scene
+use kit.physics.world as phys
+use kit.math.linalg as v
+use std.mem
+use std.time
+use std.vec
+use std.env
+use std.str as text
+use std.fmt
+use std.math
+use snapshot.save_renderer_png
+
+fn spawn(w:*world.World,unit:*machine.Body,i:i64) -> world.Entity {
+    let root=w.spawn("Unit")
+    loop k in 0..4 {
+        let child=w.spawn("Part")
+        assert(w.set_parent(child,root))
+        assert(w.set_mesh(child,world.MeshComponent {asset_id:unit.asset,part_index:k as i32,
+            refs:world.References {instance:1000000+i as u64*4+k as u64,rig:unit.asset as u64}}))
+    }
+    return root
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let n=if args.len<2 || text.eq(args.ptr[1],"--one") {1} else if text.eq(args.ptr[1],"--32") {32} else {256}
+    let shared=args.len>2 && text.eq(args.ptr[2],"--share")
+    let adaptive=args.len>2 && text.eq(args.ptr[2],"--rate")
+    let direct=(args.len>2 && text.eq(args.ptr[2],"--direct")) || (args.len>3 && text.eq(args.ptr[3],"--direct"))
+    let groups=if shared {math.min_i64(8,n)} else {n}
+    var src=inspector.Source.new();defer src.destroy()
+    var agents=vec.Vec.new[inspector.Agent](&mem.heap)
+    var shapes=vec.Vec.new[machine.Body](&mem.heap)
+    defer {
+        loop i in 0..agents.len {agents.ptr[i].destroy()}
+        loop i in 0..shapes.len {shapes.ptr[i].destroy()}
+        agents.free();shapes.free()
+    }
+    var r=render.Renderer {samples:1};defer r.destroy()
+    var w=world.World.new();defer w.destroy()
+    var s=retained.Scene.new();defer s.destroy()
+    var data=scene.Library.new();defer data.destroy()
+    if !r.resize(640,360) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.profile.enabled=true;g.shadows=true;g.taa=true;g.shadow_radius=46.0
+    g.batch_opaque= !direct;g.indexed_packets= !direct;g.compute_packets= !direct
+    var bodies=[phys.box(v.vec3(-32.0,-0.5,-32.0),v.vec3(32.0,0.0,32.0))]
+    var roots=[world.INVALID_ENTITY;256]
+    var ticks=[0 as u64;256]
+    let columns=if n>32 {16} else if n>1 {8} else {1}
+    let eye=v.vec3(0.0,3.0,9.0)
+    let camera=render.look_at(eye,v.vec3(0.0,1.0,0.0),0.98)
+    shapes.reserve(groups);agents.reserve(n)
+    loop i in 0..n {
+        let x=(i%columns) as f64*1.65-(columns-1) as f64*0.825
+        let start=v.vec3(x,0.0,-(i/columns) as f64*1.95)
+        agents.push(src.spawn(start))
+        let a=&agents.ptr[i]
+        loop phase in 0..((i%8)*7) {if !a.advance(phase as u64+1,bodies[0..1],1.0) {return 3}}
+        if i<groups {
+            shapes.push(machine.Body.new(1+i as u32,false))
+            let b=&shapes.ptr[i]
+            if !b.install(&r,&w,&data,false) {return 4}
+            roots[i]=b.root
+        } else {roots[i]=spawn(&w,&shapes.ptr[i%groups],i)}
+    }
+    var events=0
+    loop frame in 0..144 {
+        let started=time.now_ns()
+        loop i in 0..n {
+            let a=&agents.ptr[i]
+            let old=a.steps
+            if !a.advance(a.walker.tick+1,bodies[0..1],1.0) {return 5}
+            events+=a.steps-old
+        }
+        let simulated=time.now_ns()
+        loop i in 0..n {
+            let a=&agents.ptr[i]
+            let feet=a.walker.body.feet()
+            if !w.set_position(roots[i],feet) {return 6}
+            if i>=groups {continue}
+            let b=&shapes.ptr[i]
+            let pixels=1.9*360.0*camera.focal/eye.sub(feet).length()
+            let period=if adaptive {animation.period(pixels,i==0)} else {1 as u64}
+            if frame==0 || frame as u64>=ticks[i] {
+                if !b.sync(&w,a) {return 7}
+                ticks[i]=frame as u64+period
+            }
+            if !b.stage(&r,frame as u64,frame==0) {return 8}
+        }
+        s.sync(&w)
+        r.begin(camera,0x171e26)
+        if !data.submit(&s,&r,0) {return 9}
+        g.timeline.simulation_us=((simulated-started)/1000) as i64
+        g.timeline.extraction_us=((time.now_ns()-simulated)/1000) as i64
+        r.finish()
+        if r.failed_gpu {return 10}
+        loop i in 0..groups {if !shapes.ptr[i].commit(&r) {return 11}}
+    }
+    fmt.println("agents={} groups={} events={} meshes={} dispatches={} bytes={} remap={} compute={}",
+        n,groups,events,g.meshes.len,g.skins.runs,g.skins.bytes,g.remap,g.compact_active)
+    if !g.timeline.export_csv("frames.csv") || !save_renderer_png(&r,"formation.png") {return 12}
+    return 0
+}

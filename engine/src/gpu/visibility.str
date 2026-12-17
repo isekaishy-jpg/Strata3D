@@ -1,76 +1,124 @@
 // Shared Forward+ layout, light assignment and optional radiance prepass.
 use kit.vk.api as vk
 use kit.strata3d.gpu.vkprocs
+use kit.strata3d.gpu.pipeline_queue as pq
+use kit.strata3d.gpu.rendering
 use kit.strata3d.gpu.shaders
 use kit.strata3d.core.material
+use std.env
+use std.mem
 up let FORMAT: i32 = vk.VK_FORMAT_R16G16B16A16_SFLOAT
 up let STAGES: u32 = vk.VK_SHADER_STAGE_VERTEX_BIT | vk.VK_SHADER_STAGE_FRAGMENT_BIT | vk.VK_SHADER_STAGE_COMPUTE_BIT
 
 up type Pass = {
-    pass: vk.VkRenderPass = null,
+    pyramid:vk.VkPipeline=null,
+    compact:vk.VkPipeline=null,
+    ids:vk.VkPipeline=null, resolve:vk.VkPipeline=null,
+    combined:rendering.Layout=rendering.Layout {}, compose:vk.VkPipeline=null, bilateral:vk.VkPipeline=null,
+    reduced:bool=false,
+    fused:[26]vk.VkPipeline=[null;26],
+    tile_pass:rendering.Layout=rendering.Layout {},
+    pass: rendering.Layout = rendering.Layout {},
     sets: vk.VkDescriptorSetLayout = null,
     layout: vk.VkPipelineLayout = null,
     sampler: vk.VkSampler = null,
+    // Binding 11: the automatic irradiance volume (F2 stage B), trilinear and clamped.
+    linear: vk.VkSampler = null, field_view: vk.VkImageView = null,
+    linear_depth:vk.VkPipeline=null, single:vk.VkPipeline=null,
+    velocity: vk.VkPipeline = null,
+    shadow: vk.VkPipeline = null, solid:vk.VkPipeline=null, shadow_format:i32=FORMAT,
     incident: vk.VkPipeline = null,
+    reduce:vk.VkPipeline=null, horizon:vk.VkPipeline=null,
+    gather:vk.VkPipeline=null,
+    cloud:vk.VkPipeline=null,inject:vk.VkPipeline=null,march:vk.VkPipeline=null,
+    filter_probe:vk.VkPipeline=null,
+    foam: vk.VkPipeline = null,
     cluster: vk.VkPipeline = null,
 }
 
 up fn Pass.destroy(p: *Pass, d: *u8, f: *vkprocs.Procs) {
+    if p.ids!=null { f.destroyPipeline(d,p.ids,null) }
+    if p.resolve!=null { f.destroyPipeline(d,p.resolve,null) }
+    if p.bilateral!=null { f.destroyPipeline(d,p.bilateral,null) }
+    if p.compose!=null { f.destroyPipeline(d,p.compose,null) }
+    loop i in 0..p.fused.len { if p.fused[i]!=null { f.destroyPipeline(d,p.fused[i],null) } }
+    if p.reduce!=null { f.destroyPipeline(d,p.reduce,null) }
+    if p.horizon!=null { f.destroyPipeline(d,p.horizon,null) }
+    if p.gather!=null { f.destroyPipeline(d,p.gather,null) }
+    if p.pyramid!=null {f.destroyPipeline(d,p.pyramid,null)}
+    if p.compact!=null {f.destroyPipeline(d,p.compact,null)}
+    if p.cloud!=null {f.destroyPipeline(d,p.cloud,null)}
+    if p.inject!=null {f.destroyPipeline(d,p.inject,null)}
+    if p.march!=null {f.destroyPipeline(d,p.march,null)}
+    if p.filter_probe!=null {f.destroyPipeline(d,p.filter_probe,null)}
+    if p.foam!=null { f.destroyPipeline(d,p.foam,null) }
     if p.cluster != null { f.destroyPipeline(d,p.cluster,null) }
+    if p.linear_depth!=null { f.destroyPipeline(d,p.linear_depth,null) }
+    if p.single!=null { f.destroyPipeline(d,p.single,null) }
+    if p.velocity != null { f.destroyPipeline(d,p.velocity,null) }
+    if p.solid!=null { f.destroyPipeline(d,p.solid,null) }
+    if p.shadow != null { f.destroyPipeline(d,p.shadow,null) }
     if p.incident != null { f.destroyPipeline(d,p.incident,null) }
     if p.layout != null { f.destroyPipelineLayout(d,p.layout,null) }
     if p.sampler != null { f.destroySampler(d,p.sampler,null) }
+    if p.linear != null { f.destroySampler(d,p.linear,null) }
     if p.sets != null { f.destroyDescriptorSetLayout(d,p.sets,null) }
-    if p.pass != null { f.destroyRenderPass(d,p.pass,null) }
     p.* = Pass {}
 }
 
-fn Pass.render_pass(p: *Pass, d: *u8, f: *vkprocs.Procs) -> bool {
-    let discard = vk.VK_ATTACHMENT_STORE_OP_DONT_CARE
-    var attachments: [2]vk.VkAttachmentDescription = [
-        vk.VkAttachmentDescription { format: FORMAT, samples: 1,
-            loadOp: vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp: vk.VK_ATTACHMENT_STORE_OP_STORE,
-            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: discard,
-            finalLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-        vk.VkAttachmentDescription { format: vk.VK_FORMAT_D32_SFLOAT, samples: 1,
-            loadOp: vk.VK_ATTACHMENT_LOAD_OP_CLEAR, storeOp: discard,
-            stencilLoadOp: vk.VK_ATTACHMENT_LOAD_OP_DONT_CARE, stencilStoreOp: discard,
-            finalLayout: vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
-    ]
-    var color = vk.VkAttachmentReference { attachment: 0, layout: vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
-    var depth = vk.VkAttachmentReference { attachment: 1, layout: vk.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
-    var subpass = vk.VkSubpassDescription {
-        colorAttachmentCount: 1, pColorAttachments: &color, pDepthStencilAttachment: &depth,
-    }
-    let writes = vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | vk.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
-    let access = vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-    var deps: [2]vk.VkSubpassDependency = [
-        vk.VkSubpassDependency { srcSubpass: vk.VK_SUBPASS_EXTERNAL, dstSubpass: 0,
-            srcStageMask: writes | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            srcAccessMask: access | vk.VK_ACCESS_SHADER_READ_BIT, dstStageMask: writes, dstAccessMask: access },
-        vk.VkSubpassDependency { srcSubpass: 0, dstSubpass: vk.VK_SUBPASS_EXTERNAL,
-            srcStageMask: vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, srcAccessMask: vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            dstStageMask: vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, dstAccessMask: vk.VK_ACCESS_SHADER_READ_BIT },
-    ]
-    var info = vk.VkRenderPassCreateInfo { attachmentCount: 2, pAttachments: &attachments[0],
-        subpassCount: 1, pSubpasses: &subpass, dependencyCount: 2, pDependencies: &deps[0] }
-    return f.createRenderPass(d,&info,null,&p.pass) == 0
+// Screen-space lighting targets: colour (or four colours for the fused pass) over a shared depth,
+// read by fragment (and compute) work afterwards.
+fn Pass.render_pass(p: *Pass, d: *u8, f: *vkprocs.Procs, compute:bool) -> bool {
+    let writes = (vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+        vk.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) as u64
+    let access = (vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) as u64
+    let readers = (if compute {vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT} else {vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT}) as u64
+    let read = vk.VK_ACCESS_SHADER_READ_BIT as u64
+    p.pass = rendering.Layout { formats: [FORMAT,0,0,0,0], colors: 1, depth: vk.VK_FORMAT_D32_SFLOAT,
+        before_stage: writes | readers, before_access: access | read, after_stage: readers, after_access: read }
+    p.combined = p.pass
+    p.combined.formats = [FORMAT,FORMAT,FORMAT,FORMAT,0]; p.combined.colors = 4
+    // Clear only the render area of a dirty tile: the atlas starts readable so previously
+    // rendered neighbours survive.
+    p.tile_pass = p.pass
+    p.tile_pass.formats = [p.shadow_format,0,0,0,0]
+    p.tile_pass.color_initial = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    p.pass.prepare(); p.combined.prepare(); p.tile_pass.prepare()
+    return true
 }
 
 // Inherit the mesh vertex layout and raster state. The prepass always runs
 // single-sampled, even when the main forward pass resolves multisampled color.
 up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, base: vk.VkGraphicsPipelineCreateInfo,
-                vertex: vk.VkPipelineShaderStageCreateInfo, can_gi: bool, compute: bool, maps: vk.VkDescriptorSetLayout) -> bool {
+                vertex: vk.VkPipelineShaderStageCreateInfo, can_gi: bool, compute: bool, storage:bool, primitive:bool, maps: vk.VkDescriptorSetLayout, q: *pq.Queue) -> bool {
     var sampler = vk.VkSamplerCreateInfo {}
     if f.createSampler(d,&sampler,null,&p.sampler) != 0 { return false }
+    let edge=vk.VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    var smooth=vk.VkSamplerCreateInfo {magFilter:vk.VK_FILTER_LINEAR,minFilter:vk.VK_FILTER_LINEAR,
+        addressModeU:edge,addressModeV:edge,addressModeW:edge}
+    if f.createSampler(d,&smooth,null,&p.linear) != 0 { return false }
     var binding = vk.VkDescriptorSetLayoutBinding { descriptorType: vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        descriptorCount: 1, stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT }
-    var bindings: [2]vk.VkDescriptorSetLayoutBinding = [binding,
+        descriptorCount: 1, stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT | vk.VK_SHADER_STAGE_COMPUTE_BIT }
+    var atlas = binding
+    atlas.binding = 2
+    var gi=binding; gi.binding=3
+    var half=binding; half.binding=4
+    var quarter=binding; quarter.binding=5
+    var direct=binding;direct.binding=8
+    var ambient=binding;ambient.binding=9
+    var response=binding;response.binding=10
+    var volume=binding;volume.binding=11;volume.stageFlags=vk.VK_SHADER_STAGE_FRAGMENT_BIT
+    var bindings: [12]vk.VkDescriptorSetLayoutBinding = [binding,atlas,gi,half,quarter,direct,ambient,response,volume,
+        vk.VkDescriptorSetLayoutBinding { binding:7,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount:1,stageFlags:vk.VK_SHADER_STAGE_FRAGMENT_BIT },
+        vk.VkDescriptorSetLayoutBinding { binding:6,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            descriptorCount:1,stageFlags:vk.VK_SHADER_STAGE_COMPUTE_BIT },
         vk.VkDescriptorSetLayoutBinding { binding: 1, descriptorType: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptorCount: 1, stageFlags: vk.VK_SHADER_STAGE_FRAGMENT_BIT | vk.VK_SHADER_STAGE_COMPUTE_BIT }]
-    var sets = vk.VkDescriptorSetLayoutCreateInfo { bindingCount: 2, pBindings: &bindings[0] }
+            descriptorCount: 1, stageFlags: STAGES }]
+    var sets = vk.VkDescriptorSetLayoutCreateInfo { bindingCount: 12, pBindings: &bindings[0] }
     if f.createDescriptorSetLayout(d,&sets,null,&p.sets) != 0 { return false }
-    var constants = vk.VkPushConstantRange { stageFlags: STAGES, size: sizeof(material.Camera) as u32 }
+    // The camera, then the draw's material map range (shaders/maps.glsl, offset 64).
+    var constants = vk.VkPushConstantRange { stageFlags: STAGES, size: sizeof(material.Camera) as u32 + 16 }
     var layouts: [2]vk.VkDescriptorSetLayout = [p.sets,maps]
     var layout = vk.VkPipelineLayoutCreateInfo { pushConstantRangeCount: 1, pPushConstantRanges: &constants,
         setLayoutCount: 2, pSetLayouts: &layouts[0] }
@@ -79,18 +127,91 @@ up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, base: vk.VkGraphicsPipeline
     if compute {
         var cs = vk.VkShaderModuleCreateInfo { codeSize: shaders.cluster_comp.len as u64 * 4, pCode: &shaders.cluster_comp[0] }
         var module: vk.VkShaderModule = null
-        if f.createShaderModule(d,&cs,null,&module) != 0 { return false }
-        defer f.destroyShaderModule(d,module,null)
+        if q.make(&cs,&module) != 0 { return false }
+        defer q.keep(module)
         var stage = vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: "main\0".ptr }
         var pipeline = vk.VkComputePipelineCreateInfo { stage: stage, layout: p.layout }
-        if f.createComputePipelines(d,null,1,&pipeline,null,&p.cluster) != 0 { return false }
+        if !q.compute(&pipeline,&p.cluster,true) { return false }
+    }
+    if compute {
+        var cs = vk.VkShaderModuleCreateInfo { codeSize: shaders.foam_comp.len as u64 * 4, pCode: &shaders.foam_comp[0] }
+        var module: vk.VkShaderModule = null
+        if q.make(&cs,&module) != 0 { return false }
+        defer q.keep(module)
+        var stage = vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: "main\0".ptr }
+        var pipeline = vk.VkComputePipelineCreateInfo { stage: stage, layout: p.layout }
+        if !q.compute(&pipeline,&p.foam,true) { return false }
+    }
+    if compute {
+        var cs = vk.VkShaderModuleCreateInfo { codeSize: shaders.inject_comp.len as u64 * 4, pCode: &shaders.inject_comp[0] }
+        var module: vk.VkShaderModule = null
+        if q.make(&cs,&module) != 0 { return false }
+        defer q.keep(module)
+        var stage = vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: "main\0".ptr }
+        var pipeline = vk.VkComputePipelineCreateInfo { stage: stage, layout: p.layout }
+        if !q.compute(&pipeline,&p.inject,true) { return false }
+    }
+    if compute {
+        var cs = vk.VkShaderModuleCreateInfo { codeSize: shaders.cloud_comp.len as u64 * 4, pCode: &shaders.cloud_comp[0] }
+        var module: vk.VkShaderModule = null
+        if q.make(&cs,&module) != 0 { return false }
+        defer q.keep(module)
+        var stage = vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: "main\0".ptr }
+        var pipeline = vk.VkComputePipelineCreateInfo { stage: stage, layout: p.layout }
+        if !q.compute(&pipeline,&p.cloud,true) { return false }
+    }
+    if compute {
+        var cs = vk.VkShaderModuleCreateInfo { codeSize: shaders.march_comp.len as u64 * 4, pCode: &shaders.march_comp[0] }
+        var module: vk.VkShaderModule = null
+        if q.make(&cs,&module) != 0 { return false }
+        defer q.keep(module)
+        var stage = vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: "main\0".ptr }
+        var pipeline = vk.VkComputePipelineCreateInfo { stage: stage, layout: p.layout }
+        if !q.compute(&pipeline,&p.march,true) { return false }
+    }
+    if compute {
+        var cs = vk.VkShaderModuleCreateInfo { codeSize: shaders.probe_comp.len as u64 * 4, pCode: &shaders.probe_comp[0] }
+        var module: vk.VkShaderModule = null
+        if q.make(&cs,&module) != 0 { return false }
+        defer q.keep(module)
+        var stage = vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: "main\0".ptr }
+        var pipeline = vk.VkComputePipelineCreateInfo { stage: stage, layout: p.layout }
+        if !q.compute(&pipeline,&p.filter_probe,true) { return false }
+    }
+    if compute {
+        var cs = vk.VkShaderModuleCreateInfo { codeSize: shaders.compact_comp.len as u64 * 4, pCode: &shaders.compact_comp[0] }
+        var module: vk.VkShaderModule = null
+        if q.make(&cs,&module) != 0 { return false }
+        defer q.keep(module)
+        var stage = vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_COMPUTE_BIT, module: module, pName: "main\0".ptr }
+        var pipeline = vk.VkComputePipelineCreateInfo { stage: stage, layout: p.layout }
+        if !q.compute(&pipeline,&p.compact,true) { return false }
+    }
+    if can_gi && compute {
+        var cs=vk.VkShaderModuleCreateInfo {codeSize:shaders.occlusion_comp.len as u64*4,pCode:&shaders.occlusion_comp[0]}
+        var module:vk.VkShaderModule=null
+        if q.make(&cs,&module)==0 {
+            defer q.keep(module)
+            var stage=vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_COMPUTE_BIT,module:module,pName:"main\0".ptr}
+            var pipeline=vk.VkComputePipelineCreateInfo {stage:stage,layout:p.layout}
+            _=q.compute(&pipeline,&p.pyramid,false)
+        }
+    }
+    if can_gi && storage && compute {
+        var cs=vk.VkShaderModuleCreateInfo { codeSize:shaders.horizon_comp.len as u64*4,pCode:&shaders.horizon_comp[0] }
+        var module:vk.VkShaderModule=null
+        if q.make(&cs,&module)!=0 { return false }
+        defer q.keep(module)
+        var stage=vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_COMPUTE_BIT,module:module,pName:"main\0".ptr}
+        var pipeline=vk.VkComputePipelineCreateInfo {stage:stage,layout:p.layout}
+        if !q.compute(&pipeline,&p.gather,true) { return false }
     }
     if !can_gi { return true }
-    if !p.render_pass(d,f) { return false }
+    if !p.render_pass(d,f,compute) { return false }
     var source: vk.VkShaderModule = null
     var fs = vk.VkShaderModuleCreateInfo { codeSize: shaders.incident_frag.len as u64 * 4, pCode: &shaders.incident_frag[0] }
-    if f.createShaderModule(d,&fs,null,&source) != 0 { return false }
-    defer f.destroyShaderModule(d,source,null)
+    if q.make(&fs,&source) != 0 { return false }
+    defer q.keep(source)
     var stages: [2]vk.VkPipelineShaderStageCreateInfo = [vertex,
         vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_FRAGMENT_BIT, module: source, pName: "main\0".ptr }]
     var info = base
@@ -101,26 +222,205 @@ up fn Pass.init(p: *Pass, d: *u8, f: *vkprocs.Procs, base: vk.VkGraphicsPipeline
     var blend = vk.VkPipelineColorBlendStateCreateInfo { attachmentCount: 1, pAttachments: &mask }
     info.pMultisampleState = &samples
     info.pColorBlendState = &blend
-    info.renderPass = p.pass
-    return f.createGraphicsPipelines(d,null,1,&info,null,&p.incident) == 0
+    p.pass.pipeline(&info)
+    if !q.graphics(&info,&p.incident,true) { return false }
+    var stage:vk.VkShaderModule=null
+    var single=vk.VkShaderModuleCreateInfo {codeSize:shaders.single_frag.len as u64*4,pCode:&shaders.single_frag[0]}
+    if q.make(&single,&stage)!=0 { return false }
+    defer q.keep(stage)
+    stages[1].module=stage
+    if !q.graphics(&info,&p.single,true) { return false }
+    var colors=[mask;4]
+    var state=blend
+    state.attachmentCount=4; state.pAttachments=&colors[0]
+    var combined=info
+    p.combined.pipeline(&combined); combined.pColorBlendState=&state
+    // Open and closed geometry share each fused pipeline: the draw sets the winding.
+    var fused_info=combined
+    var cull_states:[4]vk.VkDynamicState=[0;4]; var cull_dynamic=vk.VkPipelineDynamicStateCreateInfo {}
+    pq.dynamic_cull(&fused_info,&cull_states,&cull_dynamic)
+    let modules=[
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_frag.len as u64*4,pCode:&shaders.hybrid_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_standard_frag.len as u64*4,pCode:&shaders.hybrid_standard_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_coated_frag.len as u64*4,pCode:&shaders.hybrid_coated_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_advanced_frag.len as u64*4,pCode:&shaders.hybrid_advanced_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_stack_frag.len as u64*4,pCode:&shaders.hybrid_stack_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_adaptive_frag.len as u64*4,pCode:&shaders.hybrid_adaptive_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_isotropic_frag.len as u64*4,pCode:&shaders.hybrid_isotropic_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_exterior_frag.len as u64*4,pCode:&shaders.hybrid_exterior_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_scalar_frag.len as u64*4,pCode:&shaders.hybrid_scalar_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_optical_frag.len as u64*4,pCode:&shaders.hybrid_optical_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_cutout_frag.len as u64*4,pCode:&shaders.hybrid_cutout_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.exterior_stack_frag.len as u64*4,pCode:&shaders.exterior_stack_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.exterior_cutout_frag.len as u64*4,pCode:&shaders.exterior_cutout_frag[0]}]
+    // Only general and mapped standard are required. Exercise the
+    // optional-pipeline failure path without inducing an actual driver OOM.
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let disable=env.get("STRATA3D_GENERAL_ONLY",&arena) catch {null}
+    let force=disable!=null && disable.len==1 && disable.ptr[0]==49
+    loop i in 0..modules.len {
+        if force && i>=2 {continue}
+        var code=modules[i]
+        var fragment:vk.VkShaderModule=null
+        if q.make(&code,&fragment)!=0 {
+            if i<2 {return false}
+            continue
+        }
+        defer q.keep(fragment)
+        stages[1].module=fragment
+        _=q.graphics(&fused_info,&p.fused[i],i<2)
+        q.dynamic_slot(&p.fused[i])
+        q.alias(&p.fused[i],&p.fused[i+modules.len])
+    }
+    var vert:vk.VkShaderModule=null
+    var pos=vk.VkShaderModuleCreateInfo {codeSize:shaders.depth_vert.len as u64*4,pCode:&shaders.depth_vert[0]}
+    if q.make(&pos,&vert)!=0 { return false }
+    defer q.keep(vert)
+    stages[0].module=vert
+    var linear:vk.VkShaderModule=null
+    var depth_code=vk.VkShaderModuleCreateInfo {codeSize:shaders.depth_frag.len as u64*4,pCode:&shaders.depth_frag[0]}
+    if q.make(&depth_code,&linear)!=0 { return false }
+    defer q.keep(linear)
+    stages[1].module=linear
+    if !q.graphics(&info,&p.linear_depth,true) { return false }
+    var depth: vk.VkShaderModule = null
+    var shader = vk.VkShaderModuleCreateInfo { codeSize: shaders.shadow_frag.len as u64 * 4, pCode: &shaders.shadow_frag[0] }
+    if q.make(&shader,&depth) != 0 { return false }
+    defer q.keep(depth)
+    stages[1].module = depth
+    p.tile_pass.pipeline(&info)
+    if !q.graphics(&info,&p.shadow,true) { return false }
+    var solid_v=vk.VkShaderModuleCreateInfo {codeSize:shaders.solid_vert.len as u64*4,pCode:&shaders.solid_vert[0]}
+    var solid_f=vk.VkShaderModuleCreateInfo {codeSize:shaders.solid_frag.len as u64*4,pCode:&shaders.solid_frag[0]}
+    var sv:vk.VkShaderModule=null; var sf:vk.VkShaderModule=null
+    if q.make(&solid_v,&sv)!=0 { return false }
+    defer q.keep(sv)
+    if q.make(&solid_f,&sf)!=0 { return false }
+    defer q.keep(sf)
+    stages[0].module=sv; stages[1].module=sf
+    if !q.graphics(&info,&p.solid,true) { return false }
+    p.pass.pipeline(&info)
+    var triangle:vk.VkShaderModule=null
+    var vs=vk.VkShaderModuleCreateInfo { codeSize:shaders.display_vert.len as u64*4,pCode:&shaders.display_vert[0] }
+    if q.make(&vs,&triangle)!=0 { return false }
+    defer q.keep(triangle)
+    var inputs=vk.VkPipelineVertexInputStateCreateInfo {}
+    var no_depth=vk.VkPipelineDepthStencilStateCreateInfo {}
+    info.pVertexInputState=&inputs
+    info.pDepthStencilState=&no_depth
+    stages[0].module=triangle
+    if primitive {
+        // The diagnostic ID path is restricted to rigid, opaque material
+        // draws. Its fullscreen resolve writes the regular four MRTs.
+        var resolve=vk.VkShaderModuleCreateInfo {codeSize:shaders.resolve_frag.len as u64*4,pCode:&shaders.resolve_frag[0]}
+        var fs_id:vk.VkShaderModule=null
+        if q.make(&resolve,&fs_id)!=0 { return false }
+        defer q.keep(fs_id)
+        stages[1].module=fs_id
+        combined.pVertexInputState=&inputs; combined.pDepthStencilState=&no_depth
+        if !q.graphics(&combined,&p.resolve,true) { return false }
+        var index=vk.VkShaderModuleCreateInfo {codeSize:shaders.ids_frag.len as u64*4,pCode:&shaders.ids_frag[0]}
+        var idvs=vk.VkShaderModuleCreateInfo {codeSize:shaders.ids_vert.len as u64*4,pCode:&shaders.ids_vert[0]}
+        var vert_id:vk.VkShaderModule=null
+        var frag_id:vk.VkShaderModule=null
+        if q.make(&index,&frag_id)!=0 { return false }
+        defer q.keep(frag_id)
+        if q.make(&idvs,&vert_id)!=0 { return false }
+        defer q.keep(vert_id)
+        var id_info=base
+        id_info.pStages=&stages[0]; id_info.layout=p.layout; p.pass.pipeline(&id_info); id_info.pColorBlendState=&blend
+        id_info.pMultisampleState=&samples
+        stages[0].module=vert_id; stages[1].module=frag_id
+        if !q.graphics(&id_info,&p.ids,true) { return false }
+        stages[0].module=triangle
+    }
+    var final_info=base
+    final_info.layout=p.layout
+    final_info.pStages=&stages[0]
+    final_info.pVertexInputState=&inputs
+    var composer:vk.VkShaderModule=null
+    var composition=vk.VkShaderModuleCreateInfo {codeSize:shaders.compose_frag.len as u64*4,pCode:&shaders.compose_frag[0]}
+    if q.make(&composition,&composer)!=0 { return false }
+    defer q.keep(composer)
+    stages[1].module=composer
+    if !q.graphics(&final_info,&p.compose,true) { return false }
+    var guide:vk.VkShaderModule=null
+    var extra=vk.VkShaderModuleCreateInfo {codeSize:shaders.bilateral_frag.len as u64*4,pCode:&shaders.bilateral_frag[0]}
+    if q.make(&extra,&guide)!=0 { return false }
+    defer q.keep(guide)
+    stages[1].module=guide
+    if !q.graphics(&final_info,&p.bilateral,true) { return false }
+
+    loop i in 0..2 {
+        var fragment:vk.VkShaderModule=null
+        var code=if i==0 {vk.VkShaderModuleCreateInfo { codeSize:shaders.reduce_frag.len as u64*4,pCode:&shaders.reduce_frag[0] }}
+            else {vk.VkShaderModuleCreateInfo { codeSize:shaders.horizon_frag.len as u64*4,pCode:&shaders.horizon_frag[0] }}
+        if q.make(&code,&fragment)!=0 { return false }
+        defer q.keep(fragment)
+        stages[1].module=fragment
+        let out=if i==0 {&p.reduce} else {&p.horizon}
+        if !q.graphics(&info,out,true) { return false }
+    }
+    return true
 }
 
-up fn Pass.bind_image(p: *Pass, d: *u8, f: *vkprocs.Procs, view: vk.VkImageView, handle: vk.VkBuffer, bytes: u64,
+up fn Pass.transmission(p:*Pass,d:*u8,f:*vkprocs.Procs,set:vk.VkDescriptorSet,terms:[3]vk.VkImageView) {
+    var image=vk.VkDescriptorImageInfo {sampler:p.sampler,imageLayout:vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+    var views=[image;3]
+    var writes=[vk.VkWriteDescriptorSet {};3]
+    loop i in 0..3 {
+        views[i].imageView=terms[i]
+        writes[i]=vk.VkWriteDescriptorSet {dstSet:set,dstBinding:8+i as u32,descriptorCount:1,
+            descriptorType:vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,pImageInfo:&views[i]}
+    }
+    f.updateDescriptorSets(d,3,&writes[0],0,null)
+}
+
+up fn Pass.bind_image(p: *Pass, d: *u8, f: *vkprocs.Procs, view: vk.VkImageView, atlas: vk.VkImageView, extra:[3]vk.VkImageView,handle: vk.VkBuffer, bytes: u64,rows:vk.VkBuffer,row_bytes:u64,
                       pool: *vk.VkDescriptorPool, out: *vk.VkDescriptorSet) -> bool {
     let combined = vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-    var size = vk.VkDescriptorPoolSize { type_: combined, descriptorCount: 1 }
-    var sizes: [2]vk.VkDescriptorPoolSize = [size,
-        vk.VkDescriptorPoolSize { type_: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 1 }]
-    var info = vk.VkDescriptorPoolCreateInfo { maxSets: 1, poolSizeCount: 2, pPoolSizes: &sizes[0] }
+    var size = vk.VkDescriptorPoolSize { type_: combined, descriptorCount: 9 }
+    var sizes: [3]vk.VkDescriptorPoolSize = [size,
+        vk.VkDescriptorPoolSize { type_:vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,descriptorCount:1 },
+        vk.VkDescriptorPoolSize { type_: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorCount: 2 }]
+    var info = vk.VkDescriptorPoolCreateInfo { maxSets: 1, poolSizeCount: 3, pPoolSizes: &sizes[0] }
     if f.createDescriptorPool(d,&info,null,pool) != 0 { return false }
     var alloc = vk.VkDescriptorSetAllocateInfo { descriptorPool: pool.*, descriptorSetCount: 1, pSetLayouts: &p.sets }
     if f.allocateDescriptorSets(d,&alloc,out) != 0 { return false }
     var image = vk.VkDescriptorImageInfo { sampler: p.sampler, imageView: view, imageLayout: vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
     var write = vk.VkWriteDescriptorSet { dstSet: out.*, descriptorCount: 1, descriptorType: combined, pImageInfo: &image }
     var buffer = vk.VkDescriptorBufferInfo { buffer: handle, range: bytes }
-    var writes: [2]vk.VkWriteDescriptorSet = [write,
+    var depth = image
+    depth.imageView = atlas
+    var sw = write
+    sw.dstBinding = 2
+    sw.pImageInfo = &depth
+    var more=[image;3]
+    var additional=[write;3]
+    loop i in 0..3 {
+        more[i].imageView=extra[i]
+        additional[i].dstBinding=i as u32+3
+        additional[i].pImageInfo=&more[i]
+    }
+    var table=vk.VkDescriptorBufferInfo {buffer:rows,range:row_bytes}
+    // General: the trace compute pass (F2 stage C) writes the same image as storage.
+    var field=vk.VkDescriptorImageInfo {sampler:p.linear,imageView:p.field_view,imageLayout:vk.VK_IMAGE_LAYOUT_GENERAL}
+    var volume=write
+    volume.dstBinding=11
+    volume.pImageInfo=&field
+    var writes: [8]vk.VkWriteDescriptorSet = [write,sw,
+        vk.VkWriteDescriptorSet {dstSet:out.*,dstBinding:7,descriptorCount:1,
+            descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,pBufferInfo:&table},additional[0],additional[1],additional[2],
         vk.VkWriteDescriptorSet { dstSet: out.*, dstBinding: 1, descriptorCount: 1,
-            descriptorType: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo: &buffer }]
-    f.updateDescriptorSets(d,2,&writes[0],0,null)
+            descriptorType: vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, pBufferInfo: &buffer },volume]
+    f.updateDescriptorSets(d,if p.field_view!=null {8} else {7},&writes[0],0,null)
+    // Keep valid aliases for forward-only views without the hybrid MRTs.
+    p.transmission(d,f,out.*,[view;3])
     return true
+}
+
+up fn storage_target(d:*u8,f:*vkprocs.Procs,set:vk.VkDescriptorSet,view:vk.VkImageView) {
+    var image=vk.VkDescriptorImageInfo {imageView:view,imageLayout:vk.VK_IMAGE_LAYOUT_GENERAL}
+    var write=vk.VkWriteDescriptorSet {dstSet:set,dstBinding:6,descriptorCount:1,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,pImageInfo:&image}
+    f.updateDescriptorSets(d,1,&write,0,null)
 }

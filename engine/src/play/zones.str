@@ -58,6 +58,7 @@ up fn Zones.zone(zs: *Zones, id: i64) -> *Zone { return &zs.zones[id] }
 /// Tests the character's feet against every enabled zone. Call after the scene's tick.
 up fn Zones.tick(zs: *Zones, c: *ch.Character) -> Report {
     var r = Report {}
+    var left_gravity = false
     let feet = c.feet()
     loop i in 0..zs.count {
         let z = &zs.zones[i]
@@ -71,9 +72,15 @@ up fn Zones.tick(zs: *Zones, c: *ch.Character) -> Report {
         }
         if was && !z.inside {
             r.left = r.left | ((1 as u32) << (i as u32))
-            if z.action == Action.Gravity { c.walk.set_up(v.vec3(0.0, 1.0, 0.0)) }
+            if z.action == Action.Gravity { left_gravity = true }
         }
         if z.inside && z.action == Action.Kill { r.killed = true }
+    }
+    // Out of a gravity zone: the gravity of another one still around the feet, else normal.
+    if left_gravity {
+        var up_dir = v.vec3(0.0, 1.0, 0.0)
+        loop i in 0..zs.count { if zs.zones[i].inside && zs.zones[i].action == Action.Gravity { up_dir = zs.zones[i].gravity_up } }
+        c.walk.set_up(up_dir)
     }
     return r
 }

@@ -316,7 +316,7 @@ fn weather(a: *art.Art,t: f64) {
 }
 
 // A pilot launch waiting for clearance in the channel east of the signal.
-fn launch(a: *art.Art,s: *game.Station,l: *lighting.Scene) {
+fn launch(a: *art.Art,s: *game.Station,l: *lighting.Rig) {
     let t = s.voyage
     let x = -6.0+3.0*(t-1.0+1.0/(1.0+t))
     if x > 54.0 { return }
@@ -410,7 +410,7 @@ fn draw_bridge(a: *art.Art,s: *game.Station) {
     }
 }
 
-fn machinery(a: *art.Art,s: *game.Station,l: *lighting.Scene,alpha: f64) {
+fn machinery(a: *art.Art,s: *game.Station,l: *lighting.Rig,alpha: f64) {
     let power = if s.stage >= game.BOARD { art.MINT } else { art.AMBER }
     let running = if s.stage >= game.GATE { art.MINT } else { art.AMBER }
     loop i in 0..5 {
@@ -509,9 +509,9 @@ up fn stage(a: *art.Art,s: *game.Station,r: *render.Renderer) -> bool {
         runner(a)
         towers(a)
         shore(a)
-        if !a.bake(g) { return false }
-    }
-    g.indirect = false
+    } else if a.device!=g.device_key { a.begin_frame() }
+    if a.device!=g.device_key && !a.bake(g) { return false }
+    if !r.configured { g.indirect = false }
     g.curve = display.FILMIC
     let l = &g.scene
     l.clear()

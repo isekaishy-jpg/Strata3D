@@ -1,0 +1,285 @@
+//! Amber Sound seen from the water. All heights are relative to sea level.
+use kit.strata3d.render.render
+use kit.strata3d.render.maritime as sea
+use kit.math.linalg as v
+use std.math
+use coast
+use racer
+use flight
+use soundscape
+
+fn box(r: *render.Renderer, p: v.Vec3, x: f64, y: f64, z: f64, ink: u32, top: u32) {
+    let a = p.add(v.vec3(-x,0.0,-z))
+    let b = p.add(v.vec3(x,0.0,-z))
+    let c = p.add(v.vec3(x,0.0,z))
+    let d = p.add(v.vec3(-x,0.0,z))
+    let h = v.vec3(0.0,y,0.0)
+    let side = sea.mix(ink,0x262644,0.39)
+    r.quad(a,b,b.add(h),a.add(h),ink)
+    r.quad(b,c,c.add(h),b.add(h),side)
+    r.quad(c,d,d.add(h),c.add(h),ink)
+    r.quad(d,a,a.add(h),d.add(h),side)
+    r.quad(a.add(h),b.add(h),c.add(h),d.add(h),top)
+}
+
+fn cottage(r: *render.Renderer, p: v.Vec3, id: i64) {
+    let roofs = [0xd74835 as u32,0x2e5462,0xce6645,0x903a42]
+    let roof = roofs[id%4]
+    let h = 3.4+coast.noise(id)*2.0
+    box(r,p,2.1,h,2.7,0xffcd92,0xffda98)
+    let ridge = p.add(v.vec3(0.0,h+1.8,-2.94))
+    let a = p.add(v.vec3(-2.48,h,-2.94))
+    let b = p.add(v.vec3(2.48,h,-2.94))
+    let dz = v.vec3(0.0,0.0,5.88)
+    r.triangle(a,b,ridge,0xfcb775)
+    r.quad(a,ridge,ridge.add(dz),a.add(dz),roof)
+    r.quad(b,ridge,ridge.add(dz),b.add(dz),sea.mix(roof,0xffc66a,0.43))
+    loop i in 0..3 {
+        let base = p.add(v.vec3(i as f64*1.28-1.28,h-1.74,-2.74))
+        box(r,base,0.32,0.81,0.04,if id%3==0 { 0xfff5a5 as u32 } else { 0x392945 as u32 },0xd45941)
+    }
+    box(r,p.add(v.vec3(0.8,h,1.6)),0.35,2.3,0.36,0x943348,0x49203c)
+}
+
+fn island(r: *render.Renderer, p: v.Vec3, w: f64, depth: f64, h: f64, fog: f64) {
+    let rocks = [0x503c59 as u32,0x44344f,0x83545a,0x383951,0x905957]
+    let grass = [0x929547 as u32,0xde9349,0xa8a040,0xeaaa55]
+    let summit = p.add(v.vec3(0.0,h,0.0))
+    loop j in 0..24 {
+        let a = math.TAU*(j as f64)/24.0
+        let b = math.TAU*((j+1)%24) as f64/24.0
+        let u = v.vec3(math.cos(a)*w,0.0,math.sin(a)*depth)
+        let v1 = v.vec3(math.cos(b)*w,0.0,math.sin(b)*depth)
+        let x = p.add(u.scale(0.92+0.22*coast.noise(j+70)))
+        let y = p.add(v1.scale(0.92+0.22*coast.noise((j+1)%24+70)))
+        let s = summit.add(u.scale(0.71))
+        let t = summit.add(v1.scale(0.71))
+        let tint: u32 = 0xffb68b
+        let rock = sea.mix(rocks[j%5],tint,fog)
+        r.triangle(x,y,s,rock)
+        r.triangle(y,t,s,sea.mix(rocks[(j+2)%5],tint,fog))
+        r.triangle(summit,s,t,sea.mix(grass[j%4],tint,fog))
+        let m = x.add(v.vec3(0.0,0.34,0.0))
+        let n = y.add(v.vec3(0.0,0.34,0.0))
+        r.quad(m,n,p.add(v1.scale(1.18)),p.add(u.scale(1.18)),0xc1efe0)
+    }
+}
+
+fn beacon(r: *render.Renderer, p: v.Vec3, t: f64) {
+    let shell: u32 = 0xffe5b3
+    let shadow: u32 = 0xc28775
+    let ink: u32 = 0x24233d
+    loop i in 0..5 {
+        let y = i as f64*4.6
+        let red = i%2==1
+        coast.column(r,p.add(v.vec3(0.0,y,0.0)),4.6,3.5-0.3*i as f64,3.2-0.3*i as f64,
+            if red { 0xd33a36 as u32 } else { shell },if red { 0x8f2635 as u32 } else { shadow },shell)
+        box(r,p.add(v.vec3(0.0,y+1.24,-3.46+0.3*i as f64)),0.43,1.44,0.12,ink,shadow)
+    }
+    let deck = p.add(v.vec3(0.0,23.0,0.0))
+    coast.column(r,deck,1.1,2.65,3.6,ink,ink,0xff8953)
+    coast.column(r,deck.add(v.vec3(0.0,1.1,0.0)),4.0,1.95,1.95,0xffe784,0xef7029,ink)
+    coast.column(r,deck.add(v.vec3(0.0,5.1,0.0)),2.8,2.94,0.0,0xc92e35,0x831f3a,ink)
+    coast.column(r,deck.add(v.vec3(0.0,7.8,0.0)),3.1,0.1,0.1,ink,ink,ink)
+    let glow = math.sin(t*1.5)*1.4
+    box(r,deck.add(v.vec3(glow,1.62,-2.01)),0.51,3.1,0.04,0xfffce2,shell)
+    loop i in 0..9 {
+        let x = i as f64*0.8-3.2
+        box(r,deck.add(v.vec3(x,1.1,-3.24)),0.052,1.18,0.06,ink,ink)
+        if i%2==0 { box(r,deck.add(v.vec3(x*0.6,1.1,-2.07)),0.07,4.0,0.08,ink,ink) }
+    }
+    box(r,deck.add(v.vec3(0.0,2.22,-3.24)),3.3,0.10,0.07,ink,ink)
+}
+
+fn sail(r: *render.Renderer, p: v.Vec3, size: f64, red: bool) {
+    let a = p.add(v.vec3(-size*0.4,0.0,0.0))
+    let b = p.add(v.vec3(size*0.46,0.0,0.0))
+    let top = p.add(v.vec3(0.0,size,0.0))
+    let low = p.add(v.vec3(0.0,-1.0,0.0))
+    r.triangle(a,b,low,0x422740)
+    r.triangle(a.add(v.vec3(0.0,0.38,0.0)),p,top,0xffecd4)
+    r.triangle(b.add(v.vec3(0.0,0.38,0.0)),p,top.lerp(p,0.19),if red { 0xe94332 as u32 } else { 0xffcc6a as u32 })
+    r.triangle(low,a.lerp(low,0.36),p.add(v.vec3(size*1.6,-0.3,0.0)),0xe8fafa)
+}
+
+fn sky(r: *render.Renderer, air: *sea.Air, time: f64) {
+    air.paint(r,time)
+    loop i in 0..26 {
+        let x = 720.0*(coast.noise(i+73)-0.5)+math.sin(time*0.043+i as f64)*16.0
+        let p = v.vec3(x,36.0+coast.noise(i+230)*100.0,315.0+i as f64*1.25)
+        let w = 12.0+coast.noise(i+42)*51.0
+        let a = p.add(v.vec3(-w,0.0,0.0))
+        let b = p.add(v.vec3(w,0.0,0.0))
+        let c = p.add(v.vec3(0.0,w*0.20,0.0))
+        let peak = c.add(v.vec3(w*0.22,4.0,0.0))
+        let l = a.lerp(c,0.61)
+        let right = b.lerp(c,0.48)
+        r.quad(a,l,right,b,0xffbc8b)
+        r.quad(l,l.add(v.vec3(w*0.36,3.7,0.0)),peak,right,0xffbc8b)
+        r.triangle(a,b,p.add(v.vec3(w*0.25,-2.3,0.0)),0xffdda3)
+    }
+    loop j in 0..3 {
+        let z = 265.0-j as f64*55.0
+        loop i in 0..19 {
+            let x = (i as f64-9.0)*38.0
+            let id = i+31*j
+            let h = 8.0+coast.noise(id+44)*math.min_f64(91.0,math.abs_f64(x-53.0)*0.58)
+            let a = v.vec3(x-69.0,-0.5,z)
+            let b = v.vec3(x+73.0,-0.5,z)
+            let top = v.vec3(x,h,z-2.0)
+            let foot = v.vec3(x-11.0,-0.5,z-21.0)
+            let left = a.lerp(top,0.57)
+            let ridge = foot.lerp(top,0.51)
+            r.quad(a,left,ridge,foot,air.scatter(0x403963,z))
+            r.triangle(b,top,foot,air.scatter(0x965469,z))
+            r.triangle(ridge,left,top,air.scatter(0x643960,z))
+        }
+    }
+}
+
+fn flyby(r: *render.Renderer, t: f64) {
+    let pass = soundscape.pass(t)
+    if math.abs_f64(pass)>1.26 { return }
+    loop k in 0..3 {
+        let lag = k as f64*4.8
+        let p = v.vec3(pass*43.0-lag,28.0+lag*0.45+pass*3.0,-30.0+lag)
+        let nose = p.add(v.vec3(3.7,0.24,0.0))
+        let tail = p.add(v.vec3(-1.7,0.0,0.0))
+        let tip = p.add(v.vec3(-1.2,-1.18,-3.4))
+        r.triangle(p.add(v.vec3(-1.2,1.18,3.4)),tail,nose,0xffdc91)
+        r.triangle(tail,nose,tip,0xdb3832)
+        r.triangle(tail,nose,p.add(v.vec3(0.17,0.51,0.0)),0x30253b)
+        r.triangle(tail,p,p.add(v.vec3(-1.7,1.16,0.0)),0xc32832)
+        r.triangle(tail,tail.add(v.vec3(0.0,0.17,0.0)),tail.add(v.vec3(-22.0,-1.58,0.0)),0xfff5bd)
+    }
+}
+
+up fn panorama(r: *render.Renderer, t: f64) {
+    let eye = v.vec3(4.0*math.sin(t*0.13),25.0+1.8*math.sin(0.17*t),-57.0+4.0*math.sin(t*0.093))
+    r.begin(render.look_at(eye,eye.add(v.vec3(-eye.x*0.007,-0.128,1.0)),0.94),0)
+    var air = sea.Air {}
+    sky(r,&air,t)
+    island(r,v.vec3(-51.0,0.0,102.0),59.0,17.0,8.0,0.41)
+    island(r,v.vec3(135.0,0.0,90.0),47.0,16.0,16.0,0.40)
+    loop i in 0..6 {
+        coast.turbine(r,v.vec3(-87.0+i as f64*14.0,8.0,102.0),t,air.haze,0.38)
+    }
+    coast.bridge(r,134.0,air.haze,0.48)
+    let land = v.vec3(37.0,0.0,13.0)
+    island(r,land,32.0,21.0,10.0,0.04)
+    island(r,v.vec3(18.0,0.0,21.0),15.0,12.0,5.0,0.09)
+    island(r,v.vec3(-25.0,0.0,37.0),18.0,15.0,6.0,0.13)
+    r.shadows.begin(v.vec3(36.0,4.0,9.0),v.vec3(0.36,0.79,1.0),36.0,256)
+    beacon(r,v.vec3(35.0,10.0,11.0),t)
+    loop i in 0..5 {
+        cottage(r,v.vec3(41.0+i as f64*3.9,10.0,10.0+i as f64*1.74),i)
+        cottage(r,v.vec3(11.0+(i%3) as f64*5.3,5.0,18.0+(i/3) as f64*5.8),i+6)
+    }
+    loop i in 0..46 {
+        let angle = math.TAU*i as f64/46.0
+        let p = land.add(v.vec3(math.cos(angle)*21.0,9.8,math.sin(angle)*13.2))
+        coast.pine(r,p,1.5+coast.noise(i+17)*5.1,air.haze,0.04)
+    }
+    loop i in 0..14 {
+        coast.pine(r,v.vec3(-32.0+i as f64,6.0,30.0+coast.noise(i)*11.0),3.5+coast.noise(i+17)*6.0,air.haze,0.13)
+    }
+    box(r,v.vec3(15.0,0.67,0.0),1.1,0.45,7.0,0x412b41,0x965651)
+    loop k in 0..6 {
+        box(r,v.vec3(14.0,-0.56,k as f64*2.5-6.6),0.17,2.6,0.17,0x38243d,0xefaf74)
+    }
+    loop k in 0..5 {
+        let x = -14.0+k as f64*12.9+math.sin(t*0.084+k as f64)*3.0
+        let z = -17.0+coast.noise(k+721)*3.0
+        sail(r,v.vec3(x,0.58+sea.height(x,z,t),z),4.6+coast.noise(k+23)*3.8,k%2==0)
+    }
+    r.shadows.casting = false
+    r.shadows.receiving = true
+    loop i in 0..40 {
+        loop j in 0..26 {
+            let x = i as f64-20.0
+            let z = j as f64-13.0
+            if x*x/400.0+z*z/169.0<1.0 {
+                let a = land.add(v.vec3(x,10.04,z))
+                let b = a.add(v.vec3(1.0,0.0,0.0))
+                let h = v.vec3(0.0,0.0,1.0)
+                r.quad(a,b,b.add(h),a.add(h),0xc89445)
+            }
+        }
+    }
+    air.waves(r,t,-65.0,-32.0,2.3,61,35)
+    r.shadows.receiving = false
+    loop i in 0..6 {
+        let dx = (i-3) as f64
+        let bird = v.vec3(-6.0+dx*2.35+math.sin(t*0.25)*12.0,29.0+math.sin(dx+t)*0.83,10.0+math.abs_f64(dx)*2.7)
+        let h = 0.3+0.40*math.sin(4.7*t+dx*2.1)
+        let elbow = bird.add(v.vec3(0.0,0.25,0.0))
+        r.triangle(bird,elbow,bird.add(v.vec3(-1.2,h,0.0)),0x2f2c48)
+        r.triangle(bird,elbow,bird.add(v.vec3(1.2,h,0.0)),0x2f2c48)
+    }
+    flyby(r,t)
+    r.finish()
+}
+
+up fn hangar(r: *render.Renderer, t: f64, id: i64) {
+    let angle = -0.43+0.68*math.sin(t*0.22)
+    let eye = v.vec3(-math.sin(angle)*7.5,4.98+0.56*math.sin(t*0.33),-math.cos(angle)*7.5)
+    let to = v.vec3(-math.cos(angle)*2.04,1.2,math.sin(angle)*2.04)
+    r.begin(render.look_at(eye,to,1.02),0x23334b)
+    var air = sea.Air {}
+    sky(r,&air,t)
+    // Open hangar with a view through to the bay.
+    box(r,v.vec3(-13.0,0.0,0.0),0.25,9.0,15.0,0x172132,0x3e4c61)
+    box(r,v.vec3(10.0,0.0,0.0),0.25,9.0,15.0,0x172132,0x3e4c61)
+    box(r,v.vec3(0.0,8.6,0.0),15.0,0.4,13.0,0x212338,0x212338)
+    box(r,v.vec3(0.0,6.0,9.0),15.0,3.0,0.25,0x1d2b40,0x222439)
+    box(r,v.vec3(0.0,-0.3,13.0),15.0,0.32,6.0,0x512f37,0xa27162)
+    coast.turbine(r,v.vec3(41.0,-4.0,60.0),t,0xffba89,0.38)
+    r.shadows.begin(v.vec3(0.0,0.5,0.0),v.vec3(0.58,0.85,0.81),12.0,256)
+    loop j in 0..5 {
+        let x = j as f64*5.4-12.0
+        box(r,v.vec3(x,0.0,9.0),0.22,6.3,0.3,0x304665,0x23384a)
+        box(r,v.vec3(x,0.0,9.0),0.32,1.2,0.36,0xe99b38,0xffc264)
+        box(r,v.vec3(x,5.62,8.61),1.65,0.13,0.1,0xfff2bd,0xffefa1)
+    }
+    loop j in 0..5 {
+        let x = -6.2-j as f64*1.1
+        box(r,v.vec3(x,0.0,4.0),0.51,1.22,0.8,0x344568,0x54738c)
+        box(r,v.vec3(x,0.75,3.17),0.51,0.10,0.025,0xffac43,0xffac43)
+    }
+    // Maintenance cradle.
+    box(r,v.vec3(0.0,0.0,0.0),1.12,0.18,1.7,0x18202f,0x35415a)
+    box(r,v.vec3(0.0,0.18,0.0),0.64,0.86,0.74,0x232944,0x3d4458)
+    box(r,v.vec3(0.0,0.74,0.0),0.72,0.14,0.79,0xffad35,0xf49131)
+    var g = flight.Flight { racer:id }
+    racer.draw(r,&g,v.vec3(0.0,1.34,0.0))
+    r.shadows.casting = false
+    r.shadows.receiving = true
+    loop j in 0..65 {
+        loop i in 0..88 {
+            let x = (i as f64-49.0)*0.26
+            let z = (j as f64-29.0)*0.26
+            let a = v.vec3(x,0.0,z)
+            let b = v.vec3(x+0.26,0.0,z)
+            let dz = v.vec3(0.0,0.0,0.26)
+            let d = math.sqrt(x*x+z*z)
+            var color: u32 = if d<4.11 { 0x546886 } else { 0x354963 }
+            if d>4.2 && (i%12==0 || j%12==0) { color = 0x2f4058 }
+            if z>4.8 { color = 0xa58070 }
+            r.quad(a,b,b.add(dz),a.add(dz),color)
+        }
+    }
+    // Concentric painted lines follow the inspection turntable.
+    loop i in 0..128 {
+        let a = math.TAU*i as f64/128.0
+        let b = math.TAU*(i+1) as f64/128.0
+        let u = v.vec3(math.sin(a),0.0,math.cos(a))
+        let v1 = v.vec3(math.sin(b),0.0,math.cos(b))
+        let base = v.vec3(0.0,0.018,0.0)
+        r.quad(base.add(u.scale(3.97)),base.add(u.scale(4.12)),base.add(v1.scale(4.12)),base.add(v1.scale(3.97)),0xffb143)
+        if i%4!=0 {
+            r.quad(base.add(u.scale(4.36)),base.add(u.scale(4.44)),base.add(v1.scale(4.44)),base.add(v1.scale(4.36)),0xb4ada7)
+        }
+    }
+    r.shadows.receiving = false
+    r.finish()
+}

@@ -1,14 +1,77 @@
-// Resolve the Vulkan 1.0 device commands once per device.
+// Resolve the device commands once per device: the Vulkan 1.0 core set (`Procs`), and the
+// 1.2-1.4 and debug-utils commands the device was created with (`Modern`, from `caps.str`).
 use kit.vk.api as vk
 use kit.vk.loader
 use kit.vk.dispatch as load
+use kit.strata3d.gpu.caps as capability
+
+/// Commands beyond Vulkan 1.0. Each is null unless the matching capability was enabled.
+up type Modern = {
+    cmdPipelineBarrier2: ?vk.PFN_vkCmdPipelineBarrier2 = null,
+    queueSubmit2: ?vk.PFN_vkQueueSubmit2 = null,
+    cmdBeginRendering: ?vk.PFN_vkCmdBeginRendering = null,
+    cmdEndRendering: ?vk.PFN_vkCmdEndRendering = null,
+    cmdSetRenderingAttachmentLocations: ?vk.PFN_vkCmdSetRenderingAttachmentLocations = null,
+    waitSemaphores: ?vk.PFN_vkWaitSemaphores = null,
+    signalSemaphore: ?vk.PFN_vkSignalSemaphore = null,
+    getSemaphoreCounterValue: ?vk.PFN_vkGetSemaphoreCounterValue = null,
+    cmdDrawIndexedIndirectCount: ?vk.PFN_vkCmdDrawIndexedIndirectCount = null,
+    cmdDrawIndirectCount: ?vk.PFN_vkCmdDrawIndirectCount = null,
+    getBufferDeviceAddress: ?vk.PFN_vkGetBufferDeviceAddress = null,
+    cmdPushDescriptorSet: ?vk.PFN_vkCmdPushDescriptorSet = null,
+    cmdBindIndexBuffer2: ?vk.PFN_vkCmdBindIndexBuffer2 = null,
+    resetQueryPool: ?vk.PFN_vkResetQueryPool = null,
+    copyMemoryToImage: ?vk.PFN_vkCopyMemoryToImage = null,
+    transitionImageLayout: ?vk.PFN_vkTransitionImageLayout = null,
+    cmdBeginDebugUtilsLabel: ?vk.PFN_vkCmdBeginDebugUtilsLabelEXT = null,
+    cmdEndDebugUtilsLabel: ?vk.PFN_vkCmdEndDebugUtilsLabelEXT = null,
+    setDebugUtilsObjectName: ?vk.PFN_vkSetDebugUtilsObjectNameEXT = null,
+    // Vulkan 1.3 core: open and closed geometry share one pipeline (pipeline_queue.dynamic_cull).
+    cmdSetCullMode: ?vk.PFN_vkCmdSetCullMode = null,
+    cmdSetFrontFace: ?vk.PFN_vkCmdSetFrontFace = null,
+}
+
+/// Loads the `Modern` commands the device was created with.
+up fn resolve_modern(d: *loader.Device, c: *capability.Caps) -> Modern {
+    var m = Modern {}
+    m.cmdSetCullMode = load.vkCmdSetCullMode(d)
+    m.cmdSetFrontFace = load.vkCmdSetFrontFace(d)
+    if c.sync2 { m.cmdPipelineBarrier2 = load.vkCmdPipelineBarrier2(d); m.queueSubmit2 = load.vkQueueSubmit2(d) }
+    if c.dynamic_rendering { m.cmdBeginRendering = load.vkCmdBeginRendering(d); m.cmdEndRendering = load.vkCmdEndRendering(d) }
+    if c.local_read { m.cmdSetRenderingAttachmentLocations = load.vkCmdSetRenderingAttachmentLocations(d) }
+    if c.timeline {
+        m.waitSemaphores = load.vkWaitSemaphores(d)
+        m.signalSemaphore = load.vkSignalSemaphore(d)
+        m.getSemaphoreCounterValue = load.vkGetSemaphoreCounterValue(d)
+    }
+    if c.indirect_count {
+        m.cmdDrawIndexedIndirectCount = load.vkCmdDrawIndexedIndirectCount(d)
+        m.cmdDrawIndirectCount = load.vkCmdDrawIndirectCount(d)
+    }
+    if c.buffer_address { m.getBufferDeviceAddress = load.vkGetBufferDeviceAddress(d) }
+    if c.push_descriptor { m.cmdPushDescriptorSet = load.vkCmdPushDescriptorSet(d) }
+    if c.maintenance5 { m.cmdBindIndexBuffer2 = load.vkCmdBindIndexBuffer2(d) }
+    if c.host_query_reset { m.resetQueryPool = load.vkResetQueryPool(d) }
+    if c.host_image_copy { m.copyMemoryToImage = load.vkCopyMemoryToImage(d); m.transitionImageLayout = load.vkTransitionImageLayout(d) }
+    if c.debug_utils {
+        m.cmdBeginDebugUtilsLabel = load.vkCmdBeginDebugUtilsLabelEXT(d)
+        m.cmdEndDebugUtilsLabel = load.vkCmdEndDebugUtilsLabelEXT(d)
+        m.setDebugUtilsObjectName = load.vkSetDebugUtilsObjectNameEXT(d)
+    }
+    return m
+}
 
 up type Procs = {
+    cache:vk.VkPipelineCache=null,
+    modern:Modern=Modern {},
     cmdBlitImage: vk.PFN_vkCmdBlitImage,
+    cmdClearColorImage: vk.PFN_vkCmdClearColorImage,
     cmdCopyBufferToImage: vk.PFN_vkCmdCopyBufferToImage,
     createComputePipelines: vk.PFN_vkCreateComputePipelines,
     cmdDispatch: vk.PFN_vkCmdDispatch,
     cmdUpdateBuffer: vk.PFN_vkCmdUpdateBuffer,
+    cmdBeginQuery: vk.PFN_vkCmdBeginQuery,
+    cmdEndQuery: vk.PFN_vkCmdEndQuery,
     createQueryPool: vk.PFN_vkCreateQueryPool,
     destroyQueryPool: vk.PFN_vkDestroyQueryPool,
     cmdResetQueryPool: vk.PFN_vkCmdResetQueryPool,
@@ -25,6 +88,8 @@ up type Procs = {
     cmdBindDescriptorSets: vk.PFN_vkCmdBindDescriptorSets,
     cmdCopyBuffer: vk.PFN_vkCmdCopyBuffer,
     cmdBindIndexBuffer: vk.PFN_vkCmdBindIndexBuffer,
+    cmdDrawIndirect:vk.PFN_vkCmdDrawIndirect,
+    cmdDrawIndexedIndirect:vk.PFN_vkCmdDrawIndexedIndirect,
     cmdDrawIndexed: vk.PFN_vkCmdDrawIndexed,
     cmdPushConstants: vk.PFN_vkCmdPushConstants,
     createFence: vk.PFN_vkCreateFence,
@@ -181,6 +246,10 @@ up fn resolve(d: *loader.Device) -> ?Procs {
     if cmdCopyBuffer == null { return null }
     let cmdBindIndexBuffer = load.vkCmdBindIndexBuffer(d)
     if cmdBindIndexBuffer == null { return null }
+    let draw_indirect=load.vkCmdDrawIndirect(d)
+    if draw_indirect==null {return null}
+    let indirect=load.vkCmdDrawIndexedIndirect(d)
+    if indirect==null {return null}
     let cmdDrawIndexed = load.vkCmdDrawIndexed(d)
     if cmdDrawIndexed == null { return null }
     let cmdPushConstants = load.vkCmdPushConstants(d)
@@ -209,6 +278,10 @@ up fn resolve(d: *loader.Device) -> ?Procs {
     if cmdDispatch == null { return null }
     let cmdUpdateBuffer = load.vkCmdUpdateBuffer(d)
     if cmdUpdateBuffer == null { return null }
+    let cmdBeginQuery=load.vkCmdBeginQuery(d)
+    if cmdBeginQuery==null { return null }
+    let cmdEndQuery=load.vkCmdEndQuery(d)
+    if cmdEndQuery==null { return null }
     let createQueryPool = load.vkCreateQueryPool(d)
     if createQueryPool == null { return null }
     let destroyQueryPool = load.vkDestroyQueryPool(d)
@@ -223,12 +296,17 @@ up fn resolve(d: *loader.Device) -> ?Procs {
     if cmdBlitImage == null { return null }
     let cmdCopyBufferToImage = load.vkCmdCopyBufferToImage(d)
     if cmdCopyBufferToImage == null { return null }
+    let cmdClearColorImage = load.vkCmdClearColorImage(d)
+    if cmdClearColorImage == null { return null }
     return Procs {
+        cmdClearColorImage: cmdClearColorImage as vk.PFN_vkCmdClearColorImage,
         cmdBlitImage: cmdBlitImage as vk.PFN_vkCmdBlitImage,
         cmdCopyBufferToImage: cmdCopyBufferToImage as vk.PFN_vkCmdCopyBufferToImage,
         createComputePipelines: createComputePipelines as vk.PFN_vkCreateComputePipelines,
         cmdDispatch: cmdDispatch as vk.PFN_vkCmdDispatch,
         cmdUpdateBuffer: cmdUpdateBuffer as vk.PFN_vkCmdUpdateBuffer,
+        cmdBeginQuery: cmdBeginQuery as vk.PFN_vkCmdBeginQuery,
+        cmdEndQuery: cmdEndQuery as vk.PFN_vkCmdEndQuery,
         createQueryPool: createQueryPool as vk.PFN_vkCreateQueryPool,
         destroyQueryPool: destroyQueryPool as vk.PFN_vkDestroyQueryPool,
         cmdResetQueryPool: cmdResetQueryPool as vk.PFN_vkCmdResetQueryPool,
@@ -245,6 +323,8 @@ up fn resolve(d: *loader.Device) -> ?Procs {
         cmdBindDescriptorSets: cmdBindDescriptorSets as vk.PFN_vkCmdBindDescriptorSets,
         cmdCopyBuffer: cmdCopyBuffer as vk.PFN_vkCmdCopyBuffer,
         cmdBindIndexBuffer: cmdBindIndexBuffer as vk.PFN_vkCmdBindIndexBuffer,
+        cmdDrawIndirect:draw_indirect as vk.PFN_vkCmdDrawIndirect,
+        cmdDrawIndexedIndirect:indirect as vk.PFN_vkCmdDrawIndexedIndirect,
         cmdDrawIndexed: cmdDrawIndexed as vk.PFN_vkCmdDrawIndexed,
         cmdPushConstants: cmdPushConstants as vk.PFN_vkCmdPushConstants,
         createFence: createFence as vk.PFN_vkCreateFence,

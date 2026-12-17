@@ -1,0 +1,8 @@
+[
+{"trial":"study","build":"base","pairs":2,"GPU total":[3902,4354,4595],"Queued frame":[5318,5973,6423],"Draw preparation":[25,42,87],"CPU record":[148,207,259],"Surface source":[1847,2145,2194],"Horizon AO + GI":[1240,1433,1492]},
+{"trial":"study","build":"candidate","pairs":2,"GPU total":[4700,5483,5941],"Queued frame":[6098,6932,7938],"Draw preparation":[26,30,60],"CPU record":[146,174,206],"Surface source":[2594,3098,3482],"Horizon AO + GI":[1241,1478,1597]},
+{"trial":"texture1","build":"base","pairs":2,"GPU total":[4081,4786,5264],"Queued frame":[5451,6507,6998],"Draw preparation":[23,42,57],"CPU record":[136,240,302],"Surface source":[1961,2251,2569],"Horizon AO + GI":[1248,1567,1628]},
+{"trial":"texture1","build":"candidate","pairs":2,"GPU total":[4810,5145,5222],"Queued frame":[6094,6443,6784],"Draw preparation":[25,36,44],"CPU record":[139,173,211],"Surface source":[2696,2946,3002],"Horizon AO + GI":[1242,1366,1378]},
+{"trial":"full","build":"base","pairs":2,"GPU total":[7220,7630,7650],"Queued frame":[8580,9102,23497],"Draw preparation":[24,33,39],"CPU record":[140,185,230],"Surface source":[1843,1991,2013],"Horizon AO + GI":[4405,4684,4771]},
+{"trial":"full","build":"candidate","pairs":2,"GPU total":[8005,8307,8454],"Queued frame":[9355,9670,9765],"Draw preparation":[22,27,51],"CPU record":[117,148,181],"Surface source":[2579,2726,2893],"Horizon AO + GI":[4403,4665,4680]}
+]

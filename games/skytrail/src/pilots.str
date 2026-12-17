@@ -1,0 +1,139 @@
+//! Fixed-size callsigns and race records. Only encoded fields go to disk.
+use std.bin
+use std.date
+use std.mem
+use std.str as strings
+use kit.strata3d.play.save
+use flight
+
+up let MAX: i64 = 5
+up type Name = { bytes: [14]u8 = [0;14], len: i64 = 0 }
+up fn Name.value(n: *Name) -> str {
+    let p = &n.bytes[0]
+    return p[0..n.len]
+}
+up fn Name.append(n: *Name, c: u32) -> bool {
+    if n.len>=14 { return false }
+    var ch = c
+    if ch>=97 && ch<=122 { ch -= 32 }
+    if !(ch>=65 && ch<=90) && !(ch>=48 && ch<=57) && ch!=45 && ch!=95 { return false }
+    n.bytes[n.len] = ch as u8
+    n.len += 1
+    return true
+}
+up type Record = {
+    runs: i64 = 0, score: i64 = 0, gates: i64 = 0, perfect: i64 = 0,
+    aces: i64 = 0, streak: i64 = 0, racer: i64 = 0, earned: i64 = 0,
+}
+up type Pilot = {
+    name: Name = Name {}, racer: i64 = 0, course: i64 = 0,
+    records: [2]Record = [Record {};2],
+}
+up type Book = {
+    pilots: [5]Pilot = [Pilot {};5], count: i64 = 0, active: i64 = 0,
+    slot: save.Slot = save.Slot {}, failed: bool = false,
+}
+up fn Book.current(b: *Book) -> *Pilot { return &b.pilots[b.active] }
+up fn Book.add(b: *Book, name: Name) -> bool {
+    if b.count>=MAX || name.len==0 { return false }
+    var n = name
+    loop i in 0..b.count {
+        if strings.eq(b.pilots[i].name.value(),n.value()) { return false }
+    }
+    b.active = b.count
+    b.pilots[b.active] = Pilot { name:name }
+    b.count += 1
+    return true
+}
+
+fn encode(b: *Book) -> bool {
+    var w = bin.Writer.new(&mem.heap,640)
+    defer w.free()
+    w.write_u8(b.count as u8)
+    w.write_u8(b.active as u8)
+    loop i in 0..b.count {
+        let p = &b.pilots[i]
+        w.write_u8(p.name.len as u8)
+        w.write_str(p.name.value())
+        w.write_u8(p.racer as u8)
+        w.write_u8(p.course as u8)
+        loop k in 0..2 {
+            let x = &p.records[k]
+            w.write_u32_le(x.runs as u32)
+            w.write_u32_le(x.score as u32)
+            w.write_u8(x.gates as u8)
+            w.write_u8(x.perfect as u8)
+            w.write_u8(x.aces as u8)
+            w.write_u8(x.streak as u8)
+            w.write_u8(x.racer as u8)
+            w.write_u64_le(x.earned as u64)
+        }
+    }
+    let bytes = w.bytes()
+    return b.slot.commit(bytes.ptr[0..bytes.len])
+}
+up fn Book.store(b: *Book) { b.failed = !encode(b) }
+
+fn decode(b: *Book, data: str) -> bool {
+    var r = bin.Reader.from_str(data)
+    let count = (r.read_u8() catch { return false }) as i64
+    let active = (r.read_u8() catch { return false }) as i64
+    if count<1 || count>MAX || active>=count { return false }
+    loop i in 0..count {
+        var n = Name {}
+        let size = (r.read_u8() catch { return false }) as i64
+        loop j in 0..size {
+            let c = r.read_u8() catch { return false }
+            if !n.append(c as u32) { return false }
+        }
+        if !b.add(n) { return false }
+        let p = b.current()
+        p.racer = (r.read_u8() catch { return false }) as i64
+        p.course = (r.read_u8() catch { return false }) as i64
+        if p.racer>=3 || p.course>=2 { return false }
+        loop k in 0..2 {
+            let x = &p.records[k]
+            x.runs = (r.read_u32_le() catch { return false }) as i64
+            x.score = (r.read_u32_le() catch { return false }) as i64
+            x.gates = (r.read_u8() catch { return false }) as i64
+            x.perfect = (r.read_u8() catch { return false }) as i64
+            x.aces = (r.read_u8() catch { return false }) as i64
+            x.streak = (r.read_u8() catch { return false }) as i64
+            x.racer = (r.read_u8() catch { return false }) as i64
+            x.earned = (r.read_u64_le() catch { return false }) as i64
+            if x.racer>=3 || x.gates>64 || x.streak>x.gates || x.perfect+x.aces>x.gates || x.aces>16 || x.score>41350 { return false }
+        }
+    }
+    b.active = active
+    return r.remaining()==0
+}
+
+up fn Book.open(b: *Book, root: str) {
+    b.* = Book { slot:save.Slot { root:root } }
+    var a = mem.Arena.pages(65536)
+    defer a.destroy()
+    let data = b.slot.load(&a)
+    if data!=null && !decode(b,data) {
+        b.* = Book {}
+        b.slot.blocked = true
+    }
+    b.failed = b.slot.blocked
+}
+
+up fn Book.finish(b: *Book, g: *flight.Flight) {
+    if b.count==0 { return }
+    let p = b.current()
+    let x = &p.records[p.course]
+    x.runs += 1
+    if x.runs==1 || g.points>x.score {
+        var stamp = date.now_utc()
+        x.score = g.points
+        x.gates = g.score
+        x.perfect = g.perfect
+        x.aces = g.aces
+        x.streak = g.longest
+        x.racer = p.racer
+        x.earned = stamp.to_unix_secs()
+    }
+    b.store()
+}

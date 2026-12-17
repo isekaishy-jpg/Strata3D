@@ -1,0 +1,455 @@
+//! CPU mesh pointers are borrowed until destroy. Device bindings are rebuilt
+//! once after a backend change. World assets remain portable across devices.
+use kit.strata3d.assets.retained
+use kit.strata3d.assets.spatial
+use kit.strata3d.assets.residency
+use kit.strata3d.mesh.lod
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.render.render
+use kit.strata3d.render.palette
+use std.mem
+use std.map
+use std.vec
+use kit.math.linalg as v
+
+type Run={first:i64,last:i64,slot:i32,finish:i32}
+// Independent ordered lists for the four ordinary views and the current
+// capture. A visibility query never mutates the shared spatial snapshot.
+type Selection={
+    view:u64, revision:u64=0, generation:u64=0, valid:bool=false,
+    camera:material.Camera=material.Camera {}, coarse:bool=false, pad:u32=0,
+    layers:u64=0,exclude:u64=0,second:u64=0,
+    runs:vec.Vec[Run],
+}
+fn same_projection(a:*material.Camera,b:*material.Camera) -> bool {
+    loop i in 0..4 {
+        if a.right[i]!=b.right[i] || a.vertical[i]!=b.vertical[i] || a.forward[i]!=b.forward[i] {return false}
+        if i<3 && a.eye[i]!=b.eye[i] {return false}
+    }
+    return true
+}
+type Source = { blocker:bool=false,dynamic:u64=0,chain:?*lod.LodChain=null,level:i64=0,layers:u64=18446744073709551615, asset:u32,part:i32,cpu:*geometry.Mesh,base:material.Surface,resident:i64= -1, generation:u64=0, finish:i32= -1 }
+up type Library = {
+    // Opt in only when world local_bounds cover all rendered geometry,
+    // including any deformation envelope. Unknown bounds stay unculled.
+    spatial_bounds:bool=false, generation:u64=0, queries:u64=0, hits:u64=0,
+    selections:vec.Vec[Selection],mask:vec.Vec[u8],stack:vec.Vec[i32],matched:vec.Vec[i32],
+    dirty_ranges:u64=0,last_row:i64= -2,
+
+    palette:palette.Palette,finishes:vec.Vec[i32],keys:vec.Vec[material.LayerId],version:u64=0,alpha:bool=false,
+    index:map.StrMap[i32], walks:u64=0, runs_built:u64=0, copied:u64=0,
+    runs:vec.Vec[Run],dirty:bool=true, mesh_revision:u64=0,
+    subset:vec.Vec[u64],
+    sources:vec.Vec[Source],device:u64=0,loaded:i64=0,
+    rows:vec.Vec[material.Instance], ids:vec.Vec[u64], slots:vec.Vec[i32],
+    // Glass rows' world-space triangles, kept until the rows change (see `emit`).
+    glass_points:vec.Vec[v.Vec3], glass_at:vec.Vec[i64], glass_generation:u64=0,
+    revision:u64=0,owner:u64=0,tree:u64=0,prepared:i64=0,
+}
+up fn Library.new() -> Library {
+    return Library {selections:vec.Vec.new[Selection](&mem.heap),mask:vec.Vec.new[u8](&mem.heap),
+        stack:vec.Vec.new[i32](&mem.heap),matched:vec.Vec.new[i32](&mem.heap),palette:palette.Palette.new(),finishes:vec.Vec.new[i32](&mem.heap),
+        keys:vec.Vec.new[material.LayerId](&mem.heap),index:map.StrMap.new[i32](&mem.heap,16),runs:vec.Vec.new[Run](&mem.heap),subset:vec.Vec.new[u64](&mem.heap),sources:vec.Vec.new[Source](&mem.heap),rows:vec.Vec.new[material.Instance](&mem.heap),
+        ids:vec.Vec.new[u64](&mem.heap),slots:vec.Vec.new[i32](&mem.heap),
+        glass_points:vec.Vec.new[v.Vec3](&mem.heap),glass_at:vec.Vec.new[i64](&mem.heap)}
+}
+up fn Library.destroy(l:*Library) {
+    loop j in 0..l.selections.len {l.selections.ptr[j].runs.free()}
+    l.selections.free(); l.mask.free(); l.stack.free(); l.matched.free()
+    l.palette.destroy();l.finishes.free();l.keys.free()
+    l.index.free(); l.runs.free()
+    l.sources.free(); l.subset.free(); l.rows.free(); l.ids.free(); l.slots.free()
+    l.glass_points.free(); l.glass_at.free()
+}
+fn find(l:*Library,asset:u32,part:i32) -> i32 {
+    let key=[asset,part as u32]
+    let p=&key[0] as *u8
+    let value=l.index.get(p[0..8])
+    if value==null {return -1}
+    return value
+}
+up fn Library.add(l:*Library,asset:u32,part:i32,cpu:*geometry.Mesh,base:material.Surface) -> bool {
+    if find(l,asset,part)>=0 || !cpu.valid() || base.maps!=0 { return false }
+    let key=[asset,part as u32]
+    let p=&key[0] as *u8
+    _=l.index.insert(p[0..8],l.sources.len as i32)
+    l.sources.push(Source {asset:asset,part:part,cpu:cpu,base:base})
+    return true
+}
+// Opt in before first publication. Validate the final surface on each
+// draw as overrides can still make individual instances ineligible.
+up fn Library.occluder(l:*Library,asset:u32,part:i32) -> bool {
+    let i=find(l,asset,part)
+    if i<0 || i as i64<l.loaded {return false}
+    let src=&l.sources.ptr[i]
+    if src.dynamic!=0 || src.chain!=null || (src.base.flags&material.FLEX)!=0 {return false}
+    src.blocker=true
+    return true
+}
+// Bind a topology-stable animation slot. Rebind after device recreation.
+// CPU clients provide their own deformed copy through the borrowed mesh.
+up fn Library.animate(l:*Library,r:*render.Renderer,asset:u32,part:i32,id:i64) -> bool {
+    let index=find(l,asset,part)
+    let g=r.gpu
+    if g==null || index<0 || id<0 || id>=g.meshes.len {return false}
+    let src=&l.sources.ptr[index];let mesh=&g.meshes.ptr[id]
+    if src.blocker || src.chain!=null || mesh.skin_id<0 || mesh.index_count as i64!=src.cpu.indices.len ||
+        mesh.index_offset!=src.cpu.vertices.len as u64*sizeof(geometry.Vertex) as u64 {return false}
+    src.dynamic=g.device_key;src.resident=id;src.generation=mesh.generation
+    l.owner=0;l.generation+=1
+    return true
+}
+up fn Library.set_finish(l:*Library,asset:u32,part:i32,id:u64) -> bool {
+    let slot=find(l,asset,part)
+    let index=l.palette.find(id)
+    if slot<0 || (id!=0 && (index<0 || l.sources.ptr[slot].chain!=null)) {return false}
+    l.sources.ptr[slot].finish=index
+    l.owner=0
+    return true
+}
+up fn Library.set_layers(l:*Library,asset:u32,part:i32,mask:u64) -> bool {
+    let index=find(l,asset,part)
+    if index<0 {return false}
+    l.sources.ptr[index].layers=mask
+    l.generation+=1
+    return true
+}
+// Static, scalar groups only. The caller keeps the chain alive and
+// supplies the union bounds to the retained world. The coarsest level
+// is always uploadable from CPU storage on a new device.
+up fn Library.watch(l:*Library,plan:*residency.Plan,id:u64,asset:u32,part:i32,chain:*lod.LodChain,
+        surface:material.Surface) -> i64 {
+    let n=chain.levels.len
+    if n<2 || n>16 || surface.flags!=0 || surface.maps!=0 || surface.geometry_opacity<surface.alpha_cutoff ||
+        find(l,asset,part)>=0 {return -1}
+    var item=residency.Item {geometry:l.sources.len,id:id,size:1,tail:n-1,level:n-1,bytes:[0;16]}
+    loop i in 0..n {
+        let mesh=&chain.levels.ptr[i].mesh
+        if !mesh.valid() || mesh.vertices.len>4000000 || mesh.indices.len>12000000 {return -1}
+        item.bytes[i]=((mesh.vertices.len*sizeof(geometry.Vertex)+mesh.indices.len*4+15)/16)*16
+    }
+    let index=plan.add(item)
+    if index<0 {return -1}
+    if !l.add(asset,part,&chain.levels.ptr[n-1].mesh,surface) {plan.items.len-=1;return -1}
+    let src=&l.sources.ptr[item.geometry]
+    src.chain=chain;src.level=n-1
+    return index
+}
+fn Library.bind(l:*Library,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    let device=if g==null {0 as u64} else {g.device_key}
+    if l.device!=device {
+        l.device=device; l.loaded=0; l.owner=0; l.mesh_revision=0
+        loop i in 0..l.sources.len {
+            let src=&l.sources.ptr[i];let chain=src.chain
+            if chain!=null {
+                src.level=if device==0 {0} else {chain.levels.len-1}
+                src.cpu=&chain.levels.ptr[src.level].mesh
+            }
+        }
+    }
+    if g==null { return true }
+    // Replacing an unrelated slot should not trigger mesh uploads. Inspect
+    // generations only after a device-side replacement, never on idle frames.
+    if g.mesh_revision!=l.mesh_revision {
+        loop j in 0..l.loaded {
+            let src=&l.sources.ptr[j]
+            if g.meshes.ptr[src.resident].generation!=src.generation {
+                if g.upload_depth!=0 {return false}
+                let id=g.upload(src.cpu)
+                if id==null {return false}
+                src.resident=id;src.generation=g.meshes.ptr[id].generation
+                if src.blocker && !g.occluder(id,true) {return false}
+            }
+        }
+        l.mesh_revision=g.mesh_revision
+    }
+    if l.loaded==l.sources.len { return true }
+    // Upload IDs are provisional until the outermost flush. A library
+    // without a publication callback must retry after the caller closes it.
+    if g.upload_depth!=0 { return false }
+    g.begin_uploads()
+    var complete=true
+    loop j in l.loaded..l.sources.len {
+        let src=&l.sources.ptr[j]
+        if src.dynamic!=0 {
+            if src.dynamic!=device {complete=false;break}
+            continue
+        }
+        let id=g.upload(src.cpu)
+        if id==null { complete=false; break }
+        src.resident=id
+    }
+    if !complete {g.cancel_uploads()}
+    if !g.end_uploads() || !complete { return false }
+    loop j in l.loaded..l.sources.len {
+        let src=&l.sources.ptr[j]
+        src.generation=g.meshes.ptr[src.resident].generation
+        if src.blocker && !g.occluder(src.resident,true) {return false}
+    }
+    l.loaded=l.sources.len
+    return true
+}
+// Geometry and texture tickets compete for the same frame limits.
+// Submit all views after this boundary. Failed copies never change CPU
+// pointers or resident generations, including when a capture is in flight.
+up fn Library.pump(l:*Library,plan:*residency.Plan,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null || g.draws.len!=0 || g.upload_depth!=0 || !l.bind(r) ||
+        !l.palette.synchronize(plan,g) {return false}
+    loop i in 0..plan.items.len {
+        let q=&plan.items.ptr[i]
+        if q.geometry<0 {continue}
+        if q.geometry>=l.sources.len {return false}
+        let src=&l.sources.ptr[q.geometry]
+        let chain=src.chain
+        if chain==null || chain.levels.len!=q.tail+1 {return false}
+        q.level=src.level
+    }
+    loop {
+        let t=plan.next()
+        if t==null {break}
+        let q=&plan.items.ptr[t.index]
+        var accepted=false
+        if q.geometry<0 {
+            if l.palette.queue_read(plan,g,t) {continue}
+            accepted=l.palette.detail(g,t.id,t.level)
+        } else {
+            let src=&l.sources.ptr[q.geometry]
+            let chain=src.chain
+            if chain!=null {
+                let mesh=&chain.levels.ptr[t.level].mesh
+                if g.store_mesh(src.resident,mesh)!=null {
+                    src.cpu=mesh;src.level=t.level
+                    src.generation=g.meshes.ptr[src.resident].generation
+                    accepted=true
+                }
+            }
+        }
+        plan.finish(t,accepted)
+    }
+    return true
+}
+fn row(l:*Library,s:*retained.Scene,j:i64) -> bool {
+    let p=&s.parts.ptr[j]
+    let i=find(l,p.asset,p.part)
+    if i<0 { return false }
+    let src=&l.sources.ptr[i]
+    let finish=l.palette.resolve(p.refs,src.finish)
+    if src.chain!=null && (p.override || finish>=0) {return false}
+    if finish< -1 || (finish>=0 && l.device==0) {return false}
+    if !l.dirty && l.finishes.ptr[j]!=finish {l.dirty=true}
+    l.finishes.ptr[j]=finish
+    if p.override && s.rows.ptr[j].surface.maps!=0 {return false}
+    if !l.dirty && l.slots.ptr[j]!=i {l.dirty=true}
+    l.ids.ptr[j]=p.id; l.slots.ptr[j]=i
+    l.rows.ptr[j]=s.rows.ptr[j]
+    if finish>=0 {
+        let b=&l.palette.entries.ptr[finish].bound
+        if !p.override {l.rows.ptr[j].surface=b.surface}
+        l.rows.ptr[j].surface.maps=b.surface.maps
+    } else if !p.override { l.rows.ptr[j].surface=src.base }
+    if l.last_row+1!=j {l.dirty_ranges+=1}
+    l.last_row=j
+    l.prepared+=1; l.copied+=sizeof(material.Instance) as u64
+    return true
+}
+// Resolves changes once across all views. A skipped update requires full refresh.
+up fn Library.prepare(l:*Library,s:*retained.Scene,r:*render.Renderer) -> bool {
+    l.prepared=0;l.last_row= -2
+    if !l.bind(r) { return false }
+    let g=r.gpu
+    if g!=null && !l.palette.bind(g) {return false}
+    if l.version!=l.palette.version {l.owner=0;l.version=l.palette.version}
+    if l.owner==s.cursor.owner && l.revision==s.cursor.revision && l.tree==s.rebuilds {return true}
+    let n=s.rows.len
+    if l.owner!=s.cursor.owner || l.tree!=s.rebuilds || l.revision!=s.prior_revision || l.rows.len!=n {
+        l.dirty=true
+        l.rows.len=0; l.finishes.len=0;l.finishes.reserve(n);l.finishes.len=n; l.slots.len=0; l.ids.len=0
+        l.rows.reserve(n); l.slots.reserve(n); l.ids.reserve(n)
+        l.rows.len=n; l.slots.len=n; l.ids.len=n
+        loop j in 0..n {if !row(l,s,j) {l.owner=0; return false}}
+    } else {
+        loop k in 0..s.changes.len {if !row(l,s,s.changes.ptr[k] as i64) {l.owner=0; return false}}
+    }
+    l.generation+=1
+    if l.dirty {
+        l.runs.len=0; l.alpha=false
+        var first=0
+        loop first<n {
+            let slot=l.slots.ptr[first]
+            let finish=l.finishes.ptr[first]
+            if finish>=0 && l.palette.entries.ptr[finish].definition.transparent!=null {l.alpha=true}
+            var last=first+1
+            loop last<n && l.slots.ptr[last]==slot && l.finishes.ptr[last]==finish {last+=1}
+            l.runs.push(Run {first:first,last:last,slot:slot,finish:finish})
+            first=last
+        }
+        l.dirty=false; l.walks+=n as u64; l.runs_built+=1
+    }
+    l.tree=s.rebuilds; l.revision=s.cursor.revision; l.owner=s.cursor.owner
+    return true
+}
+fn emit(l:*Library,r:*render.Renderer,run:Run,start:i64,end:i64) -> bool {
+    let src=&l.sources.ptr[run.slot]
+    let g=r.gpu
+    if g==null || run.finish<0 {return r.indexed(src.cpu,src.resident,l.rows.ptr[start..end])}
+    let b=&l.palette.entries.ptr[run.finish]
+    let glass=b.definition.transparent
+    if glass!=null {
+        let mesh=src.cpu
+        let indices=mesh.indices.ptr
+        let vertices=mesh.vertices.ptr
+        let n=mesh.indices.len/3
+        // World-space triangles are kept per row until the rows change; an animated source's CPU
+        // mesh can change in place, so it is transformed every frame.
+        let cached=src.dynamic==0
+        if cached && (l.glass_generation!=l.generation || l.glass_at.len!=l.rows.len) {
+            l.glass_points.len=0
+            l.glass_at.len=0; l.glass_at.reserve(l.rows.len)
+            loop k in 0..l.rows.len {l.glass_at.push(-1)}
+            l.glass_generation=l.generation
+        }
+        loop j in start..end {
+            let row=&l.rows.ptr[j]
+            var at:i64= -1
+            if cached {
+                at=l.glass_at.ptr[j]
+                if at<0 {
+                    at=l.glass_points.len
+                    l.glass_points.reserve(n*3)
+                    loop i in 0..(n*3) {l.glass_points.push(render.world_point(row,vertices[indices[i]].point()))}
+                    l.glass_at.ptr[j]=at
+                }
+            }
+            loop tri in 0..n {
+                let i=tri*3
+                let a=if cached {l.glass_points.ptr[at+i]} else {render.world_point(row,vertices[indices[i]].point())}
+                let c=if cached {l.glass_points.ptr[at+i+1]} else {render.world_point(row,vertices[indices[i+1]].point())}
+                let d=if cached {l.glass_points.ptr[at+i+2]} else {render.world_point(row,vertices[indices[i+2]].point())}
+                let z=r.camera.view(a.add(c).add(d).scale(1.0/3.0)).z
+                if !g.translucent.quad(a,c,d,d,glass.*,z) {return false}
+            }
+        }
+        return true
+    }
+    let key=b.bound.key
+    if key.slot==0 {return g.enqueue(src.resident,l.rows.ptr[start..end])}
+    l.keys.len=0; l.keys.reserve(end-start)
+    loop j in start..end {l.keys.push(key)}
+    return g.enqueue_layers(src.resident,l.rows.ptr[start..end],l.keys.ptr[0..l.keys.len])
+}
+fn select_runs(l:*Library,s:*retained.Scene,r:*render.Renderer,exclude:u64) -> *vec.Vec[Run] {
+    let g=r.gpu
+    let all:u64=18446744073709551615
+    let mask=if g==null {all} else {g.view_layers}
+    let second=if g==null {0 as u64} else {g.view_exclude}
+    let coarse=l.spatial_bounds && g!=null && (g.live.recording || !g.shadows) &&
+        g.camera.right[3]>0.0 && g.camera.vertical[3]<0.0
+    if !coarse && mask==all && exclude==0 && second==0 {return &l.runs}
+    let id=if g==null {0 as u64} else if g.live.recording {all} else {g.active_view}
+    var index=0
+    loop index<l.selections.len && l.selections.ptr[index].view!=id {index+=1}
+    if index==l.selections.len {
+        if index==5 {index=(id%5) as i64;l.selections.ptr[index].valid=false} else {l.selections.push(Selection {view:id,runs:vec.Vec.new[Run](&mem.heap)})}
+    }
+    let c=&l.selections.ptr[index]
+    let pad=if g==null {0 as u32} else if g.live.recording {16 as u32} else if g.width<g.height {g.width} else {g.height}
+    if c.valid && c.generation==l.generation && c.layers==mask && c.second==second && c.exclude==exclude &&
+        c.coarse==coarse && (!coarse || (g!=null && c.pad==pad && same_projection(&c.camera,&g.camera))) {
+        l.hits+=1;return &c.runs
+    }
+    c.valid=true;c.view=id;c.generation=l.generation;c.layers=mask;c.second=second;c.exclude=exclude
+    c.coarse=coarse;c.runs.len=0;c.pad=pad
+    if coarse && g!=null {
+        c.camera=g.camera
+        var cam=r.camera
+        // Expand for jitter and subpixel rasterization. Captures supply
+        // their own offscreen projection, including mirror overscan.
+        let sy= -g.camera.vertical[3] as f64
+        cam.focal=0.5*sy/(1.0001+3.0/pad as f64)
+        cam.near*=0.99
+        var f=spatial.Frustum.from_camera(cam,sy/g.camera.right[3] as f64,0.0)
+        s.tree.read_frustum(&f,&l.stack,&l.matched)
+        l.queries+=1
+        l.mask.len=0;l.mask.reserve(s.parts.len)
+        loop j in 0..s.parts.len {l.mask.push(0)}
+        loop j in 0..l.matched.len {
+            let slot=s.slots.ptr[l.matched.ptr[j]]
+            if slot>=0 {l.mask.ptr[slot]=1}
+        }
+    }
+    loop k in 0..l.runs.len {
+        let run=l.runs.ptr[k]
+        if (l.sources.ptr[run.slot].layers&mask)==0 {continue}
+        if !coarse && exclude==0 && second==0 {c.runs.push(run);continue}
+        var begin=run.first
+        loop j in run.first..run.last {
+            if (coarse && l.mask.ptr[j]==0) || l.ids.ptr[j]==exclude || l.ids.ptr[j]==second {
+                if j>begin {c.runs.push(Run {first:begin,last:j,slot:run.slot,finish:run.finish})}
+                begin=j+1
+            }
+        }
+        if run.last>begin {c.runs.push(Run {first:begin,last:run.last,slot:run.slot,finish:run.finish})}
+        l.walks+=(run.last-run.first) as u64
+    }
+    return &c.runs
+}
+// Submit all potential casters. The device builds separate camera and shadow
+// lists from these bounds. Exclusions remove a reflector from its own capture.
+up fn Library.submit(l:*Library,s:*retained.Scene,r:*render.Renderer,exclude:u64) -> bool {
+    if !l.prepare(s,r) {return false}
+    let g=r.gpu
+    var prefix=0
+    if g!=null {
+        prefix=g.instances.len
+        // Only accept the exact prefix published by the outdoors system.
+        // Sky and ocean can be independently enabled on consecutive frames.
+        if prefix>0 {
+            if !g.outdoors {return false}
+            var expected=0
+            if g.sky_visible {
+                if (g.instances.ptr[0].surface.flags & (material.SKY|material.OCEAN))!=material.SKY {return false}
+                expected=1
+            }
+            if g.water {
+                if expected>=prefix || (g.instances.ptr[expected].surface.flags & (material.SKY|material.OCEAN))!=material.OCEAN {return false}
+                expected+=1
+            }
+            if expected!=prefix {return false}
+        }
+        if s.lights.count>0 {
+            if g.outdoors {
+                // Keep the weather sun at index zero and the weather clock.
+                if s.lights.count>=128 || g.scene.count!=1 {return false}
+                loop j in 0..(s.lights.count as i64) {g.scene.lights[j+1]=s.lights.lights[j]}
+                g.scene.count+=s.lights.count; g.scene.distant+=s.lights.distant
+            } else {
+                let exposure=g.scene.exposure; g.scene=s.lights; g.scene.exposure=exposure
+            }
+        }
+    }
+    let all:u64=18446744073709551615
+    let selected=select_runs(l,s,r,exclude)
+    let filtered=l.alpha || prefix!=0 || selected!=&l.runs
+    l.subset.len=0
+    if g!=null && prefix>0 {
+        if g.sky_visible {l.subset.push(all)}
+        if g.water {l.subset.push(all-1)}
+    }
+    loop k in 0..selected.len {
+        let run=selected.ptr[k]
+        if filtered && g!=null && g.taa && (run.finish<0 || l.palette.entries.ptr[run.finish].definition.transparent==null) {
+            let n=run.last-run.first
+            l.subset.reserve(n)
+            mem.copy_bytes(&l.subset.ptr[l.subset.len] as *u8,&l.ids.ptr[run.first] as *u8,n*8)
+            l.subset.len+=n
+        }
+        if !emit(l,r,run,run.first,run.last) {return false}
+    }
+    if g==null || !g.taa {return true}
+    if !filtered {return g.track(l.ids.ptr[0..l.ids.len])}
+    if l.subset.len==0 {return true}
+    return g.track(l.subset.ptr[0..l.subset.len])
+}

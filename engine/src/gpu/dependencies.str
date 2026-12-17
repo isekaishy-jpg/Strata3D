@@ -1,0 +1,173 @@
+//! Single-queue resource versions. A pass has one typed output version and
+//! any number of input views. Handles are dense indices, independent of pass
+//! names, recipe flags and physical allocation slots. Split a write into
+//! separate versions for independently scheduled mips, slices and byte spans.
+use std.mem
+use std.vec
+
+up let BUFFER=1
+up let IMAGE=2
+up let SAMPLE=1
+up let STORAGE=2
+up let ATTACHMENT=3
+up let INDIRECT=4
+up let TRANSFER=5
+up let PRESENT=6
+up let VERTEX=7
+up let LINEAR=1
+up let REVERSED=2
+up let FORWARD=3
+up type Range={
+    kind:i64=IMAGE, allocation:i64= -1, // -1 is unique
+    offset:u64=0, bytes:u64=0,
+    width:u32=1,height:u32=1,depth:u32=1,format:i32=0,samples:u32=1,
+    mip:u32=0,layer:u32=0,layers:u32=1,convention:i64=0,
+}
+up type Node={
+    label:str,view:u64=0,output:Range=Range {},write:i64=ATTACHMENT,finish:i64=SAMPLE,
+    imported:bool=false,valid:bool=true,shared:bool=false,
+    state:i64=0,first:i64= -1,last:i64= -1,head:i64= -1,live:bool=false,
+}
+up type Read={source:i64,access:i64,prior:i64= -1,next:i64= -1}
+up type Graph={
+    nodes:vec.Vec[Node],reads:vec.Vec[Read],order:vec.Vec[i64],
+    builds:u64=0,valid:bool=false,
+}
+up fn Graph.new(a:mem.Allocator) -> Graph {
+    return Graph {nodes:vec.Vec.new[Node](a),reads:vec.Vec.new[Read](a),order:vec.Vec.new[i64](a)}
+}
+up fn Graph.destroy(g:*Graph) {g.nodes.free();g.reads.free();g.order.free()}
+up fn Graph.reset(g:*Graph) {g.valid=false;g.nodes.len=0;g.reads.len=0;g.order.len=0}
+up fn Graph.add(g:*Graph,n:Node) -> i64 {
+    var entry=n;entry.head= -1;g.valid=false
+    g.nodes.push(entry)
+    return g.nodes.len-1
+}
+up fn Graph.read(g:*Graph,dst:i64,src:i64,access:i64) -> bool {
+    g.valid=false
+    if src<0 || dst<0 || dst==src || src>=g.nodes.len || dst>=g.nodes.len {return false}
+    let d=&g.nodes.ptr[dst]
+    let s=&g.nodes.ptr[src]
+    if d.imported || (d.view!=s.view && !s.shared) || access<SAMPLE || (access>TRANSFER && access!=VERTEX) ||
+        access==ATTACHMENT || ((access==INDIRECT || access==VERTEX) && s.output.kind!=BUFFER) {return false}
+    g.reads.push(Read {source:src,access:access,next:d.head})
+    d.head=g.reads.len-1
+    return true
+}
+fn valid(n:*Node) -> bool {
+    let r=&n.output
+    if !n.valid || n.write<SAMPLE || n.write>TRANSFER || n.finish<SAMPLE || n.finish>PRESENT ||
+        (!n.imported && (n.write==SAMPLE || n.write==INDIRECT)) {return false}
+    if r.kind==BUFFER {
+        let max:u64=18446744073709551615
+        return r.bytes>0 && r.offset<=max-r.bytes && n.write!=ATTACHMENT &&
+            n.finish!=PRESENT && r.samples==1 && r.convention==0
+    }
+    return r.kind==IMAGE && r.width>0 && r.height>0 && r.depth>0 && r.layers>0 &&
+        r.layer<=4294967295-r.layers && r.samples>0 && r.samples<=64 && (r.samples&(r.samples-1))==0 &&
+        (r.samples==1 || (r.depth==1 && r.mip==0)) && (r.depth==1 || (r.layers==1 && r.layer==0)) &&
+        r.convention>=0 && r.convention<=FORWARD && n.finish!=INDIRECT && n.write!=INDIRECT
+}
+fn overlaps(a:*Range,b:*Range) -> bool {
+    if a.allocation<0 || a.allocation!=b.allocation {return false}
+    if a.kind!=b.kind {return true}
+    if a.kind==BUFFER {return a.offset<b.offset+b.bytes && b.offset<a.offset+a.bytes}
+    return a.mip==b.mip && a.layer<b.layer+b.layers && b.layer<a.layer+a.layers
+}
+// Backward closure and stable topological order. An imported resource is
+// live from entry. A physical alias is legal only after the final reader.
+up fn Graph.compile(g:*Graph,root:i64) -> bool {
+    g.valid=false;g.order.len=0
+    if root<0 || root>=g.nodes.len || g.nodes.ptr[root].imported {return false}
+    loop i in 0..g.nodes.len {
+        let n=&g.nodes.ptr[i]
+        n.live=false;n.first= -1;n.last= -1;n.state=n.finish
+    }
+    g.nodes.ptr[root].live=true
+    g.order.push(root)
+    var pos=0
+    loop pos<g.order.len {
+        let n=&g.nodes.ptr[g.order.ptr[pos]]
+        if !valid(n) {g.order.len=0;return false}
+        var edge=n.head
+        loop edge>=0 {
+            let e=&g.reads.ptr[edge]
+            let src=&g.nodes.ptr[e.source]
+            if !src.live {src.live=true;g.order.push(e.source)}
+            edge=e.next
+        }
+        pos+=1
+    }
+    let required=g.order.len
+    g.order.len=0
+    loop g.order.len<required {
+        let before=g.order.len
+        loop i in 0..g.nodes.len {
+            let n=&g.nodes.ptr[i]
+            if !n.live || n.first>=0 {continue}
+            var edge=n.head
+            loop edge>=0 {
+                let e=&g.reads.ptr[edge]
+                if g.nodes.ptr[e.source].first<0 {break}
+                edge=e.next
+            }
+            if edge>=0 {continue}
+            n.first=g.order.len;n.last=n.first
+            edge=n.head
+            loop edge>=0 {
+                let e=&g.reads.ptr[edge]
+                let source=&g.nodes.ptr[e.source]
+                source.last=n.first
+                e.prior=source.state;source.state=e.access
+                edge=e.next
+            }
+            g.order.push(i)
+        }
+        if before==g.order.len {g.order.len=0;return false}
+    }
+    loop i in 0..g.order.len {
+        let a=&g.nodes.ptr[g.order.ptr[i]]
+        if a.output.allocation<0 {continue}
+        loop j in 0..i {
+            let b=&g.nodes.ptr[g.order.ptr[j]]
+            if (a.imported || b.last>=i) && overlaps(&a.output,&b.output) {g.order.len=0;return false}
+        }
+    }
+    g.valid=true;g.builds+=1
+    return true
+}
+test "unbounded repeated pass instances preserve per-view imports and last readers" {
+    var g=Graph.new(&mem.heap);defer g.destroy()
+    let input=g.add(Node {label:"history",view:1,imported:true,write:SAMPLE,output:Range {depth:16}})
+    var prior=input
+    loop i in 0..97 {
+        let pass=g.add(Node {label:"blur",view:1,output:Range {allocation:i%2,depth:16},write:STORAGE})
+        assert(g.read(pass,prior,SAMPLE))
+        prior=pass
+    }
+    assert(g.compile(prior) && g.order.len==98 && g.nodes.ptr[32].last==33)
+    g.nodes.ptr[input].valid=false
+    assert(!g.compile(prior) && g.order.len==0)
+    g.nodes.ptr[input].valid=true
+    let second=g.add(Node {label:"blur",view:2})
+    assert(!g.read(second,input,SAMPLE) && !g.read(prior,prior,SAMPLE))
+    assert(g.read(prior,1,SAMPLE) && !g.compile(prior))
+}
+test "typed ranges reject alias feedback, cycles and impossible dimensions" {
+    var g=Graph.new(&mem.heap);defer g.destroy()
+    let a=g.add(Node {label:"commands",write:STORAGE,output:Range {kind:BUFFER,allocation:7,bytes:64}})
+    let b=g.add(Node {label:"commands",write:STORAGE,output:Range {kind:BUFFER,allocation:7,offset:64,bytes:64}})
+    assert(g.read(b,a,INDIRECT) && g.compile(b))
+    g.nodes.ptr[b].output.offset=63
+    assert(!g.compile(b))
+    g.nodes.ptr[b].output.offset=64
+    assert(g.read(a,b,STORAGE) && !g.compile(b))
+    g.reset()
+    let x=g.add(Node {label:"depth",output:Range {allocation:2,convention:REVERSED}})
+    let y=g.add(Node {label:"depth",output:Range {allocation:2,mip:1}})
+    assert(!g.read(y,x,INDIRECT) && g.read(y,x,SAMPLE) && g.compile(y))
+    g.nodes.ptr[y].output.samples=4
+    assert(!g.compile(y))
+    g.nodes.ptr[y].output=Range {allocation:2}
+    assert(!g.compile(y))
+}

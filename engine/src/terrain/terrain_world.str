@@ -754,7 +754,7 @@ up fn build_chunk(alloc: mem.Allocator, r: *tg.TerrainRecipe, cx: i32, cz: i32, 
 // ===========================================================================
 
 /// Returns a restrained coastal OpenPBR `material.Surface` for material slot `mat`.
-up fn terrain_surface(mat: i32) -> material.Surface {
+fn terrain_base(mat: i32) -> material.Surface {
     if mat == tg.MAT_CLIFF {
         return material.Surface { base_color: [0.34, 0.36, 0.37], specular_roughness: 0.86 }
     }
@@ -778,6 +778,12 @@ up fn terrain_surface(mat: i32) -> material.Surface {
     }
     // MAT_GRASS (coastal muted olive-green)
     return material.Surface { base_color: [0.26, 0.36, 0.21], specular_roughness: 0.85 }
+}
+
+up fn terrain_surface(mat:i32) -> material.Surface {
+    var s=terrain_base(mat)
+    if mat!=tg.MAT_RUST_STEEL {s.flags=s.flags|material.RELIEF}
+    return s
 }
 
 up type ScatterKind: u8 =

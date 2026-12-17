@@ -1,0 +1,583 @@
+//! Compile a dependency closure for the single graphics queue. Each bit
+//! represents the output of one pass. Render-pass dependencies implement
+//! attachment transitions and explicit barriers cover storage writes.
+use std.fmt
+use kit.strata3d.core.reflections as refs
+use std.mem
+use kit.strata3d.core.lighting as lights
+use kit.strata3d.gpu.dependencies as dep
+up let CLUSTERS:u32=1
+up let ATLAS:u32=2
+up let MOTION:u32=4
+up let DEPTH:u32=8
+up let RADIANCE:u32=16
+up let HALF:u32=32
+up let QUARTER:u32=64
+up let HORIZON:u32=128
+up let FORWARD:u32=256
+up let TEMPORAL:u32=512
+up let DISPLAY:u32=1024
+up let HYBRID:u32=2048
+up let DENOISE:u32=4096
+up let ALPHA:u32=8192
+up let OIT:u32=16384
+up let METER:u32=32768
+up let BLOOM:u32=131072
+up let LENS:u32=262144
+up let GRADE:u32=524288
+// A consumer key. Trace reuses the linear radiance hierarchy without GTAO.
+up let TRACE:u32=1048576
+up let INJECT:u32=2097152
+up let INTEGRATE:u32=4194304
+up let CLOUD:u32=8388608
+// Post-process edge anti-aliasing: the display-referred image before the HUD is drawn.
+up let EDGE:u32=16777216
+// Outputs are unique single-writer resources. A node is live only when
+// requested by a consumer, starting from DISPLAY. Order breaks ties.
+up type Node = { output:u32=0, inputs:u32=0, last:i64=0, scratch:i64= -1 }
+// Compact compatibility projection, one bit per feature. Repeated pass
+// instances and imports live in Execution, outside this capability mask.
+up type Schedule = { nodes:[32]Node=[Node {};32], len:i64=0, depth_slots:i64=0 }
+up fn Schedule.add(s:*Schedule,output:u32,inputs:u32,depth:bool) {
+    assert(s.len<32 && output!=0 && (output & (output-1))==0)
+    s.nodes[s.len]=Node {output:output,inputs:inputs,scratch:if depth {0} else { -1 }}
+    s.len+=1
+}
+// A missing producer or cycle must not leave a partially usable plan.
+up fn Schedule.resolve(src:*Schedule,root:u32,out:*Schedule) -> bool {
+    var needed=root
+    var declared:u32=0
+    loop i in 0..src.len {
+        let n=src.nodes[i]
+        if (n.output & (n.inputs | declared))!=0 {return false}
+        declared=declared | n.output
+    }
+    var prev:u32=0
+    loop needed!=prev {
+        prev=needed
+        loop i in 0..src.len {
+            let n=&src.nodes[i]
+            if (needed & n.output)!=0 { needed=needed | n.inputs }
+        }
+    }
+    var result=Schedule {}
+    var built:u32=0
+    loop built!=needed {
+        let before=built
+        loop i in 0..src.len {
+            let n=src.nodes[i]
+            if (n.output & needed)==0 || (n.output & built)!=0 || (n.inputs & built)!=n.inputs { continue }
+            loop j in 0..result.len {
+                if (n.inputs & result.nodes[j].output)!=0 { result.nodes[j].last=result.len }
+            }
+            // Depth attachments in these passes are clear/discard. Their
+            // lifetimes cover only the producing pass, even if color survives.
+            if n.scratch>=0 { result.depth_slots=1 }
+            result.nodes[result.len]=n
+            result.nodes[result.len].last=result.len
+            result.len+=1; built=built | n.output
+        }
+        if before==built { return false }
+    }
+    out.*=result
+    return true
+}
+
+// Inputs are the result of visibility, capability negotiation and the
+// selected options. Experimental routes remain separate from preferences.
+up type View = {
+    // hybrid_trace: the hybrid frame can draw SSR itself (F3: material and reflection passes).
+    capture:bool=false,trace:bool=false,hybrid_trace:bool=false,contact:bool=false,visible:bool, clustered:bool, shadows:bool, taa:bool, indirect:bool, gi:bool, water:bool, sky:bool,
+    coast:bool, diagnostic:bool, hybrid:bool, half:bool, denoise:bool, compute:bool, samples:u32, split:bool=false, alpha:bool=false, weighted:bool=false, post:u32=0,
+}
+// External shader reads are separate from same-frame node inputs.
+// History slots refer to the previous submission for this view.
+up let SCENE_INPUT:u32=1
+up let PRIOR_COLOR:u32=2
+up let PRIOR_DEPTH:u32=4
+up let PRIOR_GI:u32=8
+up let PRIOR_METER:u32=16
+up let PROBE_INPUT:u32=32
+up let PLANAR_INPUT:u32=64
+up let CLIMATE_INPUT:u32=128
+up let SPRITE_INPUT:u32=256
+up let LUT_INPUT:u32=512
+up let FIELD_INPUT:u32=1024
+up let PRIOR_MEDIA:u32=2048
+up type Resource = {
+    imports:u32=0,
+    width:u32=0, height:u32=0, format:i32=0, samples:u32=1, colors:i64=1,
+    write:str="", finish:str="", owner:str="", history:bool=false,
+}
+up type Plan = {
+    media_rows:u64=0,cloud_rows:u64=0,field_bytes:u64=0,
+    commands:u32=0,blocks:u32=0,paged:bool=false,atlas_w:u32=2048,atlas_h:u32=1024,probe_bytes:u64=32864,plane_bytes:u64=131136,proof:bool=false,skin_bytes:u64=0,
+    imports:u32=0,
+    resources:[32]Resource=[Resource {};32], exclusion:str="", compute:bool=false, environment_pass:bool=false,
+    flat_world:u32=0, signs:i64=0, canvas:u32=0, overlay:bool=false,
+    prior_valid:bool=false, output_width:u32=0, output_height:u32=0,
+
+    key:u32=0, builds:i64=0, live:u32=0,
+    order:Schedule=Schedule {}, stage:[3]i64=[0;3], divisor:[3]u32=[2,4,1],
+    filter:bool=false,
+
+    // Three dependent screen passes share a single transient depth attachment.
+    screens:i64=0,
+}
+up fn Plan.has(p:*Plan,output:u32) -> bool { return (p.live & output)!=0 }
+
+fn Plan.build(p:*Plan,mesh:bool,clusters:bool,shadows:bool,temporal:bool,ao:bool,gi:bool,water:bool,hybrid:bool,half:bool,denoise:bool,alpha:bool,weighted:bool,post:u32) {
+    var lighting:u32=0
+    if mesh && clusters { lighting=lighting|CLUSTERS }
+    if mesh && shadows { lighting=lighting|ATLAS }
+    let temporal_pass=mesh && temporal
+    var source:u32=0
+    if mesh && ao { source=DEPTH }
+    if mesh && (water || (gi && ao)) { source=RADIANCE }
+    if mesh && hybrid && !water { source=HYBRID }
+    let trace=mesh && (post&TRACE)!=0
+    var key=DISPLAY | lighting | source | (if trace {TRACE} else {0 as u32})
+    if mesh && ao { key=key | HORIZON }
+    if temporal_pass { key=key | TEMPORAL }
+    let filter=mesh && temporal && ao && denoise
+    if filter { key=key | DENOISE }
+    if mesh && ao && half { key=key | 65536 }
+    if alpha {key=key|ALPHA; if mesh {key=key|MOTION}; if weighted {key=key|OIT}}
+    let fx=post & (METER|BLOOM|GRADE|EDGE|(if mesh {LENS} else {0 as u32}))
+    key=key|fx
+    if (fx&LENS)!=0 {key=key|MOTION}
+    let medium=post&(INTEGRATE|CLOUD)
+    key=key|medium
+    if key==p.key { return }
+    p.key=key; p.builds+=1
+    var src=Schedule {}
+    src.add(CLUSTERS,0,false)
+    src.add(ATLAS,0,false)
+    src.add(INJECT,lighting&ATLAS,false)
+    src.add(INTEGRATE,INJECT,false)
+    src.add(CLOUD,0,false)
+    src.add(MOTION,0,true)
+    if source!=0 { src.add(source,if source==DEPTH {0 as u32} else {lighting},true) }
+    src.add(HALF,source,true)
+    src.add(QUARTER,HALF,true)
+    src.add(HORIZON,source | HALF | QUARTER,true)
+    src.add(DENOISE,HORIZON | MOTION,true)
+    var inputs=lighting | source | medium
+    if trace {inputs=inputs|HALF|QUARTER}
+    if mesh && ao { inputs=inputs | (if filter {DENOISE} else {HORIZON}) }
+    src.add(FORWARD,inputs,false)
+    src.add(TEMPORAL,FORWARD | MOTION,true)
+    let scene=if temporal_pass {TEMPORAL} else {FORWARD}
+    let depth=if mesh {MOTION} else {0 as u32}
+    if alpha && weighted {src.add(OIT,depth|medium,true)}
+    if alpha {src.add(ALPHA,scene | medium | (if weighted {OIT} else {depth}),true)}
+    var final=if alpha {ALPHA} else {scene}
+    if (fx&LENS)!=0 {src.add(LENS,final|MOTION,true); final=LENS}
+    if (fx&METER)!=0 {src.add(METER,final,true)}
+    if (fx&BLOOM)!=0 {src.add(BLOOM,final,true)}
+    if (fx&EDGE)!=0 {src.add(EDGE,final|(fx&(METER|BLOOM)),false)}
+    src.add(DISPLAY,final|(fx&(METER|BLOOM|EDGE)),false)
+    assert(src.resolve(DISPLAY,&p.order))
+    p.live=0; p.screens=0; p.filter=filter
+    p.divisor[2]=if half {2 as u32} else {1 as u32}
+    loop i in 0..p.order.len {
+        let out=p.order.nodes[i].output
+        p.live=p.live | out
+        if (out & (HALF | QUARTER | HORIZON))!=0 {
+            p.stage[p.screens]=if out==HALF {0} else if out==QUARTER {1} else {2}
+            p.screens+=1
+        }
+    }
+}
+
+up fn Plan.view(p:*Plan,v:View) {
+    // Reflection targets have their own extent and one forward pass.
+    // Never use primary-view MRTs, depth history or the split sky here.
+    if v.capture {
+        p.exclusion="capture"
+        p.build(v.visible,false,false,false,false,false,false,false,false,false,false,false,0)
+        p.compute=false;p.environment_pass=false
+        return
+    }
+    p.exclusion=if !v.visible {"no visible meshes"} else if v.trace && !v.hybrid_trace {"SSR needs prior radiance"} else if v.contact {"contact depth"} else if !v.hybrid {"disabled"} else if v.samples!=1 {"MSAA"}
+        else if v.diagnostic {"diagnostic"} else if v.coast {"coast"} else if v.sky && !v.split {"sky"}
+        else if v.water && !v.split {"water"} else if !v.indirect && !v.water && !v.sky {"direct only"} else {""}
+    p.build(v.visible,v.clustered,v.shadows,v.taa,v.indirect,v.gi,(v.water || v.trace || v.contact) && p.exclusion.len!=0,
+        p.exclusion.len==0,v.half,v.denoise,v.alpha,v.weighted,v.post|(if v.trace {TRACE} else {0 as u32}))
+    p.compute=v.compute && p.has(HORIZON)
+    p.environment_pass=(v.water || v.sky) && p.has(HYBRID)
+}
+
+up fn Plan.configure(p:*Plan,mesh:bool,clusters:bool,shadows:bool,temporal:bool,ao:bool,gi:bool,water:bool,hybrid:bool,half:bool,denoise:bool) {
+    // This entry point has no split-environment targets. Apply the same
+    // eligibility rules as an equivalent view, including AO-only work.
+    p.view(View {visible:mesh,clustered:clusters,shadows:shadows,taa:temporal,indirect:ao,gi:gi,
+        water:water,sky:false,coast:false,diagnostic:false,hybrid:hybrid,half:half,denoise:denoise,
+        compute:false,samples:1})
+}
+
+// Logical attachments and transition endpoints. All execute on the
+// graphics queue. The render passes supply transitions between endpoints.
+up fn Plan.describe(p:*Plan,w:u32,h:u32,ow:u32,oh:u32,samples:u32,hdr:i32,shadow:i32,output:i32,window:bool) {
+    p.output_width=ow; p.output_height=oh
+    var produced:u32=0
+    loop i in 0..p.order.len {
+        let n=p.order.nodes[i]
+        assert((n.inputs&produced)==n.inputs && n.last>=i && (produced&n.output)==0)
+        assert(n.scratch<0 || (n.scratch==0 && p.order.depth_slots==1))
+        produced=produced|n.output
+        let b=n.output
+        let div=if b==HALF {2 as u32} else if b==QUARTER {4 as u32} else if b==HORIZON || b==DENOISE {p.divisor[2]} else {1 as u32}
+        var r=Resource {width:(w+div-1)/div,height:(h+div-1)/div,format:hdr,write:"color",finish:"sample",owner:"lighting"}
+        if b==CLUSTERS { r=Resource {write:"storage",finish:"shader",owner:"grid",colors:0} }
+        if b==INJECT || b==INTEGRATE || b==CLOUD {
+            r=Resource {write:"storage",finish:"shader",owner:"medium",colors:0,history:b==INJECT}
+            if b==INJECT || b==CLOUD {r.imports=SCENE_INPUT|(p.imports&CLIMATE_INPUT)}
+            if b==INJECT {r.imports=r.imports|(p.imports&PRIOR_MEDIA)}
+        }
+        if b==ATLAS { r.width=p.atlas_w; r.height=p.atlas_h; r.format=shadow; r.owner="atlas" }
+        if b==HYBRID { r.colors=4 }
+        if b==HORIZON && p.compute { r.write="storage" }
+        if b==MOTION || b==TEMPORAL || b==DENOISE { r.history=true; r.owner="ping-pong" }
+        if b==LENS {r.owner="lens"}
+        if b==METER {r.width=1; r.height=1; r.history=true; r.owner="exposure"}
+        if b==BLOOM {r.width=(w+1)/2; r.height=(h+1)/2; r.colors=5; r.owner="bloom pyramid"}
+        if b==OIT {r.colors=2; r.owner="transparent"}
+        if b==ALPHA {r.owner="transparent"}
+        if b==FORWARD { r.samples=samples; r.owner="scene" }
+        if b==DISPLAY {
+            r.width=ow; r.height=oh; r.format=output; r.owner=if window {"swapchain"} else {"readback"}
+            r.finish=if window {"present"} else {"transfer"}
+        }
+        if (b & (ATLAS|CLUSTERS|MOTION|DEPTH|RADIANCE|HYBRID|FORWARD))!=0 { r.imports=SCENE_INPUT }
+        if b==HYBRID || b==FORWARD {r.imports=r.imports|(p.imports&(PROBE_INPUT|PLANAR_INPUT|CLIMATE_INPUT|FIELD_INPUT))}
+        if b==MOTION {r.imports=r.imports|(p.imports&CLIMATE_INPUT)}
+        if b==TEMPORAL {r.imports=p.imports&(PRIOR_COLOR|PRIOR_DEPTH)}
+        if b==DENOISE {r.imports=p.imports&(PRIOR_GI|PRIOR_DEPTH)}
+        if b==METER {r.imports=p.imports&PRIOR_METER}
+        if b==ALPHA || b==OIT {r.imports=p.imports&SPRITE_INPUT}
+        if b==DISPLAY && (p.key&GRADE)!=0 {r.imports=p.imports&LUT_INPUT}
+        p.resources[i]=r
+    }
+    assert(produced==p.live)
+}
+up fn pass_name(b:u32) -> str {
+    if b==INJECT {return "media lighting"}
+    if b==INTEGRATE {return "media integration"}
+    if b==CLOUD {return "clouds"}
+    let names=["clusters","atlas","motion","depth","radiance","half","quarter","horizon","world","temporal","display","hybrid","denoise","alpha","oit","meter","reserved","bloom","lens"]
+    loop i in 0..names.len { if b==(1 as u32)<<i { return names[i] } }
+    return "unknown"
+}
+// Lower negotiated outputs to typed resource versions. Cache the exact
+// signature, including the view and import validity mask. A cold history
+// binds an explicit bootstrap path, never an unavailable prior frame.
+up type Execution={
+    media_rows:u64=0,cloud_rows:u64=0,field_bytes:u64=0,
+    commands:u32=0,blocks:u32=0,paged:bool=false,atlas_w:u32=2048,atlas_h:u32=1024,probe_bytes:u64=32864,plane_bytes:u64=131136,proof:bool=false,skin_bytes:u64=0,
+    read_bytes:u64=0,write_bytes:u64=0,passes:i64=0,
+    dag:dep.Graph,view:u64=0,features:u32=0,imports:u32=0,
+    w:u32=0,h:u32=0,ow:u32=0,oh:u32=0,samples:u32=0,
+    hdr:i32=0,shadow:i32=0,output:i32=0,window:bool=false,compute:bool=false,
+    environment:bool=false,screen_count:i64=0,stages:[3]i64=[0;3],
+}
+up fn Execution.compile(e:*Execution,p:*Plan,view:u64,w:u32,h:u32,ow:u32,oh:u32,
+        samples:u32,hdr:i32,shadow:i32,output:i32,window:bool) -> bool {
+    let d=&e.dag
+    // The packet counts only size the three indirect buffers, each its own allocation, so the
+    // graph is the same for any valid nonzero count: it is rebuilt when packets come or go, not
+    // every time the camera changes how many there are. Invalid counts still fail below.
+    let packets_ok=p.commands==0 || (p.blocks>0 && p.blocks<=65535 && p.commands<=p.blocks)
+    if d.valid && packets_ok && view==e.view && e.features==p.key && e.imports==p.imports &&
+        e.media_rows==p.media_rows && e.cloud_rows==p.cloud_rows && e.field_bytes==p.field_bytes &&
+        e.probe_bytes==p.probe_bytes && e.plane_bytes==p.plane_bytes && e.atlas_w==p.atlas_w && e.atlas_h==p.atlas_h && e.paged==p.paged && e.skin_bytes==p.skin_bytes && (e.commands>0)==(p.commands>0) && e.proof==p.proof &&
+        w==e.w && h==e.h && ow==e.ow && oh==e.oh && samples==e.samples &&
+        hdr==e.hdr && shadow==e.shadow && output==e.output && window==e.window &&
+        p.compute==e.compute && p.environment_pass==e.environment {
+        p.screens=e.screen_count;p.stage=e.stages
+        return true
+    }
+    d.reset()
+    let temporal=p.imports&(PRIOR_COLOR|PRIOR_DEPTH)
+    if temporal!=0 && temporal!=(PRIOR_COLOR|PRIOR_DEPTH) {return false}
+    if (p.imports&PRIOR_GI)!=0 && (p.imports&PRIOR_DEPTH)==0 {return false}
+    p.describe(w,h,ow,oh,samples,hdr,shadow,output,window)
+    var external=[-1 as i64;12]
+    loop k in 0..12 {
+        let bit=(1 as u32)<<k
+        if (p.imports&bit)==0 {continue}
+        let buffer=(bit&(SCENE_INPUT|PROBE_INPUT|PLANAR_INPUT|CLIMATE_INPUT|FIELD_INPUT|PRIOR_MEDIA))!=0
+        let width=if bit==PRIOR_METER {1 as u32} else if bit==PRIOR_GI {(w+p.divisor[2]-1)/p.divisor[2]} else {w}
+        let height=if bit==PRIOR_METER {1 as u32} else if bit==PRIOR_GI {(h+p.divisor[2]-1)/p.divisor[2]} else {h}
+        let bytes=if bit==FIELD_INPUT {p.field_bytes} else if bit==PRIOR_MEDIA {p.media_rows*16} else if bit==CLIMATE_INPUT {refs.CLIMATE} else if bit==PLANAR_INPUT {p.plane_bytes}
+            else if bit==PROBE_INPUT {p.probe_bytes} else {sizeof(lights.Rig) as u64}
+        let range=if buffer {dep.Range {kind:dep.BUFFER,bytes:bytes}} else {
+            dep.Range {width:width,height:height,format:hdr,convention:if bit==PRIOR_DEPTH {dep.LINEAR} else {0}}}
+        external[k]=d.add(dep.Node {label:"external",view:view,imported:true,output:range,write:dep.SAMPLE})
+    }
+    var deformation:i64= -1
+    if p.skin_bytes>0 {
+        deformation=d.add(dep.Node {label:"deformation",view:view,write:dep.STORAGE,
+            output:dep.Range {kind:dep.BUFFER,bytes:p.skin_bytes}})
+        if !d.read(deformation,external[0],dep.STORAGE) {return false}
+    }
+    // Model the individual levels as distinct ranges. Count and prefix
+    // operate in-place on metadata, scatter writes a disjoint remap table.
+    var indirect:i64= -1
+    var hierarchy:u64=0
+    if p.commands>0 {
+        if p.blocks==0 || p.blocks>65535 || p.commands>p.blocks {return false}
+        var input=external[0]
+        if p.proof {
+            if samples!=1 || (w==1 && h==1) {return false}
+            input=d.add(dep.Node {label:"occluders",view:view,output:dep.Range {
+                width:w,height:h,format:hdr,convention:dep.LINEAR}})
+            if !d.read(input,external[0],dep.SAMPLE) {return false}
+            hierarchy=w as u64*h as u64*8
+            var x=w;var y=h
+            loop x>1 || y>1 {
+                x=(x+1)/2;y=(y+1)/2
+                let length=((x as u64*y as u64+3)/4)*16
+                let level=d.add(dep.Node {label:"coverage depth",view:view,write:dep.STORAGE,
+                    output:dep.Range {kind:dep.BUFFER,bytes:length}})
+                if !d.read(level,input,dep.SAMPLE) {return false}
+                input=level;hierarchy+=length
+            }
+        }
+        let labels=["count","prefix","scatter"]
+        loop k in 0..3 {
+            let length=p.blocks as u64*16+p.commands as u64*64
+            indirect=d.add(dep.Node {label:labels[k],view:view,write:dep.STORAGE,
+                output:dep.Range {kind:dep.BUFFER,bytes:length}})
+            if !d.read(indirect,input,dep.SAMPLE) {return false}
+            input=indirect
+        }
+    }
+    var slots=[-1 as i64;32]
+    var final:i64= -1
+    loop i in 0..p.order.len {
+        let n=&p.order.nodes[i]
+        let b=n.output
+        let r=&p.resources[i]
+        let buffer=b==CLUSTERS || b==INJECT || b==INTEGRATE || b==CLOUD
+        let range=if buffer {dep.Range {kind:dep.BUFFER,bytes:if b==CLUSTERS {lights.grid_bytes(w,h,p.paged)}
+            else if b==CLOUD {p.cloud_rows*16} else {p.media_rows*16}}} else {
+            dep.Range {width:r.width,height:r.height,layers:if b==BLOOM {1 as u32} else {r.colors as u32},format:r.format,samples:r.samples,
+                convention:if (b&(MOTION|DEPTH|RADIANCE|HALF|QUARTER))!=0 {dep.LINEAR} else {0}}}
+        let pass=d.add(dep.Node {label:pass_name(b),view:view,output:range,
+            write:if buffer || (b==HORIZON && p.compute) {dep.STORAGE} else {dep.ATTACHMENT},
+            finish:if b==DISPLAY {if window {dep.PRESENT} else {dep.TRANSFER}} else {dep.SAMPLE}})
+        slots[i]=pass
+        if deformation>=0 && (b&(ATLAS|MOTION|DEPTH|RADIANCE|HYBRID|FORWARD))!=0 &&
+            !d.read(pass,deformation,dep.VERTEX) {return false}
+        if indirect>=0 && (b&(MOTION|DEPTH|RADIANCE|HYBRID|FORWARD))!=0 &&
+            !d.read(pass,indirect,dep.INDIRECT) {return false}
+        if b==DISPLAY {final=pass}
+        loop j in 0..i {
+            if (n.inputs&p.order.nodes[j].output)!=0 && !d.read(pass,slots[j],dep.SAMPLE) {return false}
+        }
+        loop k in 0..12 {
+            if (r.imports&((1 as u32)<<k))!=0 && !d.read(pass,external[k],dep.SAMPLE) {return false}
+        }
+        if b==FORWARD && samples>1 {
+            let resolve=d.add(dep.Node {label:"resolve",view:view,output:dep.Range {width:w,height:h,format:hdr}})
+            if !d.read(resolve,pass,dep.TRANSFER) {return false}
+            slots[i]=resolve
+        }
+        if b==BLOOM {
+            // Physical targets 9..13. Each upsample reads both its
+            // predecessor and the matching downsample, never itself.
+            let scale=[2 as u32,4,8,4,2]
+            var levels=[pass;5]
+            loop j in 1..5 {
+                let div=scale[j]
+                levels[j]=d.add(dep.Node {label:if j<3 {"reduce"} else {"upsample"},view:view,
+                    output:dep.Range {width:(w+div-1)/div,height:(h+div-1)/div,format:hdr}})
+                if !d.read(levels[j],levels[j-1],dep.SAMPLE) {return false}
+                if j>=3 && !d.read(levels[j],levels[4-j],dep.SAMPLE) {return false}
+            }
+            slots[i]=levels[4]
+        }
+    }
+    if !d.compile(final) {return false}
+    // Nominal uncompressed attachment footprint. Count a produced plane
+    // once per consuming pass. Exclude external buffers and cache effects.
+    e.write_bytes=hierarchy;e.read_bytes=hierarchy;e.passes=0
+    var costs=[0 as u64;32]
+    loop i in 0..p.order.len {
+        let r=&p.resources[i]
+        let bit=p.order.nodes[i].output
+        let unit=if bit==DISPLAY {4 as u64} else {8 as u64}
+        costs[i]=unit*r.width as u64*r.height as u64*r.colors as u64
+        if bit==BLOOM {
+            let half=unit*r.width as u64*r.height as u64
+            let quarter=unit*((w+3)/4) as u64*((h+3)/4) as u64
+            let eighth=unit*((w+7)/8) as u64*((h+7)/8) as u64
+            costs[i]=half
+            e.write_bytes+=half+2*quarter+eighth
+            e.read_bytes+=2*half+3*quarter+eighth
+        }
+        if bit==FORWARD && samples>1 {e.write_bytes+=costs[i];e.read_bytes+=costs[i]*samples as u64}
+        e.write_bytes+=costs[i]*r.samples as u64
+        loop j in 0..i {
+            if (p.order.nodes[i].inputs&p.order.nodes[j].output)!=0 {e.read_bytes+=costs[j]}
+        }
+    }
+    e.screen_count=0
+    loop k in 0..d.order.len {
+        let id=d.order.ptr[k]
+        if d.nodes.ptr[id].imported {continue}
+        e.passes+=1
+        var index=0
+        loop index<p.order.len && slots[index]!=id {index+=1}
+        if index==p.order.len {continue}
+        let bit=p.order.nodes[index].output
+        if (bit&(HALF|QUARTER|HORIZON))!=0 {
+            e.stages[e.screen_count]=if bit==HALF {0} else if bit==QUARTER {1} else {2}
+            e.screen_count+=1
+        }
+    }
+    p.stage=e.stages;p.screens=e.screen_count
+    e.media_rows=p.media_rows;e.cloud_rows=p.cloud_rows;e.field_bytes=p.field_bytes
+    e.skin_bytes=p.skin_bytes
+    e.probe_bytes=p.probe_bytes;e.plane_bytes=p.plane_bytes;e.atlas_w=p.atlas_w;e.atlas_h=p.atlas_h
+    e.paged=p.paged;e.commands=p.commands;e.blocks=p.blocks;e.proof=p.proof
+    e.view=view;e.features=p.key;e.imports=p.imports;e.w=w;e.h=h;e.ow=ow;e.oh=oh
+    e.samples=samples;e.hdr=hdr;e.shadow=shadow;e.output=output;e.window=window
+    e.compute=p.compute;e.environment=p.environment_pass
+    return true
+}
+
+up fn Plan.dump(p:*Plan) {
+    fmt.println("VIEW plan={} hybridExclusion={} history={} flat={} signs={} canvas={} ui={}",
+        p.live,p.exclusion,p.prior_valid,p.flat_world,p.signs,p.canvas,p.overlay)
+    loop i in 0..p.order.len {
+        let n=p.order.nodes[i]; let r=p.resources[i]
+        if r.imports!=0 {fmt.println("IMPORT pass={} mask={}",i,r.imports)}
+        fmt.println("PASS {} {} inputs={} last={} scratch={} {}x{} fmt={} samples={} colors={} {}->{} owner={}",
+            i,pass_name(n.output),n.inputs,n.last,n.scratch,r.width,r.height,r.format,r.samples,r.colors,r.write,r.finish,r.owner)
+    }
+}
+
+// A radiance-only water frame has no indirect lighting to read.
+up fn Plan.reads_indirect(p:*Plan) -> bool { return p.has(HORIZON) }
+
+test "consumer flags follow producers across water, history and lighting transitions" {
+    var p=Plan {}
+    loop i in 0..128 {
+        let master=(i&1)!=0
+        let gi=(i&2)!=0
+        let ao=(i&4)!=0
+        let sea=(i&8)!=0
+        let taa=(i&16)!=0
+        let filter=(i&32)!=0
+        let hybrid=(i&64)!=0
+        let active=master && (ao || gi)
+        p.configure(true,true,true,taa,active,gi,sea,hybrid,true,filter)
+        assert(p.reads_indirect()==active)
+        assert(p.has(HYBRID)==(active && hybrid && !sea))
+        assert(p.has(RADIANCE)==(sea || (active && gi && !hybrid)))
+        assert(p.has(DEPTH)==(active && !sea && !gi && !hybrid))
+        assert(p.has(DENOISE)==(active && filter && taa))
+        assert(p.has(MOTION)==taa)
+    }
+}
+
+up fn Plan.compile(p:*Plan,mesh:bool,clusters:bool,shadows:bool,temporal:bool,ao:bool,gi:bool,water:bool,hybrid:bool) {
+    p.configure(mesh,clusters,shadows,temporal,ao,gi,water,hybrid,false,false)
+}
+
+test "forward AO needs depth only, independent of TAA and clustered lights" {
+    var p=Plan {}
+    p.compile(true,true,false,false,true,false,false,false)
+    assert(p.has(DEPTH) && !p.has(RADIANCE|HYBRID) && p.screens==3)
+    p.compile(true,true,false,false,true,false,false,false)
+    assert(p.builds==1)
+    p.compile(true,false,true,true,true,true,false,true)
+    assert(p.has(HYBRID) && p.has(MOTION) && p.has(ATLAS) && !p.has(CLUSTERS))
+    p.compile(true,false,false,false,false,false,true,false)
+    assert(p.has(RADIANCE) && p.screens==0 && !p.has(DEPTH|HORIZON))
+    p.compile(false,true,true,true,true,true,true,true)
+    assert(p.live==(FORWARD | DISPLAY))
+}
+
+test "graph prunes unused passes, rejects cycles and shares scratch" {
+    var bad=Schedule {}; var out=Schedule {}
+    bad.add(HALF,QUARTER,true)
+    assert(!bad.resolve(HALF,&out))
+    bad.add(QUARTER,HALF,true)
+    assert(!bad.resolve(QUARTER,&out))
+    var p=Plan {}
+    p.configure(true,true,true,true,true,true,false,true,true,true)
+    assert(p.order.depth_slots==1 && p.has(DENOISE) && p.screens==3 && p.divisor[2]==2)
+    var available:u32=0
+    loop i in 0..p.order.len {
+        let n=p.order.nodes[i]
+        assert((available & n.inputs)==n.inputs && n.last>=i)
+        available=available | n.output
+    }
+    assert(available==p.live)
+}
+
+test "transparent inputs exist independently of temporal accumulation" {
+    var p=Plan {}
+    p.build(true,false,false,false,false,false,false,false,false,false,true,true,0)
+    assert(p.has(ALPHA) && p.has(OIT) && p.has(MOTION) && !p.has(TEMPORAL))
+    p.build(false,false,false,false,false,false,false,false,false,false,true,false,0)
+    assert(p.has(ALPHA) && !p.has(OIT|MOTION))
+    var s=Schedule {}; var result=Schedule {}
+    s.add(ALPHA,ALPHA,true)
+    assert(!s.resolve(ALPHA,&result))
+    s=Schedule {}; s.add(ALPHA,0,true); s.add(ALPHA,0,false)
+    assert(!s.resolve(ALPHA,&result))
+}
+
+test "live view expands bloom intermediates and MSAA before the single sample readers" {
+    var p=Plan {imports:SCENE_INPUT}
+    p.build(true,false,false,true,true,true,false,false,true,true,true,true,GRADE|BLOOM|METER)
+    var e=Execution {dag:dep.Graph.new(&mem.heap)};defer e.dag.destroy()
+    assert(e.compile(&p,7,321,179,642,358,4,97,100,44,true))
+    assert(e.passes==p.order.len+5 && e.screen_count==3)
+    let end=e.dag.order.ptr[e.dag.order.len-1]
+    assert(e.dag.nodes.ptr[end-3].output.width==41 && e.dag.nodes.ptr[end-3].output.height==23)
+    assert(e.dag.nodes.ptr[end-5].last==e.dag.nodes.ptr[end-1].first)
+    assert(e.compile(&p,7,321,179,642,358,4,97,100,44,true) && e.dag.builds==1)
+    p.imports=SCENE_INPUT|PRIOR_DEPTH
+    assert(!e.compile(&p,7,321,179,642,358,4,97,100,44,true))
+}
+
+test "SSR has independent radiance and hierarchy dependencies" {
+    var p=Plan {}
+    var v=View {visible:true,clustered:false,shadows:false,taa:false,indirect:false,gi:false,water:false,
+        sky:false,coast:false,diagnostic:false,hybrid:true,half:true,denoise:true,compute:true,samples:1,trace:true}
+    p.view(v)
+    assert(p.has(RADIANCE) && p.has(HALF) && p.has(QUARTER) && p.screens==2)
+    assert(!p.has(DEPTH|HYBRID|HORIZON|DENOISE) && !p.reads_indirect() && !p.compute)
+    v.trace=false;v.contact=true;p.view(v)
+    assert(p.has(RADIANCE) && p.screens==0)
+    v.trace=true;v.gi=true;v.indirect=true;p.view(v)
+    assert(p.has(RADIANCE) && p.has(HORIZON) && p.screens==3 && p.compute)
+    v.trace=false;v.contact=false;p.view(v)
+    assert(p.has(HYBRID) && !p.has(RADIANCE))
+}
+
+
+test "split environment keeps one opaque shading pass across indirect changes" {
+    var p=Plan {}
+    var v=View {visible:true,clustered:true,shadows:true,taa:true,indirect:false,gi:false,
+        water:true,sky:true,split:true,coast:false,diagnostic:false,hybrid:true,
+        half:true,denoise:true,compute:true,samples:1}
+    loop i in 0..8 {
+        v.indirect=(i&1)!=0; v.gi=(i&2)!=0
+        p.view(v)
+        assert(p.has(HYBRID) && p.environment_pass && !p.has(RADIANCE|DEPTH))
+        assert(p.has(HORIZON)==v.indirect && p.has(DENOISE)==v.indirect)
+        assert(p.screens==(if v.indirect {3} else {0}))
+    }
+    v.capture=true;p.view(v)
+    assert(!p.has(HYBRID|RADIANCE|DEPTH|HORIZON|MOTION) && !p.environment_pass && p.has(FORWARD))
+    v.capture=false;v.samples=4;p.view(v)
+    assert(!p.has(HYBRID) && p.has(RADIANCE))
+    v.samples=1;v.split=false;p.view(v)
+    assert(!p.has(HYBRID) && p.has(RADIANCE))
+}

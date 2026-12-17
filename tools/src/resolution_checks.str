@@ -1,0 +1,38 @@
+use kit.strata3d.gpu.resolution as res
+use kit.strata3d.gpu.timing
+
+test "only completed samples from the matching view change scale" {
+    var c=res.Controller {view:71}
+    var s=timing.FrameStats {view:71,display_w:960,display_h:540,gpu_us:17000}
+    loop i in 0..96 {
+        s.frame=i as u64
+        s.timing=timing.Availability.Pending
+        assert(!c.observe(&s,true))
+        s.timing=timing.Availability.Ready
+        assert(!c.observe(&s,false))
+        s.view=72
+        assert(!c.observe(&s,true))
+        s.view=71
+    }
+    loop i in 0..24 {
+        s.frame=i as u64
+        assert(c.observe(&s,true)==(i==23))
+        assert(!c.observe(&s,true))
+    }
+    assert(c.scale==95)
+    s.display_w=1280
+    loop i in 0..120 {
+        s.frame+=1;s.gpu_us=if i%2==0 {6100} else {10566}
+        s.fence_us=500000;s.simulation_us=400000
+        assert(!c.observe(&s,true))
+    }
+    assert(c.scale==95)
+    s.gpu_us=2400
+    loop i in 0..60 {s.frame+=1;_=c.observe(&s,true)}
+    assert(c.scale==100 && c.changes==2)
+    s.gpu_us=50000
+    loop i in 0..400 {s.frame+=1;_=c.observe(&s,true)}
+    assert(c.scale==50 && c.changes==12)
+    c.policy.minimum=0
+    assert(!c.policy.valid())
+}

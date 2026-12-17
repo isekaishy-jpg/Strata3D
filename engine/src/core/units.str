@@ -1,0 +1,76 @@
+//! Physical light units and exposure.
+//!
+//! The renderer works in one linear scale throughout: a directional light carries illuminance, a
+//! point or spot light carries intensity (falling off with 1/d²), a rectangle and an emissive
+//! surface carry luminance, and shading relates them physically (a white Lambertian surface under
+//! illuminance E has luminance E/π). One calibration fixes that scale to the real world: an
+//! internal value of 1.0 is the luminance a camera at REFERENCE_EV100 maps to full white, so every
+//! photometric quantity converts with the same factor:
+//!
+//!     internal = photometric / REFERENCE_NITS        (lux, cd/m², candela, lumens alike)
+//!
+//! Under this calibration a display exposure of 1.0 is EV100 15 (bright daylight), and the
+//! engine's existing daylight (sun irradiance about 4.2) is about 165 000 lux. A scene authored
+//! far from daylight can still use exposure(ev) directly: it is a multiplier on this same scale.
+use kit.math.linalg as v
+use std.math as m
+
+/// EV100 at which display exposure is 1.0.
+up let REFERENCE_EV100:f64=15.0
+/// Luminance (cd/m²) of an internal value of 1.0: the saturating luminance 1.2·2^EV100
+/// (ISO 2720 calibration with q = 0.65, S = 100) at the reference.
+up let REFERENCE_NITS:f64=39321.6
+
+/// Rec. 709 relative luminance.
+up fn luminance(rgb:v.Vec3) -> f64 {return 0.2126*rgb.x+0.7152*rgb.y+0.0722*rgb.z}
+
+/// `colour` rescaled to unit luminance: the hue of a light, separate from its strength. Black
+/// (or a colour with no luminance) gives white.
+up fn tint(colour:v.Vec3) -> v.Vec3 {
+    let c=v.vec3(m.max_f64(0.0,colour.x),m.max_f64(0.0,colour.y),m.max_f64(0.0,colour.z))
+    let y=luminance(c)
+    if !(y>1e-12) {return v.vec3(1.0,1.0,1.0)}
+    return c.scale(1.0/y)
+}
+
+fn internal(colour:v.Vec3,amount:f64) -> v.Vec3 {
+    return tint(colour).scale(m.max_f64(0.0,amount)/REFERENCE_NITS)
+}
+/// Illuminance in lux: a sun or other distant light (`emitters.sun`, `Rig.directional`).
+up fn lux(colour:v.Vec3,lx:f64) -> v.Vec3 {return internal(colour,lx)}
+/// Luminance in cd/m² (nits): emissive surfaces, rectangle lights, the sky.
+up fn nits(colour:v.Vec3,cd_m2:f64) -> v.Vec3 {return internal(colour,cd_m2)}
+/// Luminous intensity in candela: `Rig.point` and `Rig.spot` directly.
+up fn candela(colour:v.Vec3,cd:f64) -> v.Vec3 {return internal(colour,cd)}
+/// Luminous flux in lumens: the `flux` of `emitters.point`, `spot` and `rectangle`, which spread
+/// it over their solid angle or area.
+up fn lumens(colour:v.Vec3,lm:f64) -> v.Vec3 {return internal(colour,lm)}
+/// A one-channel photometric amount: material `emission_luminance` (cd/m²), weather
+/// `irradiance` (lux), and so on.
+up fn scalar(amount:f64) -> f64 {return m.max_f64(0.0,amount)/REFERENCE_NITS}
+
+/// Display exposure multiplier for a camera at `ev100`.
+up fn exposure(ev100:f64) -> f64 {return m.pow_f64(2.0,REFERENCE_EV100-ev100)}
+/// The EV100 an exposure multiplier corresponds to.
+up fn ev100(multiplier:f64) -> f64 {return REFERENCE_EV100-m.ln(m.max_f64(1e-30,multiplier))/m.ln(2.0)}
+/// EV100 of a camera with aperture N, shutter t seconds and ISO S.
+up fn camera(aperture:f64,shutter:f64,iso:f64) -> f64 {
+    return m.ln(aperture*aperture/shutter*100.0/iso)/m.ln(2.0)
+}
+
+test "one calibration for every photometric unit, and EV100 round trips" {
+    assert(m.abs_f64(REFERENCE_NITS-1.2*m.pow_f64(2.0,REFERENCE_EV100))<1e-9)
+    assert(exposure(15.0)==1.0 && exposure(14.0)==2.0 && exposure(16.0)==0.5)
+    assert(m.abs_f64(ev100(exposure(7.25))-7.25)<1e-12)
+    // Sunny sixteen: f/16, 1/100 s, ISO 100 is about EV100 14.6.
+    assert(m.abs_f64(camera(16.0,0.01,100.0)-14.64)<0.01)
+    let white=v.vec3(1.0,1.0,1.0)
+    let sun=lux(white,100000.0)
+    assert(m.abs_f64(sun.x-100000.0/REFERENCE_NITS)<1e-12 && sun.x==sun.y && sun.y==sun.z)
+    // Hue is separated from strength: luminance equals the photometric amount.
+    let warm=candela(v.vec3(1.0,0.6,0.3),1000.0)
+    assert(m.abs_f64(luminance(warm)*REFERENCE_NITS-1000.0)<1e-9 && warm.x>warm.y && warm.y>warm.z)
+    assert(luminance(tint(v.vec3(0.0,0.0,0.0)))==1.0 && scalar(-3.0)==0.0)
+    // A white Lambertian surface lit by the reference daylight shows E/π.
+    assert(m.abs_f64(luminance(nits(white,REFERENCE_NITS))-1.0)<1e-12)
+}

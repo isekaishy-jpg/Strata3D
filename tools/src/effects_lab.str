@@ -1,0 +1,427 @@
+//! Effects Lab. All simulation runs at 60 Hz. Separate replay and timing.
+use kit.window.run
+use kit.texture.recipe
+use kit.texture.bake
+use kit.strata3d.render.features
+use kit.strata3d.render.settings
+use kit.strata3d.render.capture
+use kit.strata3d.core.texture
+use kit.strata3d.core.colour
+use std.env
+use std.str as strings
+use kit.strata3d.render.render
+use kit.strata3d.render.particles as draw
+use kit.strata3d.render.outdoors
+use kit.strata3d.effects.particles
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.gpu.framegraph as graph
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.openpbr.surface as op
+use kit.math.linalg as v
+use kit.media.png
+use std.fs
+use std.mem
+use std.fmt
+use std.time
+use std.math as m
+
+fn save_renderer_png(r: *render.Renderer, path: str) -> bool {
+    var arena = mem.Arena.pages(16777216); defer arena.destroy()
+    let w = r.color.pixels.width as i64
+    let h = r.color.pixels.height as i64
+    let count = w * h
+    let rgb = mem.alloc_array[u8](&arena, count * 3)
+    let pixels = r.color.pixels.data_of()
+    loop i in 0..count {
+        rgb[3 * i] = (pixels[i] >> 16) as u8
+        rgb[3 * i + 1] = (pixels[i] >> 8) as u8
+        rgb[3 * i + 2] = pixels[i] as u8
+    }
+    let bytes = png.encode_rgb(w, h, rgb[0..(count * 3)], &arena) catch { return false }
+    fs.write_file(path, bytes) catch { return false }
+    return true
+}
+
+fn layers(r:*render.Renderer,reverse:bool,weighted:bool) -> u32 {
+    let g=r.gpu
+    if g==null {return 0}
+    r.begin(render.Camera {},0)
+    g.translucent.weighted=weighted
+    loop i in 0..2 {
+        let a=if reverse {1-i} else {i}
+        let depth=2.0+a as f64
+        let colour=if a==0 {v.vec3(0.84,0.05,0.12)} else {v.vec3(0.03,0.12,0.88)}
+        _=g.translucent.panel(v.vec3(0.0,0.0,depth),v.vec3(1.0,0.0,0.0),v.vec3(0.0,1.0,0.0),
+            alpha.Paint {colour:colour,opacity:0.5},depth)
+    }
+    r.finish()
+    let p=g.output_pixels()
+    if p==null || r.failed_gpu || g.plan.has(graph.OIT)!=weighted {return 0}
+    return p[320+640*180]
+}
+type Reflector = {id:i64,air:*outdoors.System}
+fn Reflector.submit(s:*Reflector,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    if !s.air.apply(r,false) {return false}
+    var ball=[material.Instance {}]
+    ball[0].surface.flags=material.UNLIT
+    ball[0].surface.base_color=[1.8,0.4,0.1]
+    ball[0].y[3]=1.0;ball[0].z[3]=1.2
+    return g.enqueue(s.id,ball[0..1])
+}
+fn atlas(r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    // Four frames of an expanding, fading ring.
+    var pixels=[255 as u8;16384]
+    loop y in 0..64 {loop x in 0..64 {
+        let u=((x%32) as f64-15.5)/16.0;let v0=((y%32) as f64-15.5)/16.0
+        let d=m.sqrt(u*u+v0*v0)-0.23-(x/32+2*(y/32)) as f64*0.15
+        pixels[(y*64+x)*4+3]=(255.0*m.exp(-d*d*70.0)) as u8
+    }}
+    var image=texture.Pixels {width:64,height:64,rgba:pixels[0..16384]}
+    if !g.ui_image(41,&image) {return false}
+    g.sprite_atlas=41
+    // Identity cube as two adjacent blue slices. Exercise trilinear lookup.
+    var lut=[255 as u8;32]
+    loop i in 0..8 {
+        lut[i*4]=((i%2)*255) as u8
+        lut[i*4+1]=((i/4)*255) as u8
+        lut[i*4+2]=(((i/2)%2)*255) as u8
+    }
+    var strip=texture.Pixels {width:4,height:2,rgba:lut[0..32]}
+    return g.ui_image(42,&strip)
+}
+// Read back a fixed display-referred overlay over four different scene
+// exposures. Exercise a different render extent on the final two frames.
+fn hud(r:*render.Renderer,handle:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    g.taa=false; g.indirect=false
+    var item=[material.Instance {}]
+    item[0].surface.flags=material.UNLIT
+    item[0].surface.base_color=[0.6,0.4,0.15]
+    var ref:u32=0;var low:u32=0
+    loop j in 0..4 {
+        if j==2 && !r.resize(480,270) {return false}
+        r.begin(render.Camera {eye:v.vec3(0.0,0.0,-3.0)},0)
+        g.scene.exposure=if j%2==1 {3.0} else {0.25}
+        g.finish=colour.Finish {enabled:j!=0,grade:colour.Grade {bloom:if j>0 {1.0} else {0.0}}}
+        if !g.enqueue(handle,item[0..1]) {return false}
+        r.canvas.begin(r.color.pixels,true,0)
+        r.canvas.background=1
+        r.canvas.fill_rect(8,8,24,24,0x35daca)
+        let dst=g.stream(12)
+        if dst==null {return false}
+        r.canvas.write(dst,false,0); r.canvas.write(dst,true,6)
+        let pixels=r.color.pixels.data_of()
+        if !g.submit_batches(12,6,6,pixels) {return false}
+        let width=r.canvas.width as i64
+        let center=pixels[(r.canvas.height as i64/2)*width+width/2]
+        if j==0 {ref=pixels[width*12+12]}
+        if j%2==0 {low=center} else if low==center {return false}
+        if (ref&0xffffff)==0 {return false}
+        loop y in 8..24 {loop x in 8..24 {if pixels[y*width+x]!=ref {return false}}}
+    }
+    fmt.println("HUD_OK 1024 pixels, colour={}",ref)
+    return true
+}
+up fn main() -> i64 {
+    _=fs.mkdir_all("build/effects")
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let volume=args.len>1 && strings.eq(args.ptr[1],"--media")
+    let native=args.len>1 && strings.eq(args.ptr[1],"--present")
+    let level=if args.len>2 {args.ptr[2]} else {"normal"}
+    let mixed=native && strings.eq(level,"mixed")
+    let high=mixed || strings.eq(level,"high")
+    let off=strings.eq(level,"off")
+    let app=run.App.new(&mem.heap) catch {return 1}
+    defer app.free()
+    var r=render.Renderer {samples:1}; defer r.destroy()
+    if native {
+        let id=app.create_window(run.WindowConfig {title:"Effects Lab",visible:false,width:960,height:540}) catch {return 1}
+        r.hwnd=app.native_handle(id);r.client_width=960;r.client_height=540
+        r.canvas.native=true;r.canvas.width=960;r.canvas.height=540
+        if !r.apply(settings.RenderSettings {profile:true,vsync:false,samples:1,shadows:mixed}) {return 1}
+    }
+    if !r.resize(if native {960} else {640},if native {540} else {360}) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null || !atlas(&r) {return 2}
+    g.profile.enabled=true
+    g.profile.statistics=args.len>3 && strings.eq(args.ptr[3],"--stats")
+    g.general_hybrid=args.len>3 && strings.eq(args.ptr[3],"--general")
+    if !native {
+        g.capture_hdr=true; g.capture_motion=true
+        let a=layers(&r,false,false); let b=layers(&r,true,false)
+        let c=layers(&r,false,true); let d=layers(&r,true,true)
+        fmt.println("Layers sorted={} {} weighted={} {}",a,b,c,d)
+        if a==0 || a!=b || c==0 || c!=d || a==c {return 3}
+    }
+    var pool=particles.Pool.new(&mem.heap,7471,8192); defer pool.destroy()
+    pool.floor=0.0
+    pool.wind=v.vec3(1.2,0.0,0.6)
+    let source=pool.add(particles.Emitter {rate:420.0,origin:v.vec3(0.0,0.3,0.0),velocity:v.vec3(0.0,4.0,0.0),
+        spread:2.3,colour:v.vec3(7.0,1.3,0.16),lifetime:1.1})
+    _=pool.burst(source,250)
+    var air=outdoors.System {}
+    air.sky.elevation=0.09; air.sky.azimuth=0.35
+    if volume {g.medium=outdoors.marine(&air.sky,false)}
+    air.wake.push(v.Vec3 {},0.0,1.0)
+    var object=geometry.sphere(12,20); defer object.destroy()
+    let handle=g.upload(&object)
+    if handle==null {return 4}
+    var instance=[material.Instance {}]
+    instance[0].surface=material.Surface {base_color:[0.13,0.21,0.4],specular_roughness:0.18,base_metalness:0.5}
+    instance[0].y[3]=0.72; instance[0].z[3]=1.2
+    var pane=op.Surface {geometry_thin_walled:true,transmission_weight:1.0,transmission_depth:0.18,specular_roughness:0.32}
+    pane.transmission_color.r=0.18
+    let glass=adapter.thin_glass(&pane,0.14)
+    if glass==null {return 5}
+    g.split_environment=true; g.indirect=true; g.stable_history=true
+    g.finish.enabled=true; g.finish.grade.bloom=0.34; g.finish.grade.vignette=0.33
+    var stack:u32=0
+    if mixed {
+        var arena=mem.Arena.pages(1048576);defer arena.destroy()
+        let planes=mem.alloc_array[bake.Maps](&arena,2)
+        loop j in 0..2 {
+            let p=recipe.Recipe {kind:if j==0 {recipe.PAINT} else {recipe.STEEL},seed:752+j as u64}
+            let maps=bake.generate(&p,128,128,&arena,null)
+            if maps==null {return 19}
+            planes[j]=maps
+        }
+        let maps=g.stack_maps(planes[0..2],64)
+        if maps==null {return 20}
+        stack=maps
+    }
+    var combined=0
+    var reflector=Reflector {id:handle,air:&air}
+    let frames=if native {146} else {96}
+    air.high=high
+    let grade=colour.Volume {center:v.vec3(0.0,1.55,-5.3),radius:1.0,feather:1.0,
+        grade:colour.Grade {bloom:0.32,vignette:0.22,sharpness:0.18,temperature:0.05}}
+    var wall=[0 as i64;146]
+    loop i in 0..frames {
+        let t=i as f64/60.0
+        let start=time.now_ns()
+        if i==64 {_=pool.burst(source,7800)}
+        pool.tick(1.0/60.0)
+        g.timeline.simulation_us=((time.now_ns()-start)/1000) as i64
+        g.taa=native || i>=8
+        g.finish.automatic=i>=25
+        g.finish.grade.shutter=if i>=42 && i<50 {0.4} else {0.0}
+        g.finish.grade.aperture=if i>=50 && i<54 {5.0} else {0.0}
+        if i==61 {g.cut_history()}
+        let cam=render.look_at(v.vec3(0.3*m.sin(t),1.55,-5.3),v.vec3(0.0,1.05,0.0),0.9)
+        air.time=t
+        if (!native || high) && i%3==0 {
+            let plane:?render.Camera=if i%21==18 {capture.mirror(cam,0.0)} else {null}
+            let state=capture.step(&r,&reflector,v.vec3(0.0,1.0,0.0),v.vec3(6.0,5.0,6.0),plane)
+            if state==capture.Result.Failed {return 15}
+        }
+        r.begin(cam,0)
+        air.time=t
+        var finish=colour.Finish {enabled:!off,automatic:high || !native,grade:grade.apply(cam.eye,colour.Grade {}),lut:42}
+        if !native || high {
+            finish.grade.shutter=g.finish.grade.shutter
+            finish.grade.aperture=g.finish.grade.aperture
+        }
+        let options=features.Options {sky:!off,ocean:!off,probe:high || !native,planar:high || !native,
+            stable:!off,specular_filter:high,trace:high,transparent:!off,weighted:i>=64,finish:finish}
+        if !features.apply(&r,&air,options) || !g.enqueue(handle,instance[0..1]) {return 6}
+        g.scene.exposure=if i<72 {0.86} else {1.75}
+        if mixed {
+            var coat=op.Surface.default()
+            coat.coat_weight=0.65
+            var finishes=[adapter.Finish {surface:coat};2]
+            finishes[1].source=1;finishes[1].amount=0.9
+            let bound=adapter.bind_stack(g,stack,finishes[0..2],2.0)
+            if bound==null {return 21}
+            loop j in 0..8 {
+                var item=material.Instance {surface:bound.surface}
+                item.x[0]=0.44;item.y[1]=1.4;item.z[2]=0.44
+                item.x[3]=(j as f32-3.5)*1.36;item.z[3]=3.6
+                if !g.enqueue_bound(handle,item,bound.key) {return 22}
+            }
+        }
+        g.scene.point(v.vec3(0.0,1.3,-0.2),4.0,v.vec3(7.0,1.3,0.2))
+        let batch=&g.translucent
+        if i>=64 {pool.sources[0].mode=alpha.OVER}
+        if !off {draw.sprites(batch,cam,&pool,i<64,if i>=64 {2} else {1})}
+        if !off && i<64 {
+            _=batch.panel(v.vec3(0.0,0.25,-0.8),cam.right,cam.vertical.scale(0.2),
+                alpha.Paint {mode:alpha.DISTORT,round:true,opacity:0.33,thickness:0.18},4.5)
+            _=batch.panel(v.vec3(0.0,0.32,-0.76),cam.right,cam.vertical.scale(0.18),
+                alpha.Paint {mode:alpha.MULTIPLY,colour:v.vec3(0.36,0.51,0.73),round:true,opacity:0.35},4.54)
+            _=batch.panel(v.vec3(-1.7,1.0,0.0),v.vec3(0.64,0.0,0.34),cam.vertical,glass,5.3)
+            if !draw.mesh(batch,cam,&object,v.vec3(1.69,0.85,0.1),0.67,glass) {return 7}
+            var trail=[v.Vec3 {};36]
+            loop j in 0..36 {
+                let u=j as f64*0.10+t*4.0
+                trail[j]=v.vec3(1.45*m.sin(u),0.4+j as f64*0.042,1.45*m.cos(u))
+            }
+            draw.ribbon(batch,cam,trail[0..36],0.024,alpha.Paint {mode:alpha.ADD,colour:v.vec3(0.1,1.2,2.8)})
+        }
+        r.finish()
+        if native {
+            r.canvas.fill_rect(16,16,145,22,0x102630)
+            r.canvas.fill_rect(16,16,16+(pool.items.len*129/8192) as i32,22,0x35daca)
+            if r.present()<0 {return 12}
+            if mixed && g.plan.has(graph.ATLAS) && g.plan.has(graph.HORIZON) && g.ssgi && g.live.cube && g.live.plane && g.water && g.layers.len>=2 {combined+=1}
+            wall[i]=((time.now_ns()-start)/1000) as i64
+            continue
+        }
+        let status=features.status(&r,options)
+        if r.failed_gpu || status.submitted==0 || !g.plan.has(graph.ALPHA) || g.plan.has(graph.OIT)!=(i>=64) {return 8}
+        if volume && (g.scene.optics[1]&64)==0 {return 24}
+        if i==55 && !save_renderer_png(&r,"build/effects/coast.png") {return 9}
+    }
+    if native {
+        if mixed {
+            fmt.println("MIXED shadow + GI + probes + planar + water + stack frames={}",combined)
+            if combined<100 {return 23}
+        }
+        let path=if mixed {"build/effects/mixed.csv"} else if off {"build/effects/off.csv"} else if high {"build/effects/high.csv"} else {"build/effects/normal.csv"}
+        if g.profile.statistics {g.plan.dump()}
+        if !g.timeline.export_csv(path) || g.timeline.frames.len<140 {return 13}
+        loop i in 0..frames {fmt.println("wall {} {}",i+1,wall[i])}
+        fmt.println("PRESENT_OK {} frames={} requested={}x{}",level,g.timeline.frames.len,r.client_width,r.client_height)
+        return 0
+    }
+    if !g.timeline.export_csv("build/effects/frames.csv") {return 10}
+    // A water-only view still needs shared weather data for lighting.
+    loop mask in 0..4 {
+        r.begin(render.look_at(v.vec3(0.0,1.55,-5.3),v.vec3(0.0,0.5,0.0),0.9),0)
+        let request=features.Options {sky:(mask&1)!=0,ocean:(mask&2)!=0,transparent:false}
+        if !features.apply(&r,&air,request) || !g.enqueue(handle,instance[0..1]) {return 17}
+        r.finish()
+        let got=features.status(&r,request).effective
+        if r.failed_gpu || got.sky!=request.sky || got.ocean!=request.ocean {
+            fmt.println("SWITCH_FAIL mask={} sky={} ocean={}",mask,got.sky,got.ocean)
+            return 18
+        }
+    }
+    fmt.println("SWITCH_OK independent sky and ocean")
+    // Film grain (F7): mid-tone noise, a few levels at most, new every frame, nothing when off. With
+    // the edge filter requested it must still appear (headless frames do not run the filter).
+    g.taa=false
+    loop pass in 0..2 {
+        g.post_aa=pass as u32
+        var arena=mem.Arena.pages(16777216); defer arena.destroy()
+        let n=(r.color.pixels.width*r.color.pixels.height) as i64
+        let shots=mem.alloc_array[u32](&arena,n*3)
+        loop k in 0..3 {
+            let finish=colour.Finish {enabled:true,grade:colour.Grade {grain:if k==0 {0.0} else {0.6}}}
+            r.begin(render.look_at(v.vec3(0.0,1.55,-5.3),v.vec3(0.0,0.5,0.0),0.9),0)
+            if !features.apply(&r,&air,features.Options {sky:true,transparent:false,finish:finish}) || !g.enqueue(handle,instance[0..1]) {return 25}
+            r.finish()
+            if r.failed_gpu {return 26}
+            let px=r.color.pixels.data_of()
+            loop i in 0..n {shots[k*n+i]=px[i]}
+        }
+        var grained=0 as i64;var moved=0 as i64;var worst=0 as i64
+        loop i in 0..n {
+            let a=shots[i];let b=shots[n+i];let c=shots[2*n+i]
+            if a!=b {grained+=1}
+            if b!=c {moved+=1}
+            loop ch in 0..3 {
+                let x=((a>>(8*ch as u32))&255) as i64;let y=((b>>(8*ch as u32))&255) as i64
+                let d=if x>y {x-y} else {y-x}
+                if d>worst {worst=d}
+            }
+        }
+        fmt.println("GRAIN aa={} grained={} moved={} worst={} of {}",pass,grained,moved,worst,n)
+        if grained<n/4 || moved<n/4 || worst>24 {return 27}
+    }
+    g.post_aa=0
+    // Depth of field (F7). Focused on the sphere (8 px at infinity) its silhouette stays sharp and the
+    // sky softens; an f/1.4 lens focused at 0.5 m softens the sphere too; the shutter alone (a tiny
+    // one) leaves the frame as without the lens, within moving water. Focused far, the blurred
+    // sphere spreads over the sharp sky: a ring just outside its silhouette darkens.
+    var detail=[0 as i64;5];var edge=[0 as i64;5];var sky=[0 as i64;5];var ring=[0 as i64;5];var ring_n=0 as i64
+    loop k in 0..5 {
+        var grade=colour.Grade {}
+        if k==1 {grade.aperture=8.0;grade.focus=5.4}
+        if k==2 {grade.f_number=1.4;grade.focus=0.5}
+        if k==3 {grade.shutter=0.0001}
+        if k==4 {grade.aperture=8.0;grade.focus=1000.0}
+        let finish=colour.Finish {enabled:true,grade:grade}
+        r.begin(render.look_at(v.vec3(0.0,1.55,-5.3),v.vec3(0.0,0.5,0.0),0.9),0)
+        if !features.apply(&r,&air,features.Options {sky:true,transparent:false,finish:finish}) || !g.enqueue(handle,instance[0..1]) {return 28}
+        r.finish()
+        if r.failed_gpu || (k>0 && !g.plan.has(graph.LENS)) {return 29}
+        let w=r.color.pixels.width as i64;let h=r.color.pixels.height as i64
+        let px=r.color.pixels.data_of()
+        loop y in 0..h {
+            loop x in 0..w-1 {
+                let a=px[y*w+x];let b=px[y*w+x+1]
+                var e=0 as i64
+                loop ch in 0..3 {
+                    let p0=((a>>(8*ch as u32))&255) as i64;let p1=((b>>(8*ch as u32))&255) as i64
+                    e+=if p0>p1 {p0-p1} else {p1-p0}
+                }
+                detail[k]+=e
+                if x>w*2/5 && x<w*3/5 && y>h*28/100 && y<h*60/100 && e>edge[k] {edge[k]=e}
+                if y<h/4 {sky[k]+=e}
+            }
+        }
+        ring_n=0
+        loop t in 1..18 {
+            let a=t as f64*3.14159265/18.0
+            loop dd in 2..6 {
+                let rr=0.122*h as f64+dd as f64
+                let x=(0.5*w as f64+rr*m.cos(a)) as i64;let y=(0.422*h as f64-rr*m.sin(a)) as i64
+                let p=px[y*w+x]
+                ring[k]+=((p>>16)&255) as i64+((p>>8)&255) as i64+(p&255) as i64;ring_n+=1
+            }
+        }
+        if k==4 && !save_renderer_png(&r,"build/effects/dof_far.png") {return 30}
+        if k==1 && !save_renderer_png(&r,"build/effects/dof_focus.png") {return 30}
+        if k==2 && !save_renderer_png(&r,"build/effects/dof_near.png") {return 30}
+        if k==0 && !save_renderer_png(&r,"build/effects/dof_off.png") {return 30}
+    }
+    fmt.println("DOF edge off={} focus={} near={} far={} sky off={} focus={} detail off={} shutter={} ring off={} far={}",edge[0],edge[1],edge[2],edge[4],sky[0],sky[1],detail[0],detail[3],ring[0]/ring_n,ring[4]/ring_n)
+    let drift=if detail[3]>detail[0] {detail[3]-detail[0]} else {detail[0]-detail[3]}
+    if edge[1]*4<edge[0]*3 || edge[2]*2>edge[0] || edge[4]*2>edge[0] || sky[1]*20>=sky[0]*19 || drift*200>detail[0] || ring[4]/ring_n>ring[0]/ring_n-15 {return 31}
+    // Motion blur (F7): the camera pans sideways (the sphere moves about 25 px a frame, half-velocity
+    // 12.7 px at shutter 1). The sky beside the sphere's left edge darkens where the sphere smears over
+    // it; none without the shutter, none with the shutter but a still camera; with depth of field as
+    // well both run in order. TAA stays off, which once left motion vectors without the camera.
+    var smear=[0 as i64;4];var sums=[0 as i64;4];var edge0=0 as i64
+    loop k in 0..4 {
+        var grade=colour.Grade {}
+        if k>0 {grade.shutter=1.0}
+        if k==2 {grade.aperture=8.0;grade.focus=5.4}
+        let finish=colour.Finish {enabled:true,grade:grade}
+        loop f in 0..3 {
+            let x=if k==3 {0.45} else {-0.45+0.45*f as f64}
+            r.begin(render.look_at(v.vec3(x,1.55,-5.3),v.vec3(x,0.5,0.0),0.9),0)
+            if !features.apply(&r,&air,features.Options {sky:true,transparent:false,finish:finish}) || !g.enqueue(handle,instance[0..1]) {return 32}
+            r.finish()
+            if r.failed_gpu || (k>0 && !g.plan.has(graph.LENS)) {return 33}
+        }
+        let w=r.color.pixels.width as i64;let h=r.color.pixels.height as i64
+        let px=r.color.pixels.data_of()
+        let row=(h as f64*0.347) as i64
+        let lum=fn(p:u32) -> i64 {return ((p>>16)&255) as i64+((p>>8)&255) as i64+(p&255) as i64}
+        let start=(w as f64*0.36) as i64
+        let sky=lum(px[row*w+start]);let inside=lum(px[row*w+(w as f64*0.47) as i64])
+        let contrast=sky-inside
+        if k==0 {
+            edge0=start
+            loop x in start..w/2 {if edge0==start && lum(px[row*w+x])*100<sky*100-3*contrast {edge0=x}}
+        }
+        loop x in start..edge0 {if lum(px[row*w+x])*100<sky*100-3*contrast {smear[k]+=1}}
+        loop i in 0..w*h {sums[k]+=lum(px[i])}
+        if k==1 && !save_renderer_png(&r,"build/effects/motion.png") {return 34}
+        if k==2 && !save_renderer_png(&r,"build/effects/motion_dof.png") {return 34}
+        if k==0 && !save_renderer_png(&r,"build/effects/motion_off.png") {return 34}
+    }
+    fmt.println("MOTION edge={} smear off={} on={} both={} still={}",edge0,smear[0],smear[1],smear[2],smear[3])
+    if smear[0]!=0 || smear[1]<3 || smear[2]<3 || smear[3]!=0 || sums[2]==sums[1] {return 35}
+    if !hud(&r,handle) {return 16}
+    fmt.println("EFFECTS_OK peak={} dropped={}",pool.items.len,pool.dropped)
+    return 0
+}

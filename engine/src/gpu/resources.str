@@ -1,0 +1,145 @@
+//! Per-frame, per-image and persistent storage on the graphics queue.
+//! Destruction and suballocation are coordinated by the owning device.
+use kit.vk.api as vk
+use kit.strata3d.core.shadow_layout as packing
+use kit.strata3d.core.material
+use kit.strata3d.gpu.display
+use kit.strata3d.gpu.atmosphere
+use kit.strata3d.gpu.timing
+use kit.strata3d.gpu.rendering
+use kit.strata3d.gpu.memory as heaps
+
+up type Buffer = {
+    field_bytes:u64=0,volume_bytes:u64=0,
+    charge:i64= -1,
+    pose_version:u64=0,
+    retained:u64=0, row_count:i64=0, row_base:u64=0,
+    reserved_bytes:u64=0,
+    handle: vk.VkBuffer = null,
+    memory: vk.VkDeviceMemory = null,
+    mapped: ?*u8 = null,
+    size: u64 = 0,
+    // Set when the buffer's memory is a range of a shared mesh block (see `Gpu.mesh_buffer`):
+    // releasing it returns the range instead of freeing `memory`.
+    // The allocation (memory.str): `block` -1 is a dedicated allocation, `span` its size.
+    block: i32 = -1,
+    offset: u64 = 0,
+    span: u64 = 0,
+    memory_type: u32 = 0,
+    slot: i32 = -1,           // inventory.str
+    // A range of mesh arena `arena` (`Gpu.mesh_buffer`): `handle` is the arena's buffer and the
+    // data starts at `offset`; releasing returns the range.
+    arena: i32 = -1,
+}
+
+up type Image = {
+    charge:i64= -1,
+    block:i64= -1, offset:u64=0, memory_type:u32=0, slot:i32= -1,
+    // Index of the shared transient this is a reference to (`Gpu.shared_image`), or -1.
+    shared:i64= -1,
+    reserved_bytes:u64=0, render_target:bool=false,
+    handle: vk.VkImage = null,
+    memory: vk.VkDeviceMemory = null,
+    view: vk.VkImageView = null,
+}
+
+// Reuse CPU-written storage only after its submission fence signals.
+up type Retired = { image:Image=Image {}, pool:vk.VkDescriptorPool=null, range:u32=0, fence:i64 }
+up type Frame = {
+    queries: timing.Queries = timing.Queries {},
+    pool: vk.VkCommandPool = null,
+    cmd: vk.VkCommandBuffer = null,
+    // The graphics timeline value this command buffer's last submission signals (queues.str).
+    value: u64 = 0,
+    available: vk.VkSemaphore = null,
+    stream: Buffer = Buffer {},
+    // This command buffer's uploads (memory.Ring), reset with its command pool.
+    ring: heaps.Ring = heaps.Ring {},
+}
+
+up type ScreenPass = {
+    color:Image=Image {}, frame:rendering.Target=rendering.Target {},
+    pool:vk.VkDescriptorPool=null, descriptor:vk.VkDescriptorSet=null,
+}
+up type HistoryImage = { color: Image = Image {}, output: display.Output = display.Output {} }
+up type Lighting = {
+    air:atmosphere.State=atmosphere.State {},
+    paged:bool=false,optics_space:bool=false, optics_ready:bool=false, optics_recorded:bool=false,
+    field_capacity:u64=0,field_revision:u64=0,field_pending:u64=0,
+    profile_capacity:i64=0, profile_stamp:u64=0, profile_pending:u64=0,
+    blockers:ScreenPass=ScreenPass {},
+    reflection_space:bool=false,capture_bytes:u64=0,
+    has_outdoors:bool=false,
+    // The denoiser shares the motion pair, never the final color history.
+    raw:display.Output=display.Output {}, filtered:[2]HistoryImage=[HistoryImage {};2],
+    filtered_pool:[2]vk.VkDescriptorPool=[null;2], filtered_set:[2]vk.VkDescriptorSet=[null;2],
+    fused_pool:[2]vk.VkDescriptorPool=[null;2], fused_set:[2]vk.VkDescriptorSet=[null;2],
+    filter_key:u32=0,
+    terms:[3]Image=[Image {};3], combined:rendering.Target=rendering.Target {},
+    sea_pool:[3]vk.VkDescriptorPool=[null;3], sea_set:[3]vk.VkDescriptorSet=[null;3],
+    foam_index:i64=0,foam_time:f32=0.0,foam_valid:bool=false,foam_eye:[2]f32=[0.0;2],foam_key:u64=0,foam_sources:u64=0,
+    compose_pool:vk.VkDescriptorPool=null, compose:vk.VkDescriptorSet=null,
+    // Screen-space reflections in hybrid frames (F3): the material target and the reflection set.
+    material:Image=Image {}, material_frame:rendering.Target=rendering.Target {}, traced:Image=Image {},
+    reflect_pool:vk.VkDescriptorPool=null, reflect:vk.VkDescriptorSet=null,
+    scale:u32=0, trial:bool=false,
+    screens:[3]ScreenPass=[ScreenPass {};3],
+    atlas: Image = Image {},
+    shadow_depth: Image = Image {},
+    // Static shadow cache (F1): the atlas with only static casters, sampled to restore regions.
+    shadow_static: Image = Image {}, static_frame: rendering.Target = rendering.Target {},
+    static_output: display.Output = display.Output {},
+    placement:packing.Placement=packing.Placement {},atlas_w:u32=0,atlas_h:u32=0,
+    fresh_atlas:bool=false,shadow_hash:[32]u64=[0;32], cached_tiles:u32=0,
+    shadow_frame: rendering.Target = rendering.Target {},
+    materials:Buffer=Buffer {}, uploaded:u64=0,
+    grid: Buffer = Buffer {},
+    fallback: Image = Image {},
+    fallback_pool: vk.VkDescriptorPool = null,
+    fallback_set: vk.VkDescriptorSet = null,
+    radiance: Image = Image {},
+    pool: vk.VkDescriptorPool = null,
+    descriptor: vk.VkDescriptorSet = null,
+    framebuffer: rendering.Target = rendering.Target {},
+}
+
+// A presentation semaphore belongs to the acquired image. Reacquiring that
+// image guarantees the previous presentation has consumed its semaphore.
+up type Target = {
+    hdr: Image = Image {},
+    output: display.Output = display.Output {},
+    view: vk.VkImageView = null,
+    depth: Image = Image {},
+    multisample: Image = Image {},
+    framebuffer: rendering.Target = rendering.Target {},
+    ready: vk.VkSemaphore = null,
+}
+
+up type PreviousRows = { x: [4]f32, y: [4]f32, z: [4]f32 }
+up type History = {
+    // Last frame recorded its camera and poses for motion vectors (with or without TAA, whose
+    // `valid` also covers its colour history).
+    posed:bool=false,
+    sea_time:f32=0.0,sea_key:u64=0,
+    wind:material.Wind=material.Wind {},
+    pose_version:u64=0,
+    mode:i64=0,
+    meter:i64=0, adapted:bool=false,
+    // Temporal pair, depth/motion, transparent result + OIT, exposure pair,
+    // three reductions and two expansions for bloom, optional lens output, raster debug, and
+    // the display-referred image post-process anti-aliasing reads (16), and the forward diffuse
+    // bounce pair (17, 18: written by one frame, reprojected by the next).
+    images: [24]HistoryImage = [HistoryImage {};24],
+    bounce: i64 = 0, bounce_valid: bool = false,
+    index: i64 = 0,
+    phase: i64 = 0,
+    valid: bool = false,
+    active: bool = false,
+    key: u64 = 0,
+    camera: material.Camera = material.Camera {},
+    offset: [4]f32 = [0.0;4],
+}
+
+up type Vertex = { x: f32, y: f32, z: f32, w: f32, ink: u32 }
+
+

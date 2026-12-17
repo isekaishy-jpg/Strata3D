@@ -1,0 +1,303 @@
+//! Observatory crossing recipe v1. Layer is the persistent assembly ID.
+//! Slots stay fixed when replacing the source or changing tessellation.
+use kit.strata3d.assets.district
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.mesh.model
+use kit.math.linalg as v
+use std.math as m
+use coast
+use works
+use hall
+use route
+use windbreak
+use kit.strata3d.assets.world
+
+up let SPAN=101
+up let LIFT=102
+up let JOINTS:u32=103
+up let GALVANIZED=13
+up let BLUFF=201
+up let DISH=202
+up let LODGE=301
+up let TREES=401
+up fn cell(layer:i64) -> str {
+    if layer==SPAN {return "Crossing"}
+    if layer==LIFT {return "Hoist"}
+    if layer==BLUFF {return "Headland"}
+    if layer==DISH {return "Receiver"}
+    if layer==LODGE {return "West shelter"}
+    return "Windbreak"
+}
+up let OXIDE=1
+let CHALK=2
+let IRON=3
+let STONE=4
+let SIGNAL=5
+let BASALT=6
+let LAMP=9
+up fn paint(slot:i64) -> material.Surface {
+    if slot>=25 {return works.paint(slot)}
+    if slot>=20 && slot<=24 {return coast.paint(slot)}
+    var s=material.Surface {specular_roughness:0.47}
+    if slot==OXIDE {s.base_color=[0.65,0.088,0.026]}
+    if slot==CHALK {s.base_color=[0.84,0.79,0.68]}
+    if slot==IRON {s.base_color=[0.04,0.067,0.09];s.base_metalness=0.54}
+    if slot==STONE {s.base_color=[0.39,0.36,0.30];s.specular_roughness=0.8}
+    if slot==SIGNAL {s.base_color=[0.99,0.46,0.032]}
+    if slot==BASALT {s.base_color=[0.086,0.105,0.113];s.specular_roughness=0.92}
+    if slot==LAMP {s.emission_color=[1.0,0.49,0.18];s.emission_luminance=4.0}
+    if slot==GALVANIZED {s.base_color=[0.22,0.26,0.285];s.base_metalness=0.73;s.specular_roughness=0.38}
+    if slot>=10 && slot<13 {
+        let steps=[0.035 as f32,0.18,0.82]
+        s.base_color=[steps[slot-10];3]
+    }
+    return s
+}
+fn p(x:f64,y:f64,z:f64) -> v.Vec3 {return v.vec3(x,y,z)}
+fn rod(mesh:*geometry.Mesh,a:v.Vec3,b:v.Vec3,r:f64,n:i64) {
+    model.drum(mesh,a.lerp(b,0.5),b.sub(a),r,b.sub(a).length()*0.5,n)
+}
+// Bolt heads project 23 mm above the plate. The replacement has the
+// same dimensions and a square edge, hence a conservative 35 mm bound.
+up fn joints(group:*district.Group,high:bool) -> bool {
+    loop k in 0..44 {
+        let sign=if k<22 {-1.0} else {1.0}
+        let x=2.9*(k%11) as f64-14.5
+        let top=(k/11)%2==1
+        let y=if top {7.38} else {5.46}
+        let z=sign*3.261
+        var plate=geometry.Mesh.new();defer plate.destroy()
+        var box=geometry.Mesh.new();defer box.destroy()
+        let r=p(0.243,0.235,0.054)
+        model.block(&plate,p(x,y,z),r,0.008)
+        model.block(&box,p(x,y,z),r,0.0)
+        loop j in 0..6 {
+            let q=p(x+(j%3-1) as f64*0.168,y+(j/3*2-1) as f64*0.15,z+sign*0.064)
+            model.drum(&plate,q,p(0.0,0.0,sign),0.034,0.013,6)
+            if high {
+                model.drum(&plate,q.sub(p(0.0,0.0,sign*0.008)),p(0.0,0.0,sign),0.048,0.005,16)
+            }
+        }
+        if !group.add(district.Child {id:k as u64+1,slot:GALVANIZED,source:&plate,proxy:&box,error:0.035}) {return false}
+    }
+    return true
+}
+fn span(site:*model.Model,n:i64,gate:bool) {
+    let deck=site.part(STONE,SPAN)
+    model.tiled_block(deck,p(0.0,7.82,0.0),p(15.0,0.18,3.4),0.04,3.0)
+    loop i in 0..2 {
+        let side=i as f64*2.0-1.0
+        let x=side*11.6
+        model.tiled_block(deck,p(x,-2.0,0.0),p(0.79,6.95,2.32),0.16,3.0)
+        model.tiled_block(deck,p(x,4.96,0.0),p(1.0,0.265,3.43),0.08,3.0)
+        model.tiled_block(deck,p(x,-0.32,0.0),p(1.32,1.2,2.95),0.23,3.0)
+    }
+    let steel=site.part(OXIDE,SPAN)
+    loop i in 0..2 {
+        let z=(i as f64*2.0-1.0)*3.05
+        loop j in 0..2 {
+            let y=5.35+j as f64*2.14
+            model.block(steel,p(0.0,y,z),p(15.0,0.157,0.17),0.025)
+            model.block(steel,p(0.0,y-0.14,z),p(15.0,0.034,0.235),0.004)
+        }
+        loop j in 0..11 {
+            let x=2.9*j as f64-14.5
+            model.block(steel,p(x,6.4,z),p(0.104,1.05,0.124),0.014)
+            if j<10 {
+                let drop=if j%2==0 {0.98} else {-0.98}
+                rod(steel,p(x,6.42+drop,z),p(x+2.9,6.42-drop,z),0.128,n)
+            }
+        }
+    }
+    let dark=site.part(IRON,SPAN)
+    loop j in 0..11 {
+        let x=2.9*j as f64-14.5
+        model.block(dark,p(x,7.39,0.0),p(0.12,0.25,2.92),0.014)
+    }
+    loop i in 0..2 {
+        let z=(i as f64*2.0-1.0)*3.21
+        loop j in 0..21 {
+            let x=1.5*j as f64-15.0
+            if i==0 && x>2.0 && x<6.0 {continue}
+            model.block(dark,p(x,8.53,z),p(0.035,0.54,0.04),0.0)
+            model.block(dark,p(x,8.04,z),p(0.092,0.043,0.095),0.012)
+        }
+        rod(dark,p(-15.0,8.51,z),p(if i==0 {1.5} else {15.0},8.51,z),0.023,n)
+        if i==0 {rod(dark,p(6.0,8.51,z),p(15.0,8.51,z),0.023,n)}
+    }
+    let yellow=site.part(SIGNAL,SPAN)
+    loop i in 0..2 {
+        let z=(i as f64*2.0-1.0)*3.21
+        rod(yellow,p(-15.0,9.08,z),p(if i==0 {1.5} else {15.0},9.08,z),0.05,n)
+        if i==0 {rod(yellow,p(6.0,9.08,z),p(15.0,9.08,z),0.05,n)}
+    }
+    loop j in 0..10 {
+        model.block(yellow,p(3.0*j as f64-13.5,8.003,0.0),p(0.77,0.004,0.06),0.0)
+    }
+    // Cantilever bracket, geared hoist, guide rails and a fixed landing lip.
+    let mast=site.part(IRON,SPAN)
+    model.block(mast,p(4.1,7.9,-3.62),p(1.48,0.08,0.265),0.018)
+    loop i in 0..2 {
+        let x=2.42+i as f64*3.36
+        loop k in 0..2 {
+            model.block(mast,p(x,5.36+2.13*k as f64,-3.38),p(0.15,0.12,0.24),0.02)
+        }
+        model.block(mast,p(x,5.97,-3.64),p(0.12,4.83,0.13),0.024)
+        model.block(mast,p(x,10.7,-4.19),p(0.14,0.16,0.85),0.024)
+        rod(mast,p(x,9.7,-3.64),p(x,10.63,-4.42),0.072,n)
+        model.drum(mast,p(x,10.54,-4.66),p(1.0,0.0,0.0),0.24,0.245,n*2)
+        model.drum(mast,p(x,1.21,-3.64),p(0.0,1.0,0.0),0.22,0.09,n*2)
+    }
+    rod(mast,p(2.38,10.64,-4.28),p(5.83,10.64,-4.28),0.094,n)
+    let bright=site.part(SIGNAL,SPAN)
+    loop i in 0..2 {
+        let x=2.42+i as f64*3.36
+        model.block(bright,p(x,10.82,-4.64),p(0.32,0.19,0.39),0.055)
+        model.drum(bright,p(x,10.54,-4.66),p(1.0,0.0,0.0),0.13,0.255,n)
+    }
+    let lift=site.part(SIGNAL,LIFT)
+    model.block(lift,p(4.1,0.0,-4.76),p(1.94,0.19,0.86),0.045)
+    loop i in 0..3 {
+        let x=2.35+i as f64*1.75
+        model.block(lift,p(x,0.74,-5.49),p(0.045,0.58,0.045),0.007)
+    }
+    loop i in 0..2 {
+        let y=0.76+i as f64*0.55
+        rod(lift,p(2.3,y,-5.49),p(5.9,y,-5.49),0.041,n)
+        loop k in 0..2 {
+            let x=2.35+k as f64*3.5
+            if gate && k==1 {continue}
+            rod(lift,p(x,y,-5.49),p(x,y,-4.04),0.041,n)
+        }
+    }
+    let tray=site.part(IRON,LIFT)
+    model.block(tray,p(4.1,0.191,-4.77),p(1.86,0.009,0.71),0.004)
+    model.block(tray,p(4.1,-0.159,-4.76),p(1.77,0.115,0.66),0.025)
+    loop i in 0..2 {
+        let x=2.42+i as f64*3.36
+        model.block(tray,p(x,0.53,-3.85),p(0.18,0.64,0.185),0.024)
+        model.block(tray,p(x,0.92,-4.04),p(0.09,0.44,0.081),0.015)
+        model.drum(tray,p(x,0.345,-4.66),p(0.0,1.0,0.0),0.102,0.17,n)
+    }
+    model.block(tray,p(5.54,0.31,-4.28),p(0.117,0.13,0.111),0.017)
+    let trim=site.part(GALVANIZED,LIFT)
+    loop i in 0..12 {
+        model.block(trim,p(2.43+i as f64*0.304,0.0,-5.62),p(0.07,0.092,0.009),0.003)
+    }
+}
+
+up fn drive(time:f64) -> world.Transform {
+    let base=p(21.0,20.0,8.0)
+    let q=base.sub(p(-0.76,0.62,-0.21).normalize().scale(3.6))
+    let a=m.sin(time*0.24)*0.52
+    let x=q.x*m.cos(a)+q.z*m.sin(a)
+    let z=q.z*m.cos(a)-q.x*m.sin(a)
+    return world.Transform {position:p(q.x-x,0.0,q.z-z),rotation:[0.0,m.sin(a*0.5),0.0,m.cos(a*0.5)]}
+}
+fn receiver(site:*model.Model,n:i64) {
+    let tower=site.part(CHALK,BLUFF)
+    let pole=p(0.0,1.0,0.0)
+    let base=p(21.0,20.0,8.0)
+    let axis=p(-0.76,0.62,-0.21).normalize()
+    let u=axis.cross(pole).normalize()
+    let w=axis.cross(u)
+    let pivot=base.sub(axis.scale(3.6))
+    model.drum(tower,p(pivot.x,14.0,pivot.z),pole,1.58,3.55,n*3)
+    model.drum(site.part(OXIDE,BLUFF),p(pivot.x,15.2,pivot.z),pole,1.61,0.62,n*3)
+    let white=site.part(CHALK,DISH)
+    var profile=[v.Vec2 {};66]
+    let steps=n+1
+    loop i in 0..steps {
+        let t=i as f64/n as f64
+        profile[i]=v.vec2(t*8.0,t*t*2.3-0.22)
+        profile[2*steps-1-i]=v.vec2(t*8.0,t*t*2.3)
+    }
+    model.lathe(white,base,axis,profile[0..2*steps],n*6)
+    let rim=site.part(IRON,DISH)
+    model.drum(rim,pivot,pole,1.71,0.38,n*4)
+    model.drum(rim,base.add(axis.scale(5.8)),axis,0.56,0.85,n*2)
+    rod(rim,pivot,base,0.84,n*2)
+    loop i in 0..24 {
+        let a=i as f64*6.2831853/24.0
+        let t=u.scale(m.cos(a)).add(w.scale(m.sin(a)))
+        let outer=base.add(t.scale(7.96)).add(axis.scale(2.01))
+        if i%6==0 {rod(rim,outer,base.add(axis.scale(6.0)),0.084,n)}
+        let hub=base.add(t.scale(1.5)).sub(axis.scale(1.7))
+        rod(rim,hub,outer.sub(axis.scale(0.15)),0.085,n)
+        rod(rim,hub,base.add(t.scale(1.5)),0.096,n)
+    }
+    let band=site.part(OXIDE,DISH)
+    model.drum(band,base.add(axis.scale(6.7)),axis,0.61,0.28,n*2)
+}
+// Water absorption needs real bottom depth, including between the
+// piles. Roll off below the absorption distance outside the channel.
+fn seabed(mesh:*geometry.Mesh) {
+    loop j in 0..65 {
+        let z=(j-32) as f64*1.5
+        loop i in 0..97 {
+            let x=(i-48) as f64*1.5
+            let banks=m.min_f64(1.0,m.abs_f64(x)*0.06)
+            let roll=m.max_f64(0.0,m.max_f64(m.abs_f64(z)-18.0,m.abs_f64(x)-45.0))
+            let y= -7.0+banks*2.8+0.53*m.sin(x*0.86+z*0.31)*m.cos(z*0.74)-roll*roll*0.08
+            let k=mesh.add(p(x,y,z),p(0.0,1.0,0.0),p(1.0,0.0,0.0),x,z)
+            if i>0 && j>0 {
+                mesh.face(k-98,k-1,k);mesh.face(k-98,k,k-97)
+            }
+        }
+    }
+}
+up fn build_bank(site:*model.Model,high:bool,cells:i64) {
+    let n=if high {20} else {8}
+    if cells>0 {works.build(site,n);works.dock(site,n);works.instruments(site,n);hall.build(site,n)}
+    span(site,n,cells>0)
+    receiver(site,n)
+    let ground=site.part(BASALT,BLUFF)
+    seabed(ground)
+    if cells>0 {
+        var ridge=geometry.Mesh.new();defer ridge.destroy()
+        windbreak.surface(&ridge,true)
+        let slope=site.part(coast.CLIFF,BLUFF)
+        let offset=slope.vertices.len as u32
+        loop i in 0..ridge.vertices.len {
+            let q=ridge.vertices.ptr[i]
+            _=coast.copy(q,slope,p(q.normal[0] as f64,q.normal[1] as f64,q.normal[2] as f64))
+        }
+        loop j in 0..ridge.indices.len {slope.indices.push(offset+ridge.indices.ptr[j])}
+    } else {windbreak.ridge(ground)}
+    if cells>0 {coast.sculpt(site,false,cells);coast.sculpt(site,true,cells)} else {
+    var seed=route.SEED
+    loop i in 0..2 {
+        let sign=if i==0 {1.0} else {-1.0}
+        model.block(ground,p(31.0*sign,-0.025,4.0),p(16.4,7.975,11.0),0.48)
+        loop j in 0..78 {
+            seed=seed*%1664525+%1013904223
+            let t=(seed>>16) as f64/65536.0
+            let z=(j%13) as f64*2.4-8.0
+            // Avoid grazing the retaining wall with a nearly flush
+            // rock side. Leave the road clearance open through the cut.
+            let x=if j<13 && z>5.5 {14.31+t} else if j<13 {17.92+t} else {16.0+(j/13) as f64*3.6+t}
+            let h=if z>6.0 {9.0+t*4.0} else if z< -4.0 {1.0+t*6.0} else {7.36}
+            model.drum(ground,p(x*sign,h*0.5-4.5,z),p(t*0.15-0.075,1.0,0.0),1.65+t,h*0.5+4.5,5+j%3)
+        }
+    }
+    }
+    let paving=site.part(STONE,BLUFF)
+    if cells>0 {model.tiled_block(paving,p(21.74,9.5,8.14),p(5.64,2.0,4.44),0.16,3.0)} else {model.tiled_block(paving,p(21.0,9.5,8.0),p(4.9,2.0,4.3),0.16,3.0)}
+    loop i in 0..2 {
+        let sign=if i==0 {1.0} else {-1.0}
+        model.tiled_block(paving,p(30.0*sign,7.8,0.0),p(15.0,0.20,3.4),0.0,3.0)
+    }
+    let shed=site.part(CHALK,LODGE)
+    model.block(shed,p(-18.0,11.9,0.0),p(3.2,0.32,4.7),0.08)
+    loop j in 0..2 {
+        let z=if j==0 {4.1} else {-4.1}
+        model.block(shed,p(-18.0,9.79,z),p(2.95,1.86,0.33),0.05)
+    }
+    loop j in 0..3 {
+        model.block(site.part(10+j,LODGE),p(-15.6-j as f64,9.6,3.74),p(0.46,0.46,0.045),0.01)
+    }
+    let warm=site.part(LAMP,LODGE)
+    model.block(warm,p(-15.5,11.53,0.0),p(0.08,0.065,3.2),0.015)
+}
+up fn build(site:*model.Model,high:bool) {build_bank(site,high,0)}

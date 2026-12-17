@@ -1,0 +1,136 @@
+//! Linear energy conventions. Treat one world unit as one metre. RGB values
+//! are independent channels. Apply exposure once at display conversion.
+//! Physical units: `units.lumens(colour,lm)` for `point`, `spot` and `rectangle` flux,
+//! `units.lux(colour,lx)` for `sun`; exposure with `units.exposure(ev100)`.
+use kit.math.linalg as v
+use kit.strata3d.core.lighting
+use kit.strata3d.core.units
+use std.math
+
+up type Power = {rgb:v.Vec3, stops:f64=0.0}
+up fn Power.linear(p:Power) -> v.Vec3 {
+    let nonnegative=v.vec3(math.max_f64(0.0,p.rgb.x),math.max_f64(0.0,p.rgb.y),math.max_f64(0.0,p.rgb.z))
+    return nonnegative.scale(math.pow_f64(2.0,math.max_f64(-32.0,math.min_f64(32.0,p.stops))))
+}
+// Isotropic flux in W -> radiant intensity in W/sr.
+up fn point[T](scene:*T,position:v.Vec3,range:f64,flux:Power) -> bool {
+    return scene.point(position,range,flux.linear().scale(1.0/(4.0*math.PI)))
+}
+// The renderer interpolates the penumbra with smoothstep in cosine space.
+// Its mean over that interval is exactly one half.
+up fn spot[T](scene:*T,position:v.Vec3,dir:v.Vec3,range:f64,flux:Power,inner:f64,outer:f64) -> bool {
+    let solid=2.0*math.PI*(1.0-0.5*(inner+outer))
+    if solid<=0.0 {return false}
+    return scene.spot(position,dir,range,flux.linear().scale(1.0/solid),inner,outer)
+}
+up fn sun[T](scene:*T,toward:v.Vec3,irradiance:Power) -> bool {
+    return scene.directional(toward,irradiance.linear())
+}
+
+up fn rectangle(scene:*lighting.Rig,position:v.Vec3,half_x:v.Vec3,half_y:v.Vec3,range:f64,flux:Power) -> bool {
+    let area=4.0*half_x.cross(half_y).length()
+    if area<=1e-10 {return false}
+    return scene.rectangle(position,half_x,half_y,range,flux.linear().scale(1.0/(math.PI*area)))
+}
+
+// Headless reference for a rectangular light transformed into cosine space.
+// The identity matrix integrates a Lambertian lobe. A fitted inverse can
+// be supplied independently. Corners must be in cyclic order, receiver at 0.
+up type Ltc = {
+    x:v.Vec3=v.vec3(1.0,0.0,0.0),y:v.Vec3=v.vec3(0.0,1.0,0.0),z:v.Vec3=v.vec3(0.0,0.0,1.0),
+}
+fn transform(l:*Ltc,p:v.Vec3) -> v.Vec3 {return v.vec3(l.x.dot(p),l.y.dot(p),l.z.dot(p))}
+fn atan_unit(x: f64) -> f64 {
+    let x2 = x * x
+    return x * (0.99997726 + x2 * (-0.33262347 + x2 * (0.19354346 + x2 * (-0.11643287 + x2 * (0.05265332 - 0.01172120 * x2)))))
+}
+
+fn atan2_f64(y: f64, x: f64) -> f64 {
+    let pi = 3.14159265358979323846
+    let half_pi = 1.57079632679489661923
+    if x == 0.0 && y == 0.0 { return 0.0 }
+    let ax = math.abs_f64(x)
+    let ay = math.abs_f64(y)
+    var a = if ax >= ay { atan_unit(ay / ax) } else { half_pi - atan_unit(ax / ay) }
+    if x < 0.0 { a = pi - a }
+    return if y < 0.0 { -a } else { a }
+}
+up fn Ltc.integrate(l:*Ltc,corners:[4]v.Vec3) -> f64 {
+    var clipped=[v.Vec3 {};8]
+    var n=0
+    var a=transform(l,corners[3])
+    loop i in 0..4 {
+        let b=transform(l,corners[i])
+        if (a.z>0.0)!=(b.z>0.0) {
+            let hit=a.lerp(b,a.z/(a.z-b.z))
+            if hit.length()>1e-10 {clipped[n]=hit.normalize();n+=1}
+        }
+        if b.z>0.0 {clipped[n]=b.normalize();n+=1}
+        a=b
+    }
+    if n<3 {return 0.0}
+    var sum=0.0
+    loop j in 0..n {
+        let u=clipped[j];let w=clipped[(j+1)%n]
+        let axis=u.cross(w); let sine=axis.length()
+        if sine>1e-10 {sum+=axis.z*atan2_f64(sine,u.dot(w))/sine}
+    }
+    return math.min_f64(1.0,math.abs_f64(sum)/(2.0*math.PI))
+}
+// Uniform angular samples in radians from a rotationally symmetric profile.
+// Supply linear intensity and an optional projected linear cookie multiplier.
+// File units, tilt and horizontal lobes must be resolved before resampling.
+up fn modulate(samples:[]f64,theta:f64,cookie:f64) -> f64 {
+    if samples.len<2 || theta<0.0 || theta>math.PI {return 0.0}
+    let x=theta*(samples.len-1) as f64/math.PI
+    let i=math.min_i64(samples.len-2,x as i64)
+    return math.max_f64(0.0,samples[i]+(samples[i+1]-samples[i])*(x-i as f64))*math.max_f64(0.0,cookie)
+}
+test "power is preserved across artistic stops and normalized light cones" {
+    var s=lighting.Scene {}
+    let watts=Power {rgb:v.vec3(math.PI,math.PI,math.PI),stops:2.0}
+    assert(point(&s,v.Vec3 {},20.0,watts) && s.lights[0].rgb[0]==1.0)
+    assert(spot(&s,v.Vec3 {},v.vec3(0.0,0.0,1.0),20.0,watts,1.0,0.5) && s.lights[1].rgb[0]==8.0)
+    assert(!spot(&s,v.Vec3 {},v.vec3(0.0,0.0,1.0),20.0,watts,1.0,1.0))
+    let samples=[1.0,0.5,0.0]
+    assert(modulate(samples[0..3],math.PI*0.25,0.5)==0.375)
+}
+test "clipped rectangle cosine integral agrees with a direct area sum" {
+    var transform= Ltc {}
+    let vertices=[v.vec3(-1.0,-1.0,1.0),v.vec3(1.0,-1.0,1.0),v.vec3(1.0,1.0,1.0),v.vec3(-1.0,1.0,1.0)]
+    var truth=0.0
+    loop y in 0..128 {loop x in 0..128 {
+        let a=(x as f64-63.5)/64.0;let b=(y as f64-63.5)/64.0
+        let d=1.0+a*a+b*b
+        truth+=1.0/(math.PI*4096.0*d*d)
+    }}
+    assert(math.abs_f64(transform.integrate(vertices)-truth)<0.00005)
+    transform.z.z= -1.0;assert(transform.integrate(vertices)==0.0)
+    transform.z=v.vec3(1.0,0.0,0.0);transform.x=v.vec3(0.0,0.0,-1.0)
+    let grazing=transform.integrate(vertices)
+    assert(grazing>0.0 && grazing<truth)
+}
+
+test "physical units agree across every light path" {
+    let warm=v.vec3(1.0,0.8,0.6)
+    // A point of 1000 lm through `point` equals one of 1000/4π cd set directly.
+    var a=lighting.Rig {};var b=lighting.Rig {}
+    assert(point(&a,v.Vec3 {},10.0,Power {rgb:units.lumens(warm,1000.0)}))
+    assert(b.point(v.Vec3 {},10.0,units.candela(warm,1000.0/(4.0*math.PI))))
+    loop c in 0..3 {assert(math.abs_f64((a.lights[0].rgb[c]-b.lights[0].rgb[c]) as f64)<1e-9)}
+    // A rectangle of flux Φ over area A has luminance Φ/(π·A): 1 m² at 3141.6 lm is 1000 nits.
+    var r=lighting.Rig {}
+    let flux=1000.0*math.PI
+    assert(rectangle(&r,v.Vec3 {},v.vec3(0.5,0.0,0.0),v.vec3(0.0,0.5,0.0),10.0,Power {rgb:units.lumens(warm,flux)}))
+    let expect=units.nits(warm,1000.0)
+    assert(math.abs_f64(r.lights[0].rgb[1] as f64-expect.y)<1e-6)
+    // A Type C profile is unit-integral: the photometric light stores its flux unchanged.
+    var p=lighting.Rig {}
+    let lm=units.lumens(warm,1200.0)
+    assert(p.photometric(v.Vec3 {},v.vec3(0.0,-1.0,0.0),v.vec3(1.0,0.0,0.0),10.0,lm,0))
+    assert(math.abs_f64(p.lights[0].rgb[0] as f64-lm.x)<1e-9)
+    // A sun in lux is illuminance as given.
+    var s=lighting.Rig {}
+    assert(sun(&s,v.vec3(0.0,1.0,0.0),Power {rgb:units.lux(warm,100000.0)}))
+    assert(math.abs_f64(s.lights[0].rgb[1] as f64-units.lux(warm,100000.0).y)<1e-6)
+}

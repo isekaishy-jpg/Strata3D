@@ -1,0 +1,141 @@
+//! Bounded file-backed reads for S3PK. One file handle per worker,
+//! with a cursor local to that task. No std.fs whole-file allocation.
+use std.win32
+use std.windows.Win32.Storage.FileSystem as files
+use std.mem
+use kit.jobs.runtime as rt
+use kit.strata3d.assets.bundle
+use kit.strata3d.assets.cook
+use kit.strata3d.assets.asset
+use kit.texture.pages
+use kit.texture.bake
+
+up type File={
+    handle:?*u8=null,length:i64=0,base:i64=0,bytes:i64=0,reads:i64=0,job:?*rt.Exec=null,
+}
+up fn open(path:str,limit:i64) -> ?File {
+    let name=mem.wide_temp(path)
+    if name==null {return null}
+    defer mem.free_temp(name as ?*u8)
+    let h=files.CreateFileW(name,win32.GENERIC_READ,win32.FILE_SHARE_READ,null,win32.OPEN_EXISTING,win32.FILE_ATTRIBUTE_NORMAL,null)
+    if h==null || h as i64== -1 {return null}
+    var size:i64=0
+    if win32.GetFileSizeEx(h,&size)==0 || size<1 || size>limit {win32.CloseHandle(h);return null}
+    return File {handle:h,length:size}
+}
+up fn File.close(f:*File) {if f.handle!=null {win32.CloseHandle(f.handle);f.handle=null}}
+up fn File.read(f:*File,offset:i64,out:[]u8) -> bool {
+    if f.handle==null || offset<0 || f.base<0 || f.base>f.length || offset>f.length-f.base ||
+        out.len>f.length-f.base-offset || files.SetFilePointerEx(f.handle,f.base+offset,null,files.FILE_BEGIN)==0 {return false}
+    var done=0
+    loop done<out.len {
+        let job=f.job
+        if job!=null && job.cancelled() {return false}
+        var n:u32=0
+        let count=if out.len-done>262144 {262144} else {out.len-done}
+        if win32.ReadFile(f.handle,&out.ptr[done],count as u32,&n,null)==0 || n==0 {return false}
+        f.reads+=1;done+=n as i64;f.bytes+=n as i64
+    }
+    return true
+}
+up fn File.directory(f:*File,key:u64,entries:i64,a:mem.Allocator) -> ?bundle.Directory {
+    if entries<1 || entries>65536 {return null}
+    let n=bundle.HEADER+entries*bundle.ENTRY
+    if n>f.length || f.base!=0 {return null}
+    let data=mem.try_alloc_bytes(a,n)
+    if data==null || !f.read(0,data[0..n]) {return null}
+    return bundle.inspect(data[0..n],f.length,key,f.length)
+}
+up fn File.geometry(f:*File,d:*bundle.Directory,id:u64,limit:i64) -> ?asset.Asset {
+    let p=d.find(id,bundle.GEOMETRY)
+    if f.base!=0 || p==null || p.size>limit {return null}
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let buf=mem.try_alloc_bytes(&a,p.size)
+    if buf==null || !f.read(p.offset,buf[0..p.size]) || !p.verify(buf[0..p.size]) {return null}
+    let h=asset.peek_header(buf[0..p.size]) catch {return null}
+    if h.content_hash!=p.dependency {return null}
+    return asset.decode(buf[0..p.size]) catch {return null}
+}
+// Tables and path are borrowed until the last delivery. Keep the source
+// digest and page checksums pinned across close/reopen and file changes.
+up type Index={
+    path:str,length:i64,offsets:[4]i64=[0;4],tables:*pages.Directory,source:u64=0,
+    width:i64,height:i64,slices:i64,compressed:bool,
+}
+up fn File.index(f:*File,d:*bundle.Directory,path:str,id:u64,spec:pages.Spec,compressed:bool,a:mem.Allocator) -> ?Index {
+    var s=spec
+    if !s.valid() || s.slices>4 || s.generator!=cook.VERSION || f.base!=0 || id>18446744073709551612 {return null}
+    let n=pages.HEADER+pages.ENTRY*s.slices*s.levels()
+    var index=Index {path:path,length:f.length,tables:mem.alloc_array[pages.Directory](a,4),
+        width:s.width,height:s.height,slices:s.slices,compressed:compressed}
+    loop k in 0..4 {
+        let page=d.find(id+k as u64,bundle.MAPS)
+        let buf=mem.try_alloc_bytes(a,n)
+        if buf==null || page==null || page.generator!=s.generator || page.dependency!=s.source ||
+            n>page.size || !f.read(page.offset,buf[0..n]) {return null}
+        let table=pages.inspect(buf[0..n],page.size,page.size)
+        if table==null {return null}
+        let info=table.spec
+        let format=if compressed && (k==0 || k==3) {pages.BC3} else {pages.RGBA8}
+        if k==0 {index.source=info.source}
+        if info.generator!=s.generator || info.source!=index.source || info.width!=s.width ||
+            info.height!=s.height || info.slices!=s.slices || info.format!=format || info.role!=k as u32+1 {return null}
+        index.tables[k]=table;index.offsets[k]=page.offset
+    }
+    return index
+}
+up type Cost={output:i64=0,upload:i64=0,io:i64=0}
+up fn Index.cost(idx:*Index,first:i64) -> ?Cost {
+    var c=Cost {}
+    loop i in 0..4 {
+        let d=&idx.tables[i];let s=d.tail_spec(first)
+        if s==null {return null}
+        c.output+=s.bytes()
+        loop j in first..d.spec.levels() {
+            let p=d.page(0,j)
+            if p==null {return null}
+            c.io+=idx.slices*p.length;c.upload+=idx.slices*((p.length+15)/16)*16
+        }
+    }
+    return c
+}
+up fn Index.load(idx:*Index,first:i64,budget:i64,a:mem.Allocator,job:?*rt.Exec) -> ?cook.Ready {
+    let c=idx.cost(first)
+    if c==null || c.output>budget {return null}
+    let opened=open(idx.path,idx.length)
+    if opened==null {return null}
+    var f:File=opened;defer f.close()
+    if f.length!=idx.length {return null}
+    f.job=job
+    var data=cook.Stack {w:0,h:0,slices:idx.slices,source:idx.source,compressed:idx.compressed}
+    loop i in 0..4 {
+        let d=&idx.tables[i];let s=d.tail_spec(first)
+        if s==null {return null}
+        let n=s.bytes();let bytes=mem.try_alloc_bytes(a,n)
+        f.base=idx.offsets[i]
+        if bytes==null || !pages.tail(d,first,&f,bytes[0..n]) {return null}
+        data.w=s.width;data.h=s.height;data.files[i]=bytes[0..n]
+    }
+    if f.bytes!=c.io {return null}
+    return cook.Ready {stack:data}
+}
+// Small raw fallback for initial publication or device replacement.
+up fn unpack(r:*cook.Ready,a:mem.Allocator) -> ?[]bake.Maps {
+    let s=&r.stack
+    if s.compressed || !s.valid(s.source) {return null}
+    let n=bake.plane_size(s.w,s.h)
+    let out=mem.alloc_array[bake.Maps](a,s.slices)
+    loop j in 0..s.slices {
+        let data=mem.try_alloc_bytes(a,n*4)
+        if data==null {return null}
+        out[j]=bake.Maps {w:s.w,h:s.h,plane:n,data:data[0..(n*4)]}
+        loop k in 0..4 {
+            let dir=pages.inspect(s.files[k],s.files[k].len,s.files[k].len)
+            if dir==null {return null}
+            let p=dir.page(j,0)
+            if p==null || p.offset>s.files[k].len-n {return null}
+            mem.copy_bytes(&data[n*k],&s.files[k].ptr[p.offset],n)
+        }
+    }
+    return out[0..s.slices]
+}

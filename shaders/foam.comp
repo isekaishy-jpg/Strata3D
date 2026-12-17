@@ -1,0 +1,153 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WRITE_MASKS
+#include "lights.glsl"
+#include "climate.glsl"
+#include "froth.glsl"
+layout(set=0,binding=0) uniform sampler2D opaque;
+layout(local_size_x=8,local_size_y=8) in;
+
+// Bake periodic coverage once on a history cut. Overlapping drops with
+// independent radii give round, sometimes merged openings. Never outline
+// the boundary between two neighbouring seeds.
+float drops(vec2 uv,float count,float salt) {
+    vec2 p=uv*(count/256.);
+    float d=1.;
+    for(int y=-1;y<=1;y++) for(int x=-1;x<=1;x++) {
+        vec2 off=vec2(x,y);
+        vec2 id=mod(floor(p)+off,count)+salt;
+        vec3 h=fract(id.xyx*vec3(.1031,.103,.0973));
+        h+=dot(h,h.yzx+33.33);
+        vec3 r=fract((h.xxy+h.yzz)*h.zyx);
+        vec2 delta=off+.04+.92*r.xy-fract(p);
+        float radius=.115+.55*r.z*r.z;
+        d=min(d,length(delta)-radius);
+    }
+    return d;
+}
+float bubbles(vec2 uv) {
+    vec2 warp=vec2(drops(uv,6.,2.),drops(uv,7.,31.));
+    float pools=drops(uv+warp*10.,13.,0.);
+    float pores=drops(uv+warp*5.,32.,17.);
+    float beads=drops(uv,57.,41.);
+    float sheet=smoothstep(-.07,.085,pools+.12*pores);
+    float holes=smoothstep(-.09,.095,pores);
+    float spray=1.-smoothstep(-.21,.02,beads);
+    return mix(.36*spray,sheet*(.21+.79*holes),.91-.26*spray);
+}
+
+float contact(vec3 p) {
+    vec3 d=p-camera.eye.xyz;
+    float z=dot(d,camera.forward.xyz);
+    if(z<=camera.forward.w) return 0.;
+    vec2 ndc=vec2(dot(d,camera.right.xyz)*camera.right.w,dot(d,camera.vertical.xyz)*camera.vertical.w)/z;
+    if((grid.flags&256u)!=0u) ndc+=grid.jitter.xy;
+    vec2 uv=.5+.5*ndc;
+    if(any(lessThan(uv,vec2(0)))||any(greaterThanEqual(uv,vec2(1)))) return 0.;
+    float depth=texelFetch(opaque,ivec2(grid.viewport.xy)+ivec2(uv*vec2(grid.viewport.zw)),0).w;
+    return depth>0.?1.-smoothstep(.032,.26,abs(depth-z)*length(d)/z):0.;
+}
+uint updateCell(ivec2 cell,int old) {
+    vec2 p=(foamOrigin(camera.eye.xz)+vec2(cell)+.5)/cellsPerMeter;
+    float t=grid.environment.z,dt=climate(37).z;
+    float height=climate(42).w;
+    mat2 J=mat2(1.);
+    vec2 drift=.018*climate(40).xy,slope=vec2(0.);
+    float rise=0.;
+    for(int i=0;i<4;i++) {
+        vec4 w=climate(32+i);vec2 a=climate(36+i).xy;
+        float phase=dot(p,w.xy)*w.z-w.w*t;
+        float s=sin(phase),c=cos(phase);
+        height+=a.x*s;
+        J-=outerProduct(w.xy,w.xy)*(w.z*a.y*s);
+        rise-=a.x*w.w*c;
+        drift+=w.xy*(w.w*a.y*s);
+    }
+    float compression=crestFoam(determinant(J));
+    float agitation=clamp(abs(rise)*1.55+length(drift)*.7,0.,1.);
+    float seed=max(.86*compression,contact(vec3(p.x,height,p.y))*(.25+.6*agitation));
+    // Surface-piercing objects inject even on the far side of a post, or
+    // outside the viewport. The lee trail follows the local orbital drift.
+    vec2 flow=drift*inversesqrt(.004+dot(drift,drift));
+    for(int i=0;i<16;i++) {
+        vec4 b=climate(136+i);
+        if(b.z<=0. || b.w<=0.) continue;
+        vec2 d=p-b.xy;
+        if(dot(d,d)>(b.z+1.6)*(b.z+1.6)) continue;
+        float r=length(d);
+        float lee=max(0.,dot(d,flow));
+        float dist=length(d-flow*min(lee*.58,.62))-b.z;
+        float front=1.-smoothstep(.015,.14+.34*agitation,dist);
+        seed=max(seed,b.w*front*(.44+.68*agitation));
+        drift+=d/max(.06,r)*front*agitation*.31;
+    }
+    for(int i=0;i<8;i++) {
+        vec4 event=climate(44+i);
+        float age=t-event.z;
+        if(event.w<=0.||age<0.||age>5.) continue;
+        vec2 d=p-event.xy;
+        if(dot(d,d)>pow(2.25*age+1.5,2.)) continue;
+        vec2 axis=climate(32).xy+drift;
+        axis*=inversesqrt(max(.001,dot(axis,axis)));
+        d-=age*drift*.42;
+        float r=max(.001,length(d));
+        float along=dot(d/r,axis);
+        float delta=r-age*(1.6+.48*along)+.085*sin(dot(p,vec2(6.,-4.))+t);
+        float impact=event.w*exp(-9.*delta*delta-1.12*age);
+        slope+=d/r*.27*impact*cos(12.*delta);
+        float fleck=.68+.32*sin(dot(p,vec2(23.,7.))+sin(13.*p.y));
+        seed+=impact*(.64+.38*along)*fleck+event.w*exp(-5.*r*r-2.*age);
+    }
+    float previous=0.;
+    vec2 at=p*cellsPerMeter-.5-foamOrigin(climate(36).zw)-drift*(max(0.,dt)*cellsPerMeter);
+    if(dt>=0.&&all(greaterThanEqual(at,vec2(0)))&&all(lessThan(at,vec2(255)))) {
+        previous=foamLinear(old,at).r;
+        previous=max(0.,previous*exp(-.74*dt)-.042*dt);
+    }
+    float lace=dt<0.?bubbles(vec2(cell)+.5):foamCell(old,cell).a;
+    return packUnorm4x8(vec4(max(previous,seed),vec2(128./255.)+slope,lace));
+}
+// Fourier modes in cycles per tile. Each band has independent phases and
+// gravity/capillary dispersion. Keep wave vectors fixed in world space and
+// steer their energy with the wind, so changing weather never rotates a tile.
+// One invocation computes the gradients for four adjacent texels together.
+const vec2 modes[24]=vec2[](
+    vec2(6,1),vec2(3,6),vec2(-4,6),vec2(8,-3),
+    vec2(-1,9),vec2(8,6),vec2(-7,8),vec2(10,4),
+    vec2(12,-2),vec2(4,-12),vec2(-9,-10),vec2(-12,7),
+    vec2(6,14),vec2(16,1),vec2(12,-13),vec2(2,-18),
+    vec2(18,9),vec2(-9,19),vec2(-19,-10),vec2(-22,4),
+    vec2(16,-19),vec2(-4,-26),vec2(12,26),vec2(28,-9));
+uvec4 rippleTile(ivec2 xy) {
+    vec2 wind=climate(40).xy;
+    vec2 axis=wind*inversesqrt(.01+dot(wind,wind));
+    vec2 coord=(vec2(xy*ivec2(4,1))+.5)/256.;
+    vec4 ax=vec4(0),az=ax,bx=ax,bz=ax;
+    for(int i=0;i<24;i++) {
+        vec2 n=modes[i];
+        float freq=length(n);
+        vec2 dir=n/freq;
+        float alignment=dot(dir,axis);
+        // The signed travelling component goes to zero before reversing.
+        float power=alignment*alignment;
+        vec2 k=(6.2831853*freq)/ripplePeriods;
+        vec2 omega=sqrt(k*(9.81+.000074*k*k));
+        vec2 phase=vec2(2.39996,4.217)*float(i*i+1)-sign(alignment)*omega*grid.environment.z;
+        vec4 uv=6.2831853*(dot(coord,n)+n.x/256.*vec4(0.,1.,2.,3.));
+        vec4 a=cos(uv+phase.x)*(.028*power);
+        vec4 b=cos(uv+phase.y)*(.016*abs(alignment));
+        ax+=dir.x*a;az+=dir.y*a;
+        bx+=dir.x*b;bz+=dir.y*b;
+    }
+    uvec4 packed;
+    for(int j=0;j<4;j++) packed[j]=packUnorm4x8(vec4(ax[j],az[j],bx[j],bz[j])/slopeScale+128./255.);
+    return packed;
+}
+void main() {
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    int bank=int(climate(53).w);
+    uvec4 group;
+    for(int k=0;k<4;k++) group[k]=updateCell(ivec2(xy.x*4+k,xy.y),foamBase(1-bank));
+    grid.masks[foamBase(bank)+64*xy.y+xy.x]=group;
+    grid.masks[foamBase(2+bank)+64*xy.y+xy.x]=rippleTile(xy);
+}

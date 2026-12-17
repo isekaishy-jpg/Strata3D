@@ -1,0 +1,86 @@
+//! Offline quality experiments. Deterministic spatial and temporal errors,
+//! no dependence on swapchain timing or rasterization conventions.
+use kit.strata3d.environment.weather
+use kit.strata3d.core.emitters
+use std.math as m
+use std.fmt
+
+// Vertical slab, parallax along the ray and a moving projected occluder.
+// Integrate 24 steps in front-to-back order. The middle plane is the
+// reprojection proxy, so foreground and background drift in opposite ways.
+fn integrate(x:f64,y:f64,t:f64,air:*weather.Weather) -> f64 {
+    var sum=0.0;var tr=1.0
+    let profile=[1.0,0.84,0.5,0.2,0.0]
+    let angular=emitters.modulate(profile[0..5],m.abs_f64(x-32.0)*0.036,1.0)
+    loop j in 0..24 {
+        let h=(j as f64+0.5)/24.0
+        let q=x-t*air.wind.x*0.05+(h-0.5)*t*0.42
+        let r=y+3.0*h-t*air.wind.z*0.05
+        let cloud=m.sin(q*0.35+h)+m.cos(r*0.72-h*3.0)+m.sin(q*1.03-r*0.13)
+        let density=m.min_f64(1.0,m.max_f64(0.0,0.41*cloud+air.coverage-0.27))*4.0*h*(1.0-h)
+        let cookie=if m.sin(q*0.9+4.0*h+t*0.27)>0.0 {1.0} else {0.08}
+        let stepTr=m.exp(-density*0.18)
+        sum+=tr*(1.0-stepTr)*(0.33+angular*cookie)
+        tr*=stepTr
+    }
+    return sum
+}
+fn wire(x:f64,y:f64,t:f64) -> f64 {
+    let a=x+0.42*t+0.13*y
+    let w=a-8.0*m.floor(a/8.0)
+    return if w<0.9 || (x>32.0 && x<33.25) {0.96} else {0.03}
+}
+fn field(x:f64,y:f64,t:f64,air:*weather.Weather,thin:bool) -> f64 {
+    if !thin {return integrate(x,y,t,air)}
+    // Approximate the projected width of a wire over a pixel footprint.
+    var sum=0.0
+    loop j in 0..8 {sum+=wire(x+(j as f64-3.5)/8.0,y,t)}
+    return sum/8.0
+}
+fn bilinear(data:*f64,w:i64,h:i64,x:f64,y:f64) -> f64 {
+    let u=m.min_f64((w-1) as f64,m.max_f64(0.0,x));let v=m.min_f64((h-1) as f64,m.max_f64(0.0,y))
+    let i=u as i64;let j=v as i64
+    let a=m.min_i64(i+1,w-1);let b=m.min_i64(j+1,h-1)
+    let fx=u-i as f64;let fy=v-j as f64
+    return ((1.0-fx)*data[j*w+i]+fx*data[j*w+a])*(1.0-fy)+((1.0-fx)*data[b*w+i]+fx*data[b*w+a])*fy
+}
+fn trial(thin:bool) {
+    var air=weather.Weather {}
+    var old=[0.0;2048];var next=[0.0;2048];var low=[0.0;2048]
+    let w=if thin {48} else {32}
+    let h=w/2; let step=64.0/w as f64
+    var worst=0.0;var spatial=0.0;var temporal=0.0;var sharpen=0.0
+    loop k in 0..16 {
+        let cut=k==0 || k==8
+        let t=k as f64+(if k>=8 {40.0} else {0.0})
+        let phase=if k%2==0 { -0.2 } else {0.2}
+        loop y in 0..h {loop x in 0..w {
+            low[y*w+x]=field((x as f64+0.5+phase)*step,(y as f64+0.5)*step,t,&air,thin)
+        }}
+        loop y in 0..32 {loop x in 0..64 {
+            let i=y*64+x
+            let truth=field(x as f64+0.5,y as f64+0.5,t,&air,thin)
+            let u=(x as f64+0.5)/step-0.5-phase
+            let v=(y as f64+0.5)/step-0.5
+            let now=bilinear(&low[0],w,h,u,v)
+            let px=x as f64+(if thin {0.42} else { -air.wind.x*0.05})
+            let py=y as f64-(if thin {0.0} else {air.wind.z*0.05})
+            var mixed=now
+            if !cut && px>=0.0 && px<=63.0 && py>=0.0 && py<=31.0 {
+                let prior=bilinear(&old[0],64,32,px,py)
+                let diff=prior-now
+                if m.abs_f64(diff)<0.22 {mixed+=0.63*diff}
+            }
+            next[i]=mixed
+            let blur=0.5*(bilinear(&low[0],w,h,u-1.0,v)+bilinear(&low[0],w,h,u+1.0,v))
+            spatial+=m.abs_f64(truth-now);temporal+=m.abs_f64(truth-mixed)
+            sharpen+=m.abs_f64(truth-m.max_f64(0.0,mixed+0.18*(now-blur)))
+            worst=m.max_f64(worst,m.abs_f64(truth-mixed))
+            if cut {assert(mixed==now)}
+        }}
+        old=next
+    }
+    fmt.println("Wires={} width={} spatial={} reprojection={} sharp={} peak={} ppm",thin,w,
+        (spatial*1e6/32768.0) as i64,(temporal*1e6/32768.0) as i64,(sharpen*1e6/32768.0) as i64,(worst*1e6) as i64)
+}
+up fn main() -> i64 {trial(true);trial(false);return 0}

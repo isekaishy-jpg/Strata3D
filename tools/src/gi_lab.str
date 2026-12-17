@@ -1,0 +1,196 @@
+//! Matched fixed-exposure receiver. The bright wall is always behind
+//! the camera. Compare GPU half-float HDR with independent CPU queries.
+use gi_scene as fixture
+use kit.strata3d.render.render
+use kit.strata3d.render.diffuse
+use kit.strata3d.render.capture
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.model
+use kit.strata3d.assets.volume as vol
+use kit.strata3d.assets.transport as tr
+use kit.strata3d.assets.lightmap
+use kit.math.linalg as v
+use std.fmt
+use std.math as m
+use std.time
+
+type Room={id:i64,scene:*tr.Scene}
+fn Room.submit(room:*Room,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null || (g.live.recording && !g.live.diffuse) {return false}
+    g.scene.clear()
+    var items=[material.Instance {};20]
+    let count=room.scene.boxes.len
+    if count>20 {return false}
+    loop j in 0..count {
+        let box=&room.scene.boxes.ptr[j]
+        let a=&items[j]
+        a.x[0]=box.half.x as f32;a.y[1]=box.half.y as f32;a.z[2]=box.half.z as f32
+        a.x[3]=box.center.x as f32;a.y[3]=box.center.y as f32;a.z[3]=box.center.z as f32
+        let c=box.paint.emission
+        a.surface.base_color=[c.x as f32,c.y as f32,c.z as f32]
+        a.surface.flags=material.TWO_SIDED|material.UNLIT
+    }
+    // Empty-sky fixture uses an out-of-range marker to record a clear.
+    if count==0 {
+        items[0].y[3]=500.0
+        return g.enqueue(room.id,items[0..1])
+    }
+    return g.enqueue(room.id,items[0..count])
+}
+fn read(data:*u16,i:i64) -> v.Vec3 {
+    return v.vec3(capture.linear(data[4*i]) as f64,capture.linear(data[4*i+1]) as f64,capture.linear(data[4*i+2]) as f64)
+}
+fn sense(r:*render.Renderer,room:*Room,a:*vol.Volume,tick:i64,mode:i64,kind:i64,debug:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let enabled=mode!=0 && mode!=3
+    if enabled && !g.field.bind((100+kind*10+mode) as u64,a,null,room.scene.sky,tick,0.25,debug) {return false}
+    g.field.enabled=enabled;g.indirect=mode==3 || mode==4
+    let center=v.vec3(-1.75,1.5,0.0)
+    r.begin(render.look_at(v.vec3(-0.75,1.5,0.0),center,0.5),0)
+    g.scene.clear()
+    var items=[material.Instance {}]
+    let s=&items[0]
+    s.x[0]=0.05;s.x[3]= -1.8;s.y[1]=1.1;s.z[2]=1.1;s.y[3]=1.5
+    s.surface.base_color=[0.8;3];s.surface.specular_weight=0.0
+    if !g.enqueue(room.id,items[0..1]) {return false}
+    r.finish()
+    let raw=g.linear_pixels()
+    if raw==null || r.failed_gpu {return false}
+    let value=read(raw,16*32+16)
+    fmt.println("sense,{},{},{},{},{},{},{},{},{},{}",kind,mode,debug,tick,value.x,value.y,value.z,g.field.uploaded,g.scene.optics[1],g.scene.flags)
+    if enabled && (g.scene.optics[1]&16)==0 {return false}
+    if enabled && kind==fixture.SEALED && debug<=1 && value.length()>0.00001 {return false}
+    if debug!=1 {return true}
+    var worst=0.0
+    loop i in 0..1024 {
+        let p=fixture.pixel(i)
+        let expected=vol.query(a,null,p,v.vec3(1.0,0.0,0.0),room.scene.sky,tick)
+        let actual=read(raw,i)
+        let error=expected.sub(actual).length()
+        if error>worst {worst=error}
+        if mode==1 || mode==2 {
+            fmt.println("pixel,{},{},{},{},{},{},{},{},{},{}",kind,mode,i,expected.x,expected.y,expected.z,actual.x,actual.y,actual.z,error)
+        }
+    }
+    fmt.println("error,{},{},{}",kind,mode,worst)
+    return worst<0.002
+}
+fn trial(r:*render.Renderer,room:*Room,kind:i64) -> i64 {
+    let g=r.gpu
+    if g==null {return 10}
+    let scene=room.scene
+    let door=fixture.make(scene,kind)
+    if kind==fixture.MOVING {scene.boxes.ptr[door].center.z=0.98;scene.build()}
+    let grid=vol.Grid {origin:v.vec3(-2.0,0.0,-1.5),nx:2,ny:7,nz:7,pitch:0.5}
+    let eye=fixture.sensor(7)
+    var bake=vol.Volume.new(grid);defer bake.destroy()
+    var a=vol.Volume.new(grid);defer a.destroy()
+    let start=time.now_ns()
+    if bake.update(scene,eye,1,98,0,64,false)!=98 {return 11}
+    let middle=time.now_ns()
+    let deps=lightmap.Dependencies {geometry:kind as u64+9,materials:17,lighting:2}
+    if !lightmap.save("room.s3gi",&bake,deps) {return 12}
+    let open=lightmap.open("room.s3gi",grid,deps)
+    if open==null {return 13}
+    var file:lightmap.Reader=open;defer file.close()
+    loop i in 0..98 {if !file.page(&a,i,2) {return 14}}
+    let streamed=time.now_ns()
+    if !sense(r,room,&a,3,1,kind,1) {return 15}
+    if !sense(r,room,&a,4,1,kind,0) || g.field.uploaded!=96 {return 16}
+    if !file.page(&a,40,5) || !sense(r,room,&a,5,1,kind,0) || g.field.uploaded!=96+128+784 {return 17}
+    loop i in 0..5 {if i==2 {continue} if !sense(r,room,&a,6+i,i,kind,0) {return 18}}
+    if kind==fixture.OPEN {loop j in 2..6 {if !sense(r,room,&a,80,1,kind,j) {return 19}}}
+    var live=vol.Volume.new(grid);defer live.destroy()
+    var q=diffuse.Raster {owner:555,age:0}
+    let t0=time.now_ns()
+    var tick=0
+    loop tick<610 {
+        if tick==3 {live.relight()}
+        let result=q.step(r,room,&live,scene,eye,tick)
+        if result==capture.Result.Failed || result==capture.Result.Unsupported {return 20}
+        if result==capture.Result.Submitted {
+            if q.step(r,room,&live,scene,eye,tick)!=capture.Result.Busy {return 21}
+            loop !g.capture_ready() {if time.now_ns()-t0>30000000000 {return 22}}
+        }
+        if q.finished==98 {break}
+        tick+=1
+    }
+    let elapsed=time.now_ns()-t0
+    fmt.println("cost,{},{},{},{},{},{},{},{},{}",kind,middle-start,streamed-middle,elapsed,q.finished,q.aborted,q.faces,q.latency,g.live.slots[7].storage.size)
+    if q.finished!=98 || q.aborted!=1 || q.faces!=591 || g.live.ready(7,false) {return 23}
+    if !sense(r,room,&live,tick,2,kind,1) || !sense(r,room,&live,tick,2,kind,0) {return 24}
+    if !g.select_view(1) || g.field.enabled || g.linear_pixels()!=null || !g.select_view(0) || !g.field.enabled || g.linear_pixels()!=null {return 25}
+    return 0
+}
+// Keep the sensor fixed as the observer turns away, opens the door,
+// then returns. Compare dirty-cell deltas with a second, static lattice.
+fn route(r:*render.Renderer,room:*Room) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let scene=room.scene
+    fixture.make(scene,fixture.SEALED)
+    let sensor=fixture.sensor(7)
+    let n=v.vec3(1.0,0.0,0.0)
+    let near=vol.Grid {origin:v.vec3(-3.25,0.5,-1.5),nx:7,ny:5,nz:7,pitch:0.5}
+    let outer=vol.Grid {origin:v.vec3(-4.75,0.0,-3.0),nx:5,ny:3,nz:5,pitch:1.5}
+    var c=vol.Cascades.new(near,outer);defer c.destroy()
+    if c.follow(scene,sensor,0,320,0,8,false)!=320 {return false}
+    var target_red=0.0
+    loop t in 1..121 {
+        let phase=if t<24 {0} else if t<80 {1} else {2}
+        if t==24 || t==80 {
+            fixture.make(scene,if phase==1 {fixture.OPEN} else {fixture.SEALED})
+            target_red=scene.reference(sensor,n,65536).x
+            c.mark(v.vec3(-3.5,0.0,-2.0),v.vec3(0.3,3.0,2.0))
+        }
+        let eye=sensor.add(v.vec3(0.0,0.0,if t>=42 && t<78 {0.65} else {0.0}))
+        let start=time.now_ns()
+        let spent=c.follow(scene,eye,t,8,0,8,false)
+        let end=time.now_ns()
+        if spent>8 || !g.field.bind(909,&c.near,&c.outer,scene.sky,t,1.0,1) {return false}
+        let value=vol.query(&c.near,&c.outer,sensor,n,scene.sky,t)
+        let coarse=c.outer.query(sensor,n,t)
+        let local=c.near.query(sensor,n,t)
+        let ref=target_red
+        // Render from the other side of the room between ticks 42 and 78.
+        let away=t>=42 && t<78
+        let view=if away {v.vec3(0.0,1.5,0.0)} else {v.vec3(-0.75,1.5,0.0)}
+        let target=if away {v.vec3(1.0,1.5,0.0)} else {sensor}
+        r.begin(render.look_at(view,target,0.5),0);g.scene.clear();g.indirect=false
+        if !room.submit(r) {return false}
+        var items=[material.Instance {}]
+        items[0].x[0]=0.05;items[0].x[3]= -1.8;items[0].y[1]=1.1;items[0].y[3]=1.5;items[0].z[2]=1.1
+        if !g.enqueue(room.id,items[0..1]) {return false}
+        r.finish()
+        let data=g.linear_pixels()
+        if data==null || r.failed_gpu {return false}
+        let center=read(data,16*32+16)
+        fmt.println("route,{},{},{},{},{},{},{},{},{},{},{},{}",t,phase,away,ref,value.x,local.light.x,coarse.light.x,center.x,spent,end-start,g.field.uploaded,local.age)
+        if t<24 && value.length()>0.00001 {return false}
+        if t>=40 && t<80 && value.x<0.25 {return false}
+        if t>97 && value.x>0.000001 {return false}
+    }
+    return true
+}
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(32,32) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    var block=geometry.Mesh.new();defer block.destroy()
+    model.block(&block,v.Vec3 {},v.vec3(1.0,1.0,1.0),0.0)
+    let id=g.upload(&block)
+    if id==null {return 3}
+    var scene=tr.Scene.new();defer scene.destroy()
+    var room=Room {id:id,scene:&scene}
+    g.taa=false;g.capture_hdr=true;g.shadows=false
+    loop i in 0..6 {
+        let status=trial(&r,&room,i)
+        if status!=0 {return status}
+    }
+    if !route(&r,&room) {return 26}
+    return 0
+}

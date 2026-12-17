@@ -1,0 +1,149 @@
+//! Device-independent scene extraction. Call sync after edits and before
+//! publishing to readers. World indices and part numbers survive draw sorting.
+use kit.strata3d.assets.world
+use kit.strata3d.assets.spatial
+use kit.strata3d.core.material
+use kit.strata3d.core.lighting
+use kit.strata3d.core.camera
+use kit.math.linalg as v
+use std.mem
+use std.atomic
+use std.vec
+
+var next_part:u64=1
+up type Part = {
+    refs:world.References=world.References {},
+    asset:u32, part:i32, entity:world.Entity, override:bool, id:u64,
+}
+up type Scene = {
+    prior_revision:u64=0,
+    cursor:world.Cursor=world.Cursor {}, tree:spatial.Bvh,
+    identities:vec.Vec[Part], emitters:vec.Vec[i32],
+    slots:vec.Vec[i32], parts:vec.Vec[Part], rows:vec.Vec[material.Instance],
+    changes:vec.Vec[i32], lights:lighting.Rig=lighting.Rig {}, dropped:i64=0,
+    camera:camera.Camera=camera.Camera {}, has_camera:bool=false,
+    rebuilds:u64=0, serial:u64=0,
+}
+up fn Scene.new() -> Scene {
+    return Scene {tree:spatial.Bvh.new(),identities:vec.Vec.new[Part](&mem.heap),emitters:vec.Vec.new[i32](&mem.heap),slots:vec.Vec.new[i32](&mem.heap),
+        rows:vec.Vec.new[material.Instance](&mem.heap),parts:vec.Vec.new[Part](&mem.heap),
+        changes:vec.Vec.new[i32](&mem.heap)}
+}
+up fn Scene.destroy(s:*Scene) {
+    s.tree.destroy(); s.identities.free(); s.emitters.free(); s.slots.free(); s.parts.free(); s.rows.free(); s.changes.free()
+}
+
+fn lights_and_camera(s:*Scene,w:*world.World) {
+    s.lights.clear(); s.dropped=0; s.has_camera=false
+    loop k in 0..s.emitters.len {
+        let i=s.emitters.ptr[k]
+        let n=&w.slots.ptr[i]
+        if !n.alive || (!n.has_light && !n.has_camera) { continue }
+        let e=w.entity_at(i as i32)
+        if !w.effectively_visible(e) { continue }
+        let p=w.world_position(e); let dir=w.world_forward(e)
+        if n.has_camera && (n.camera.primary || !s.has_camera) {
+            s.camera=camera.look_at(p,p.add(dir),n.camera.focal)
+            let vertical=v.vec3(n.world[4],n.world[5],n.world[6])
+            let right=vertical.cross(dir)
+            if right.length()>1e-9 { s.camera.right=right.normalize(); s.camera.vertical=dir.cross(s.camera.right) }
+            s.camera.near=n.camera.near; s.has_camera=true
+        }
+        if n.has_light {
+            let l=n.light; let energy=l.color.scale(l.intensity)
+            var added=false
+            match l.kind {
+                world.LightKind.Directional => { added=s.lights.directional(dir.scale(-1.0),energy) }
+                world.LightKind.Point => { added=s.lights.point(p,l.radius,energy) }
+                world.LightKind.Rectangle => {
+                    let up_axis=v.vec3(n.world[4],n.world[5],n.world[6])
+                    let side=up_axis.cross(dir)
+                    if side.length()>1e-8 {
+                        let x=side.normalize()
+                        added=s.lights.rectangle(p,x.scale(l.width*0.5),dir.cross(x).scale(l.height*0.5),l.radius,energy)
+                    }
+                }
+                world.LightKind.Spot => { added=s.lights.spot(p,dir,l.radius,energy,l.inner_cos,l.outer_cos) }
+            }
+            if !added { s.dropped+=1 }
+        }
+    }
+}
+fn update_row(s:*Scene,w:*world.World,slot:i32,j:i32) {
+    let n=&w.slots.ptr[slot]
+    let m=&n.mesh
+    if s.parts.ptr[j].asset!=m.asset_id || s.parts.ptr[j].part!=m.part_index ||
+       s.parts.ptr[j].refs.instance!=m.refs.instance || s.parts.ptr[j].refs.generation!=m.refs.generation ||
+       !world.entity_eq(s.parts.ptr[j].entity,w.entity_at(slot)) {
+        s.serial+=1
+        let id=atomic.fetch_add(&next_part,1 as u64,atomic.Order.Relaxed)
+        let ceiling:u64=18446744073709551614
+        if id==0 || id>=ceiling {panic("render identity exhausted")}
+        s.parts.ptr[j].id=id
+    }
+    s.parts.ptr[j].refs=m.refs
+    s.parts.ptr[j].asset=m.asset_id; s.parts.ptr[j].part=m.part_index
+    s.parts.ptr[j].entity=w.entity_at(slot)
+    s.parts.ptr[j].override=m.has_override
+    s.identities.ptr[slot]=s.parts.ptr[j]
+    let surface=if m.has_override {m.material_override} else {material.Surface {}}
+    s.rows.ptr[j]=world.mat4_to_instance(n.world,surface)
+    s.changes.push(j)
+}
+up fn Scene.sync(s:*Scene,w:*world.World) {
+    _=w.update_transforms()
+    s.changes.len=0
+    s.prior_revision=s.cursor.revision
+    let fresh= !w.same_membership(s.cursor)
+    if !fresh && w.revision==s.cursor.revision { return }
+    s.tree.refit_from_world(w)
+    let refresh=fresh || w.emitter_revision>s.cursor.revision
+    var environment=refresh
+    if fresh {
+        s.rebuilds+=1
+        // Retain assigned identities by entity slot through topology rebuilds.
+        s.parts.len=0; s.parts.reserve(s.tree.items.len)
+        loop s.identities.len<w.slots.len {
+            s.identities.push(Part {asset:0,part:0,entity:world.INVALID_ENTITY,override:false,id:0})
+        }
+        s.rows.len=0; s.rows.reserve(s.tree.items.len)
+        let old_len=s.slots.len
+        if old_len<w.slots.len { s.slots.reserve(w.slots.len-old_len) }
+        s.slots.len=w.slots.len
+        loop i in 0..w.slots.len {
+            s.slots.ptr[i]= -1
+            if s.tree.by_entity.ptr[i]<0 { continue }
+            let j=s.rows.len as i32
+            s.slots.ptr[i]=j
+            s.parts.push(s.identities.ptr[i])
+            s.rows.push(material.Instance {})
+            update_row(s,w,i as i32,j)
+        }
+    } else if !w.incremental(s.cursor) {
+        // The ring wrapped. Recover edits without changing row order or identities.
+        environment=true
+        loop j in 0..s.parts.len {
+            let slot=s.parts.ptr[j].entity.index
+            if w.slots.ptr[slot].row_revision>s.cursor.revision { update_row(s,w,slot as i32,j as i32) }
+        }
+    } else {
+        loop seq in (s.cursor.revision as i64)..(w.revision as i64) {
+            let c=w.change_at(seq as u64)
+            let n=&w.slots.ptr[c.index]
+            if n.has_camera || n.has_light { environment=true }
+            let row=s.slots.ptr[c.index]
+            if row>=0 && (c.flags & (world.MESH|world.TRANSFORM|world.APPEARANCE))!=0 {
+                update_row(s,w,c.index as i32,row)
+            }
+        }
+    }
+    if refresh {
+        s.emitters.len=0
+        loop i in 0..w.slots.len {
+            let node=&w.slots.ptr[i]
+            if node.alive && (node.has_camera || node.has_light) {s.emitters.push(i as i32)}
+        }
+    }
+    if environment { lights_and_camera(s,w) }
+    s.cursor=w.cursor()
+}

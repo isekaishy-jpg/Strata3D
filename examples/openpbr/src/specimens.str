@@ -1,0 +1,296 @@
+//! Procedural aircraft and coastal study fixtures.
+use std.mem
+use std.math as m
+use kit.math.linalg as la
+use kit.openpbr.color as opcol
+use kit.openpbr.surface as opsurf
+use kit.openpbr.paint as oppnt
+use kit.openpbr.texture as optex
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.core.texture
+use kit.strata3d.gpu.vulkan
+
+// -----------------------------------------------------------------------------
+// Standalone Specimen 1: Curved Racing Aircraft Panel
+// Curved painted airfoil skin, inset flush panel seam, countersunk fastener,
+// and chamfered brushed aluminium leading edge!
+
+up fn build_aircraft_panel(cols: i64, rows: i64) -> geometry.Mesh {
+    var mesh = geometry.Mesh.new()
+    let nx = if cols < 8 { 8 } else { cols }
+    let ny = if rows < 8 { 8 } else { rows }
+
+    loop j in 0..(ny + 1) {
+        let v = (j as f64) / (ny as f64)
+        let y = (v - 0.5) * 1.10
+        loop i in 0..(nx + 1) {
+            let u = (i as f64) / (nx as f64)
+            let x = (u - 0.5) * 1.50
+            // Smooth aerodynamic fuselage curvature + chamfered brushed leading edge (u < 0.14)
+            var z = 0.22 * m.cos((u - 0.5) * 1.85) + 0.08 * m.cos((v - 0.5) * 1.6) - 0.12
+            if u < 0.14 {
+                let edge_t = (0.14 - u) / 0.14
+                z -= 0.045 * edge_t * edge_t
+            }
+            // Inset flush panel seam at u = 0.56
+            let ds = m.abs_f64(u - 0.56)
+            if ds < 0.018 {
+                let st = 1.0 - ds / 0.018
+                z -= 0.014 * st * st
+            }
+            // Countersunk fastener bosses at (0.34, 0.28) and (0.34, 0.72) and (0.76, 0.50)
+            let fx = [0.34, 0.34, 0.76]
+            let fy = [0.28, 0.72, 0.50]
+            loop fk in 0..3 {
+                let dx = (u - fx[fk]) * 1.50
+                let dy = (v - fy[fk]) * 1.10
+                let dr = m.sqrt(dx * dx + dy * dy)
+                if dr < 0.055 {
+                    let ft = 1.0 - dr / 0.055
+                    z -= 0.010 * ft
+                    if dr < 0.032 { z += 0.007 * (1.0 - dr / 0.032) }
+                }
+            }
+            // Analytic-ish smooth normal & tangent along brushed U direction
+            let dz_dx = -0.22 * 1.85 * m.sin((u - 0.5) * 1.85) / 1.50
+            let dz_dy = -0.08 * 1.6 * m.sin((v - 0.5) * 1.6) / 1.10
+            let n = la.vec3(-dz_dx, -dz_dy, 1.0).normalize()
+            let t = la.vec3(1.0, 0.0, dz_dx).normalize()
+            let _ = mesh.add(la.vec3(x, y, z), n, t, u, v)
+            if i > 0 && j > 0 {
+                let d = (mesh.vertices.len - 1) as u32
+                let k = d - (nx + 1) as u32
+                mesh.face(k - 1, d, k)
+                mesh.face(k - 1, d - 1, d)
+            }
+        }
+    }
+    return mesh
+}
+
+// -----------------------------------------------------------------------------
+// Standalone Specimen 2: Original Coastal Terrain Patch with Deliberate Tile Seam at x = 0!
+// Two abutting chunks (left u in [0, 0.5], right u in [0.5, 1.0]) sharing exact boundary
+// positions at x = 0 with duplicated vertices so seam-continuous vertex painting & LOD
+// reprojection are tested on real split-seam geometry!
+
+fn coastal_height(x: f64, z: f64) -> f64 {
+    return 0.24 * m.sin(x * 1.6 + 0.3) * m.cos(z * 1.4) +
+           0.11 * m.cos(x * 3.1 - z * 2.2) +
+           0.05 * m.sin(x * 6.0 + z * 5.0)
+}
+
+up fn build_coastal_terrain_patch(half_res: i64) -> geometry.Mesh {
+    var mesh = geometry.Mesh.new()
+    let hr = if half_res < 4 { 4 } else { half_res }
+    let ny = hr * 2
+
+    // Build two separate chunk halves (left: x in [-1.0, 0.0], right: x in [0.0, 1.0])
+    // so vertices along x = 0 are intentionally duplicated across the chunk seam!
+    loop half in 0..2 {
+        let base_v = mesh.vertices.len as u32
+        loop j in 0..(ny + 1) {
+            let v = (j as f64) / (ny as f64)
+            let z = (v - 0.5) * 2.0
+            loop i in 0..(hr + 1) {
+                let lu = (i as f64) / (hr as f64)
+                let u = (half as f64) * 0.5 + lu * 0.5
+                let x = (u - 0.5) * 2.0
+                let y = coastal_height(x, z)
+                let eps = 0.01
+                let dhx = (coastal_height(x + eps, z) - coastal_height(x - eps, z)) / (2.0 * eps)
+                let dhz = (coastal_height(x, z + eps) - coastal_height(x, z - eps)) / (2.0 * eps)
+                let n = la.vec3(-dhx, 1.0, -dhz).normalize()
+                let t = la.vec3(1.0, dhx, 0.0).normalize()
+                let _ = mesh.add(la.vec3(x, y, z), n, t, u, v)
+                if i > 0 && j > 0 {
+                    let idx = base_v + (j * (hr + 1) + i) as u32
+                    let prev = idx - (hr + 1) as u32
+                    mesh.face(prev - 1, prev, idx)
+                    mesh.face(prev - 1, idx, idx - 1)
+                }
+            }
+        }
+    }
+    return mesh
+}
+
+// -----------------------------------------------------------------------------
+// Bake 4-Layer Vertex Paint + OpenPBR Surface Layers into Vulkan Texture Set
+
+fn smooth01(x: f64) -> f64 {
+    let a = opcol.clamp_f64(x, 0.0, 1.0)
+    return a * a * (3.0 - 2.0 * a)
+}
+
+fn to_u8(x: f64) -> u8 {
+    return (opcol.clamp_f64(x, 0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// Bake a 4-layer OpenPBR vertex paint grid onto 256x256 RGBA8 base/normal/orm maps
+/// and upload to Vulkan. The UVs of each specimen must form a non-overlapping chart.
+up fn bake_painted_maps(
+    g: *vulkan.Gpu,
+    mesh: *geometry.Mesh,
+    paint: *oppnt.PaintLayer,
+    layers: *[4]opsurf.Surface,
+    is_panel: bool,
+    previous: u32,
+) -> ?u32 {
+    if !mesh.valid() || paint.vertex_count!=mesh.vertices.len || paint.weights.len!=mesh.vertices.len { return null }
+    let side: i64 = 256
+    var arena = mem.Arena.pages(4194304)
+    defer arena.destroy()
+
+    let bytes = side * side * 4
+    let b_ptr = mem.alloc_array[u8](&arena, bytes)
+    let n_ptr = mem.alloc_array[u8](&arena, bytes)
+    let o_ptr = mem.alloc_array[u8](&arena, bytes)
+
+    var base = texture.Pixels { width: side as u32, height: side as u32, rgba: b_ptr[0..bytes] }
+    var normal = texture.Pixels { width: side as u32, height: side as u32, rgba: n_ptr[0..bytes] }
+    var orm = texture.Pixels { width: side as u32, height: side as u32, rgba: o_ptr[0..bytes] }
+
+
+    // Rasterize the indexed UV triangles at texel centers. This preserves
+    // small strokes between vertices, nonuniform triangulation and UV seams.
+    let grid = mem.alloc_array[[4]f64](&arena,side*side)
+    loop i in 0..(side*side) { grid[i]=[1.0,0.0,0.0,0.0] }
+    loop i in 0..(mesh.indices.len/3) {
+        let ia = mesh.indices.ptr[3*i]
+        let ib = mesh.indices.ptr[3*i+1]
+        let ic = mesh.indices.ptr[3*i+2]
+        let a = mesh.vertices.ptr[ia].uv
+        let b = mesh.vertices.ptr[ib].uv
+        let c = mesh.vertices.ptr[ic].uv
+        let ax = a[0] as f64*side as f64
+        let ay = a[1] as f64*side as f64
+        let bx = b[0] as f64*side as f64-ax
+        let by = b[1] as f64*side as f64-ay
+        let cx = c[0] as f64*side as f64-ax
+        let cy = c[1] as f64*side as f64-ay
+        let det = bx*cy-by*cx
+        if m.abs_f64(det)<1.0e-10 { continue }
+        let left = m.clamp_i64(m.floor(ax+m.min_f64(0.0,m.min_f64(bx,cx))) as i64,0,side)
+        let top = m.clamp_i64(m.floor(ay+m.min_f64(0.0,m.min_f64(by,cy))) as i64,0,side)
+        let right = m.clamp_i64(m.ceil(ax+m.max_f64(0.0,m.max_f64(bx,cx))) as i64,0,side)
+        let bottom = m.clamp_i64(m.ceil(ay+m.max_f64(0.0,m.max_f64(by,cy))) as i64,0,side)
+        loop py in top..bottom {
+            loop px in left..right {
+                let dx = px as f64+0.5-ax
+                let dy = py as f64+0.5-ay
+                let wb = (dx*cy-dy*cx)/det
+                let wc = (dy*bx-dx*by)/det
+                let wa = 1.0-wb-wc
+                if wa< -1.0e-8 || wb< -1.0e-8 || wc< -1.0e-8 { continue }
+                loop k in 0..4 {
+                    grid[py*side+px][k]=paint.weights.ptr[ia][k]*wa+paint.weights.ptr[ib][k]*wb+paint.weights.ptr[ic][k]*wc
+                }
+            }
+        }
+    }
+    loop py in 0..side {
+        let v = (py as f64+0.5)/side as f64
+        loop px in 0..side {
+            let u = (px as f64+0.5)/side as f64
+            let w = optex.normalize_weights4(grid[py*side+px])
+
+            var r = 0.0; var gr = 0.0; var bl = 0.0
+            var rough = 0.0; var metal = 0.0; var ao = 1.0
+            var nx = 0.0; var ny = 0.0
+            loop k in 0..4 {
+                let ls = layers.*[k]
+                r += ls.base_color.r * w[k]
+                gr += ls.base_color.g * w[k]
+                bl += ls.base_color.b * w[k]
+                rough += ls.specular_roughness * w[k]
+                metal += ls.base_metalness * w[k]
+            }
+
+            if is_panel {
+                // Fine multi-frequency brushed aluminium grain (no coarse zebra sine bands!)
+                let h1 = m.sin(v * 613.0 + u * 11.0) * 0.45 + m.sin(v * 1187.0 - u * 7.0) * 0.35 + m.sin(v * 2131.0 + u * 5.0) * 0.20
+                let grain = h1 * 0.018
+                if u < 0.14 {
+                    r = 0.83 + grain; gr = 0.86 + grain; bl = 0.89 + grain
+                    metal = 0.96; rough = opcol.clamp_f64(0.24 + grain * 1.4, 0.12, 0.45)
+                    ny = grain * 1.2
+                }
+                // Crisp cream racing stripe on painted skin (layer 0 dominant)
+                if w[0] > 0.45 && v > 0.41 && v < 0.59 && u > 0.16 {
+                    let mix_s = w[0]
+                    r = r * (1.0 - mix_s) + 0.92 * mix_s
+                    gr = gr * (1.0 - mix_s) + 0.88 * mix_s
+                    bl = bl * (1.0 - mix_s) + 0.76 * mix_s
+                }
+                // Inset flush seam darkening & groove normal
+                let ds = m.abs_f64(u - 0.56)
+                if ds < 0.014 {
+                    ao = 0.30 + 0.70 * (ds / 0.014)
+                    nx = if u < 0.56 { 0.42 } else { -0.42 }
+                }
+                // Fine brushed grain on worn metal (layer 1)
+                if w[1] > 0.10 {
+                    rough = opcol.clamp_f64(rough + grain * 1.6 * w[1], 0.10, 0.92)
+                    ny += grain * 1.1 * w[1]
+                }
+                // 3 countersunk machined titanium fasteners with recessed cross-slots!
+                let fx = [0.34, 0.34, 0.76]
+                let fy = [0.28, 0.72, 0.50]
+                loop fk in 0..3 {
+                    let dx = (u - fx[fk]) * 1.50
+                    let dy = (v - fy[fk]) * 1.10
+                    let dr = m.sqrt(dx * dx + dy * dy)
+                    if dr < 0.048 {
+                        if dr > 0.033 {
+                            // Dark countersunk bevel ring
+                            ao = 0.35; r *= 0.35; gr *= 0.35; bl *= 0.35; rough = 0.55
+                            nx = (dx / m.max_f64(dr, 1.0e-5)) * 0.55
+                            ny = (dy / m.max_f64(dr, 1.0e-5)) * 0.55
+                        } else {
+                            // Brushed titanium fastener head
+                            r = 0.74; gr = 0.77; bl = 0.80; metal = 0.94; rough = 0.28; ao = 0.95
+                            if (m.abs_f64(dx) < 0.0055 && m.abs_f64(dy) < 0.021) || (m.abs_f64(dy) < 0.0055 && m.abs_f64(dx) < 0.021) {
+                                // Recessed drive cross-slot
+                                r = 0.12; gr = 0.13; bl = 0.15; metal = 0.4; rough = 0.75; ao = 0.25
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Organic multi-octave coastal micro-relief (no periodic waffle grid!)
+                let n1 = m.sin(u * 29.0 + v * 17.0) * m.cos(v * 31.0 - u * 13.0)
+                let n2 = m.sin(u * 73.0 - v * 59.0 + 1.3) * m.cos(u * 47.0 + v * 83.0)
+                let n3 = m.sin(u * 151.0 + v * 137.0 + 2.7) * 0.5
+                let micro = (n1 * 0.50 + n2 * 0.32 + n3 * 0.18) * 0.09
+                nx = micro * (0.45 + 0.55 * w[1])
+                ny = (n2 * 0.55 - n1 * 0.45) * 0.08
+                r = opcol.clamp_f64(r * (1.0 + micro * 0.7), 0.0, 1.0)
+                gr = opcol.clamp_f64(gr * (1.0 + micro * 0.7), 0.0, 1.0)
+                bl = opcol.clamp_f64(bl * (1.0 + micro * 0.7), 0.0, 1.0)
+                // Wet rock (layer 0) gets darker & glossier
+                if w[0] > 0.2 { rough = opcol.clamp_f64(rough * (1.0 - 0.35 * w[0]), 0.08, 0.95) }
+            }
+
+            let nz = m.sqrt(m.max_f64(0.05, 1.0 - opcol.clamp_f64(nx * nx + ny * ny, 0.0, 0.95)))
+            let idx = (py * side + px) * 4
+            // Base is uploaded as sRGB!
+            base.rgba[idx]     = to_u8(opcol.linear_to_srgb_scalar(r))
+            base.rgba[idx + 1] = to_u8(opcol.linear_to_srgb_scalar(gr))
+            base.rgba[idx + 2] = to_u8(opcol.linear_to_srgb_scalar(bl))
+            base.rgba[idx + 3] = 255
+            // Normal & ORM are linear data maps!
+            normal.rgba[idx]     = to_u8(nx * 0.5 + 0.5)
+            normal.rgba[idx + 1] = to_u8(ny * 0.5 + 0.5)
+            normal.rgba[idx + 2] = to_u8(nz * 0.5 + 0.5)
+            normal.rgba[idx + 3] = 255
+            orm.rgba[idx]     = to_u8(ao)
+            orm.rgba[idx + 1] = to_u8(opcol.clamp_f64(rough, 0.055, 1.0))
+            orm.rgba[idx + 2] = to_u8(opcol.clamp_f64(metal, 0.0, 1.0))
+            // Expose the top paint layer through ORM alpha. Bare metal has no lacquer.
+            orm.rgba[idx + 3] = if is_panel && (u < 0.14 || metal > 0.90) { 0 } else { to_u8(w[0]) }
+        }
+    }
+    return g.paint_maps(previous,&base,&normal,&orm)
+}

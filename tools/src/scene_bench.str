@@ -1,0 +1,58 @@
+//! Headless transform timings including the mutation cost. No mesh or GPU setup.
+use kit.strata3d.assets.world
+use kit.strata3d.gpu.world as storage
+use kit.math.linalg as v
+use std.time
+use std.fmt
+
+fn measure(n:i64,shape:i64) {
+    var w=world.World.new(); defer w.destroy()
+    // Reuse the renderer's counting allocator. Only scratch owns memory
+    // at construction. Reallocate it before starting the measurements.
+    var heap=storage.Heap {}
+    w.scratch.free()
+    w.slots.alloc=&heap; w.free_list.alloc=&heap; w.changes.alloc=&heap
+    w.pending.alloc=&heap; w.scratch.alloc=&heap
+    w.scratch.reserve(128)
+    loop i in 0..n {
+        let e=w.spawn("node")
+        // Bounded depth avoids quadratic fixture setup. Each tree has 64 nodes.
+        if shape!=0 && i%64!=0 {
+            let parent=if shape==1 {i-i%64} else {i-1}
+            assert(w.set_parent(e,w.entity_at(parent as i32)))
+        }
+    }
+    assert(w.update_transforms()==n)
+    let counts=[0 as i64,1,n/100,n/10,n]
+    loop trial in 0..5 {
+        let edits=counts[trial]
+        var cost=[0 as i64;40]
+        var changed:i64=0
+        var visited:i64=0; var calls=heap.calls
+        loop k in 0..44 {
+            if k==4 {calls=heap.calls}
+            let start=time.now_ns()
+            loop j in 0..edits {
+                let e=w.entity_at(((j*7919+k*331)%n) as i32)
+                assert(w.set_position(e,v.vec3(k as f64,trial as f64,1.0)))
+            }
+            let updated=w.update_transforms()
+            let ns=time.now_ns()-start
+            if k>=4 {
+                changed+=updated
+                visited+=w.visited
+                var i=k-4
+                loop i>0 && cost[i-1]>ns {cost[i]=cost[i-1]; i-=1}
+                cost[i]=ns
+            }
+        }
+        if edits==0 {assert(visited==0 && heap.calls==calls)}
+        fmt.println("{},{},{},{},{},{},{},{},{}",n,shape,edits,changed/40,cost[19],cost[37],cost[39],visited/40,heap.calls-calls)
+    }
+}
+up fn main() -> i64 {
+    fmt.println("entities,shape,edits,changed,p50_ns,p95_ns,p99_ns,visited,allocations_total")
+    let sizes=[100 as i64,10000,100000]
+    loop s in 0..3 { loop i in 0..3 { measure(sizes[i],s) } }
+    return 0
+}

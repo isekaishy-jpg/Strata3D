@@ -1,0 +1,279 @@
+//! Persistent user preferences and capability negotiation. Camera, authored
+//! lighting, app styling and experimental overrides stay outside this record.
+use std.fs
+use std.mem
+use std.fmt
+
+up type Quality = | Economy | Balanced | High | Ultra
+// Scene authors request features per view. Players may disable expensive
+// effects globally or per view without altering the saved sky, probe or art.
+up let SKY:u32=1
+up let OCEAN:u32=2
+up let PROBE:u32=4
+up let MIRROR:u32=8
+up let TRACE:u32=16
+up let CONTACT:u32=32
+up let SPECULAR:u32=64
+up let STABLE:u32=128
+up let ALPHA:u32=256
+up let WEIGHTED:u32=512
+up let FINISH:u32=1024
+up let DIFFUSE:u32=2048
+up let VOLUME:u32=4096
+up let CLOUDS:u32=8192
+up let OCCLUSION:u32=16384
+up let ALL:u32=32767
+up let NATIVE:u32=0
+up let RECONSTRUCT:u32=1
+up let AUTOMATIC:u32=2
+// Post-process anti-aliasing, independent of MSAA (`samples`) and TAA (`taa`).
+up let POST_AA_NONE:u32=0
+up let POST_AA_FXAA:u32=1
+up type Override={mask:u32=0,value:u32=0,mode:?u32=null,percent:?u32=null,target_us:?u32=null}
+up fn Override.select(o:Override,defaults:u32) -> u32 {
+    return ((defaults & (ALL^o.mask))|(o.value&o.mask))&ALL
+}
+up type RenderSettings = {
+    samples:u32=1, vsync:bool=true, scale:u32=100, fps:u32=0,
+    shadows:bool=true, resolution:u32=512, cascades:u32=1, adaptive:bool=false,
+    ao:bool=true, gi:bool=true, half:bool=true, sectors:bool=false,
+    taa:bool=true, denoise:bool=false, hybrid:bool=true, clustered:bool=true,
+    anisotropy:u32=8, texture_mb:u32=512, lod_pixels:u32=0,
+    profile:bool=false, fullscreen:bool=false, window_width:u32=0,
+    trim_mb:u32=512,
+    effects:u32=ALL,targets_mb:u32=0,history_mb:u32=0,probe_mb:u32=0,
+    upload_mb:u32=0,particle_kb:u32=0,palette_mb:u32=0,
+    // volume_mb: 32 MB by default (F6); a larger grid is coarsened to fit, 0 is unbounded.
+    field_mb:u32=0,volume_mb:u32=32,stream_mb:u32=0,
+    mode:u32=NATIVE,percent:u32=75,target_us:u32=8333,
+    compute_ao:bool=false,multiscatter:bool=false,
+    post_aa:u32=POST_AA_NONE,
+}
+up fn Override.quality(o:Override,base:RenderSettings) -> RenderSettings {
+    var s=base
+    s.effects=o.select(s.effects)
+    let mode=o.mode;let scale=o.percent;let target=o.target_us
+    if mode!=null {s.mode=mode}
+    if scale!=null {s.percent=scale}
+    if target!=null {s.target_us=target}
+    return s
+}
+up fn preset(level:Quality) -> RenderSettings {
+    match level {
+        Quality.Economy => { return RenderSettings {scale:75,ao:false,gi:false,taa:false,resolution:256,texture_mb:256,anisotropy:2,lod_pixels:2} }
+        Quality.Balanced => { return RenderSettings {gi:false,resolution:256,anisotropy:4,lod_pixels:1} }
+        Quality.High => { return RenderSettings {} }
+        Quality.Ultra => { return RenderSettings {half:false,cascades:2,resolution:1024,anisotropy:16,texture_mb:1024,denoise:true} }
+    }
+}
+up fn valid(s:RenderSettings) -> bool {
+    return (s.samples==1 || s.samples==2 || s.samples==4) && s.scale>=50 && s.scale<=100 &&
+        (s.resolution==128 || s.resolution==256 || s.resolution==512 || s.resolution==1024) &&
+        s.cascades>=1 && s.cascades<=4 && s.fps<=1000 && s.anisotropy>=1 && s.anisotropy<=16 &&
+        s.texture_mb>=1 && s.texture_mb<=32768 && s.lod_pixels<=16 && s.trim_mb<=32768 &&
+        s.effects<=ALL && s.targets_mb<=32768 && s.history_mb<=32768 && s.probe_mb<=32768 &&
+        s.upload_mb<=32768 && s.particle_kb<=1048576 && s.palette_mb<=32768 &&
+        s.field_mb<=32768 && s.volume_mb<=32768 && s.stream_mb<=32768 &&
+        s.mode<=AUTOMATIC && s.post_aa<=POST_AA_FXAA && s.percent>=50 && s.percent<=100 && s.target_us>=250 && s.target_us<=1000000 &&
+        (s.window_width==0 || (s.window_width>=480 && s.window_width<=8192))
+}
+up type Capabilities = {
+    reconstruct:bool=false,compute_ao:bool=false,
+    gpu:bool=false, windowed:bool=false, samples:u32=1, shadow:bool=false,
+    indirect:bool=false, taa:bool=false, denoise:bool=false, clusters:bool=false,
+    anisotropy:u32=1, timestamps:bool=false, immediate:bool=false, hdr_working:bool=false,
+    post_aa:bool=false,
+}
+up let SAMPLES:u32=1
+up let SHADOWS:u32=2
+up let INDIRECT:u32=4
+up let TEMPORAL:u32=8
+up let FILTER:u32=16
+up let HYBRID:u32=32
+up let SCALE:u32=64
+up let ANISOTROPY:u32=128
+up let SYNC:u32=256
+up let CLUSTERS:u32=512
+up let CPU:u32=1024
+up let RESOLVE:u32=2048
+up let NO_CLOCK:u32=4096
+up let COMPUTE:u32=8192
+up let POST_AA:u32=16384
+up type Effective = {
+    value:RenderSettings=RenderSettings {}, reasons:u32=0,
+    caps:Capabilities=Capabilities {}, revision:u64=0,
+}
+up fn resolve(want:RenderSettings,c:Capabilities) -> Effective {
+    var out=Effective {value:want,caps:c}
+    let s=&out.value
+    if !c.gpu { out.reasons=CPU }
+    if s.samples!=c.samples { s.samples=c.samples; out.reasons=out.reasons|SAMPLES }
+    if s.shadows && !c.shadow { s.shadows=false; out.reasons=out.reasons|SHADOWS }
+    if (s.ao || s.gi) && !c.indirect { s.ao=false; s.gi=false; out.reasons=out.reasons|INDIRECT }
+    if s.taa && !c.taa { s.taa=false; out.reasons=out.reasons|TEMPORAL }
+    if s.denoise && (!s.taa || !(s.ao || s.gi) || !c.denoise) { s.denoise=false; out.reasons=out.reasons|FILTER }
+    // Hybrid shades the scene once. Without GI it still does (the gather runs with NO_GI and
+    // compose adds direct, ambient and AO); falling back here shaded everything twice, 3x the
+    // GPU time. Only MSAA, which the hybrid targets do not resolve, still needs the forward path.
+    if s.hybrid && s.samples!=1 { s.hybrid=false; out.reasons=out.reasons|HYBRID }
+    if s.scale!=100 && !c.windowed { s.scale=100; out.reasons=out.reasons|SCALE }
+    if s.mode!=NATIVE && (!c.reconstruct || !s.taa || s.scale!=100 || !c.gpu) {
+        s.mode=NATIVE;out.reasons=out.reasons|RESOLVE
+    }
+    if s.mode==AUTOMATIC && !c.timestamps {s.mode=RECONSTRUCT;out.reasons=out.reasons|NO_CLOCK}
+    if s.compute_ao && !c.compute_ao {s.compute_ao=false;out.reasons=out.reasons|COMPUTE}
+    if s.post_aa!=POST_AA_NONE && !c.post_aa {s.post_aa=POST_AA_NONE;out.reasons=out.reasons|POST_AA}
+    if !c.gpu {s.multiscatter=false}
+    if s.anisotropy>c.anisotropy { s.anisotropy=c.anisotropy; out.reasons=out.reasons|ANISOTROPY }
+    if !s.vsync && c.windowed && !c.immediate { s.vsync=true; out.reasons=out.reasons|SYNC }
+    if s.clustered && !c.clusters { s.clustered=false; out.reasons=out.reasons|CLUSTERS }
+    return out
+}
+
+up type Change = | Immediate | ResetHistory | RebuildTargets | Swapchain | Recreate
+up fn change(a:RenderSettings,b:RenderSettings) -> Change {
+    if a.samples!=b.samples || a.anisotropy!=b.anisotropy { return Change.Recreate }
+    if a.vsync!=b.vsync || a.fullscreen!=b.fullscreen || a.window_width!=b.window_width { return Change.Swapchain }
+    if a.scale!=b.scale { return Change.RebuildTargets }
+    if a.mode!=b.mode || a.multiscatter!=b.multiscatter || a.compute_ao!=b.compute_ao || a.taa!=b.taa || a.ao!=b.ao || a.gi!=b.gi || a.half!=b.half || a.denoise!=b.denoise ||
+       a.hybrid!=b.hybrid || a.sectors!=b.sectors || a.shadows!=b.shadows || a.resolution!=b.resolution ||
+       a.cascades!=b.cascades || a.adaptive!=b.adaptive || a.lod_pixels!=b.lod_pixels { return Change.ResetHistory }
+    return Change.Immediate
+}
+
+// Explicit little-endian words avoid padding and bool ABI dependencies.
+// Version one lacked the cache budget. Newer versions fail closed.
+fn checksum(words:*u32,n:i64) -> u32 {
+    var h:u32=2166136261
+    loop i in 0..n { h=(h^words[i])*%16777619 }
+    return h
+}
+fn flag(b:bool) -> u32 { return if b {1} else {0} }
+up fn encode(s:RenderSettings) -> [42]u32 {
+    var w=[0x47334453 as u32,5 as u32,s.samples,flag(s.vsync),s.scale,s.fps,
+        flag(s.shadows),s.resolution,s.cascades,flag(s.adaptive),flag(s.ao),flag(s.gi),flag(s.half),
+        flag(s.sectors),flag(s.taa),flag(s.denoise),flag(s.hybrid),flag(s.clustered),
+        s.anisotropy,s.texture_mb,s.lod_pixels,flag(s.profile),flag(s.fullscreen),s.window_width,s.trim_mb,
+        s.effects,s.targets_mb,s.history_mb,s.probe_mb,s.upload_mb,s.particle_kb,s.palette_mb,
+        s.field_mb,s.volume_mb,s.stream_mb,s.mode,s.percent,s.target_us,flag(s.compute_ao),flag(s.multiscatter),s.post_aa,0 as u32]
+    w[41]=checksum(&w[0],41)
+    return w
+}
+up fn decode(data:str) -> ?RenderSettings {
+    if data.len!=168 && data.len!=164 && data.len!=132 && data.len!=104 && data.len!=100 { return null }
+    var w=[0 as u32;42]
+    mem.copy_bytes(&w[0] as *u8,data.ptr,data.len)
+    if w[0]!=0x47334453 || !((w[1]==5 && data.len==168) || (w[1]==4 && data.len==164) || (w[1]==3 && data.len==132) || (w[1]==2 && data.len==104) || (w[1]==1 && data.len==100)) { return null }
+    let end=data.len/4-1
+    if checksum(&w[0],end)!=w[end] { return null }
+    if end==24 { w[24]=512 }
+    if end<32 {w[25]=ALL}
+    if end==32 {
+        if w[25]>2047 {return null}
+        w[25]=w[25]|(ALL^2047)
+    }
+    if end<40 {w[32]=0;w[36]=75;w[37]=8333}
+    // Version four and older had no post-process anti-aliasing (word 40 held the checksum).
+    if end<41 {w[40]=0}
+    if w[38]>1 || w[39]>1 {return null}
+    loop i in 3..23 { if (i==3 || i==6 || (i>=9 && i<=17) || i>=21) && w[i]>1 { return null } }
+    let s=RenderSettings {samples:w[2],vsync:w[3]!=0,scale:w[4],fps:w[5],shadows:w[6]!=0,resolution:w[7],cascades:w[8],
+        adaptive:w[9]!=0,ao:w[10]!=0,gi:w[11]!=0,half:w[12]!=0,sectors:w[13]!=0,taa:w[14]!=0,denoise:w[15]!=0,
+        hybrid:w[16]!=0,clustered:w[17]!=0,anisotropy:w[18],texture_mb:w[19],lod_pixels:w[20],profile:w[21]!=0,
+        fullscreen:w[22]!=0,window_width:w[23],trim_mb:w[24],effects:w[25],targets_mb:w[26],history_mb:w[27],
+        probe_mb:w[28],upload_mb:w[29],particle_kb:w[30],palette_mb:w[31],field_mb:w[32],volume_mb:w[33],
+        stream_mb:w[34],mode:w[35],percent:w[36],target_us:w[37],compute_ao:w[38]!=0,multiscatter:w[39]!=0,post_aa:w[40]}
+    if !valid(s) { return null }
+    return s
+}
+up fn load(path:str) -> ?RenderSettings {
+    let size=fs.file_size(path) catch {return null}
+    if size!=168 && size!=164 && size!=132 && size!=100 && size!=104 { return null }
+    var arena=mem.Arena.new(&mem.heap); defer arena.destroy()
+    let raw=fs.read_file(path,&arena) catch {return null}
+    return decode(raw)
+}
+up fn save(path:str,s:RenderSettings) -> bool {
+    if !valid(s) { return false }
+    var arena=mem.Arena.new(&mem.heap); defer arena.destroy()
+    let tmp=fmt.format(&arena,"{}.tmp",path)
+    let w=encode(s)
+    let raw=&w[0] as *u8
+    defer { _=fs.delete_file(tmp) }
+    let n=fs.write_file(tmp,raw[0..168]) catch {return false}
+    if n!=168 { return false }
+    fs.rename_file(tmp,path) catch {return false}
+    return true
+}
+test "settings migrate and reject damage, negotiate fallback and classify transitions" {
+    let s=preset(Quality.Ultra)
+    var words=encode(s)
+    let raw=&words[0] as *u8
+    let actual=decode(raw[0..168])
+    assert(actual!=null && actual.effects==ALL)
+    words[1]=3;words[25]=SKY;words[32]=checksum(&words[0],32)
+    let v3=decode(raw[0..132])
+    assert(v3!=null && v3.effects==(SKY|(ALL^2047)) && v3.percent==75 && v3.field_mb==0)
+    words[25]=2048;words[32]=checksum(&words[0],32)
+    assert(decode(raw[0..132])==null)
+    words[1]=2;words[25]=checksum(&words[0],25)
+    let copy=decode(raw[0..104])
+    assert(copy!=null && copy.cascades==2 && copy.denoise)
+    words[3]=2
+    assert(decode(raw[0..104])==null)
+    words[3]=1; words[1]=1; words[24]=checksum(&words[0],24)
+    let old=decode(raw[0..100])
+    assert(old!=null && old.trim_mb==512)
+    let cpu=resolve(s,Capabilities {})
+    assert(!cpu.value.taa && !cpu.value.gi && (cpu.reasons&CPU)!=0)
+    assert(change(s,RenderSettings {samples:4})==Change.Recreate)
+    assert(!valid(RenderSettings {scale:0}))
+}
+
+test "per view effect overrides preserve unrelated user choices" {
+    let options=Override {mask:SKY|PROBE,value:PROBE}
+    assert(options.select(SKY|MIRROR)==(PROBE|MIRROR))
+    var s=RenderSettings {effects:OCEAN|PROBE,history_mb:128,targets_mb:240}
+    let bytes=encode(s)
+    let copy=decode((&bytes[0] as *u8)[0..168])
+    assert(copy!=null && copy.targets_mb==240 && copy.effects==(OCEAN|PROBE) && copy.history_mb==128)
+}
+
+test "version four separates authored effects, view choices, and timestamp support" {
+    var s=RenderSettings {mode:AUTOMATIC,percent:63,field_mb:8,volume_mb:16,stream_mb:32,compute_ao:true}
+    var w=encode(s)
+    let p=&w[0] as *u8
+    let restored=decode(p[0..168])
+    assert(restored!=null && restored.compute_ao && restored.volume_mb==16 && restored.mode==AUTOMATIC)
+    w[1]=6;w[41]=checksum(&w[0],41)
+    assert(decode(p[0..168])==null)
+    w[1]=5;w[39]=2;w[41]=checksum(&w[0],41)
+    assert(decode(p[0..168])==null)
+    w[39]=0
+    let view=Override {mask:VOLUME,percent:92}
+    let q=view.quality(s)
+    assert(q.percent==92 && s.percent==63 && (q.effects&VOLUME)==0)
+    let no_clock=resolve(q,Capabilities {gpu:true,taa:true,reconstruct:true})
+    assert(no_clock.value.mode==RECONSTRUCT && (no_clock.reasons&NO_CLOCK)!=0 && !no_clock.value.compute_ao)
+    assert(resolve(q,Capabilities {}).value.mode==NATIVE)
+    s.percent=49;assert(!valid(s))
+}
+
+test "version five adds post-process anti-aliasing and still reads version four" {
+    let s=RenderSettings {post_aa:POST_AA_FXAA,taa:false}
+    var w=encode(s)
+    let p=&w[0] as *u8
+    let restored=decode(p[0..168])
+    assert(restored!=null && restored.post_aa==POST_AA_FXAA && !restored.taa)
+    w[40]=2;w[41]=checksum(&w[0],41)
+    assert(decode(p[0..168])==null)
+    // A version four file: the same words up to multiscatter, then its checksum.
+    w[1]=4;w[40]=checksum(&w[0],40)
+    let old=decode(p[0..164])
+    assert(old!=null && old.post_aa==POST_AA_NONE && !old.taa)
+    let gpu=resolve(s,Capabilities {gpu:true,samples:1,post_aa:true})
+    assert(gpu.value.post_aa==POST_AA_FXAA && (gpu.reasons&POST_AA)==0)
+    let cpu=resolve(s,Capabilities {})
+    assert(cpu.value.post_aa==POST_AA_NONE && (cpu.reasons&POST_AA)!=0)
+    assert(change(s,RenderSettings {taa:false})==Change.Immediate)
+}

@@ -1,0 +1,335 @@
+//! Headless sky parameters. Distances in metres, wind in m/s, angles in radians.
+use kit.procgen.noise
+use kit.strata3d.core.media
+use kit.math.linalg as v
+use std.math as m
+
+up type Weather = {
+    elevation:f64=0.54,azimuth:f64=0.7,irradiance:f64=4.2,
+    haze:f64=0.0018, falloff:f64=0.016, tint:v.Vec3=v.vec3(0.52,0.68,0.89),
+    wind:v.Vec3=v.vec3(12.0,0.0,4.0),coverage:f64=0.48,height:f64=1800.0,
+    shadow:f64=0.35, aerosol:f64=0.004, cirrus:f64=0.17,
+}
+up fn Weather.sun(w:*Weather) -> v.Vec3 {
+    return v.vec3(m.sin(w.azimuth)*m.cos(w.elevation),m.sin(w.elevation),m.cos(w.azimuth)*m.cos(w.elevation))
+}
+// Sea-level optical depth of the sun's ray at sun cosine mu (km × relative density): air and
+// aerosol, the spherical column `columns` tabulates, integrated directly for one angle.
+fn sun_depth(mu:f64) -> v.Vec3 {
+    let radius=6371.0
+    let b=radius*mu
+    let step=(m.sqrt(b*b+6471.0*6471.0-radius*radius)-b)/96.0
+    var air=0.0; var mist=0.0
+    loop k in 0..96 {
+        let d=step*(0.5+k as f64)
+        let y=m.sqrt(radius*radius+2.0*b*d+d*d)-radius
+        air+=step*m.exp(-y/8.0); mist+=step*m.exp(-y/1.2)
+    }
+    return v.vec3(air,mist,0.0)
+}
+// Direct sunlight transmitted to sea level (F6): Rayleigh (the sky's β) and aerosol extinction
+// along the sun's spherical path. Zero below the horizon.
+up fn Weather.transmittance(w:*Weather) -> v.Vec3 {
+    let mu=m.sin(w.elevation)
+    if mu<=0.0 {return v.Vec3 {}}
+    let depth=sun_depth(mu)
+    let ext=w.aerosol*1.1
+    return v.vec3(m.exp(-(0.0058*depth.x+ext*depth.y)),m.exp(-(0.0135*depth.x+ext*depth.y)),
+        m.exp(-(0.0331*depth.x+ext*depth.y)))
+}
+// The sun light's illuminance: `irradiance` at the zenith, white there, and the atmosphere's
+// transmittance relative to the zenith's at any other height, so a low sun dims and reddens as
+// real air makes it (F6; this replaced a tint curve and a horizon ramp).
+up fn Weather.energy(w:*Weather) -> v.Vec3 {
+    let t=w.transmittance()
+    var noon=w.*
+    noon.elevation=1.5707963267948966
+    let z=noon.transmittance()
+    return v.vec3(t.x/z.x,t.y/z.y,t.z/z.z).scale(w.irradiance)
+}
+up fn blend(a:Weather,b:Weather,t:f64) -> Weather {
+    let u=m.max_f64(0.0,m.min_f64(t,1.0)); let h=1.0-u
+    let turn=b.azimuth-a.azimuth
+    let angle=turn-6.283185307179586*m.floor((turn+3.141592653589793)/6.283185307179586)
+    return Weather {elevation:h*a.elevation+u*b.elevation,azimuth:a.azimuth+angle*u,
+        irradiance:h*a.irradiance+u*b.irradiance,haze:h*a.haze+u*b.haze,falloff:h*a.falloff+u*b.falloff,
+        tint:a.tint.lerp(b.tint,u),wind:a.wind.lerp(b.wind,u),coverage:h*a.coverage+u*b.coverage,
+        height:h*a.height+u*b.height,shadow:h*a.shadow+u*b.shadow,cirrus:h*a.cirrus+u*b.cirrus,aerosol:h*a.aerosol+u*b.aerosol}
+}
+// Column optical depth along the solar ray for a spherical atmosphere.
+// Encode optical path length, keeping wavelength coefficients editable.
+up type Columns = { samples:[32][4]f32=[[0.0;4];32] }
+up fn columns() -> Columns {
+    var result=Columns {}
+    loop j in 0..4 {
+        let h=(j*j) as f64*8.0
+        let radius=6371.0+h
+        loop i in 0..8 {
+            let mu=(i*i) as f64/49.0
+            let b=radius*mu
+            let step=(m.sqrt(b*b+6471.0*6471.0-radius*radius)-b)/96.0
+            var air=0.0; var mist=0.0
+            loop k in 0..96 {
+                let d=step*(0.5+k as f64)
+                let y=m.sqrt(radius*radius+2.0*b*d+d*d)-6371.0
+                air+=step*m.exp(-y/8.0); mist+=step*m.exp(-y/1.2)
+            }
+            result.samples[8*j+i]=[air as f32,mist as f32,0.0,0.0]
+        }
+    }
+    return result
+}
+test "sun paths and weather at dawn remain continuous across north" {
+    let c=columns()
+    assert(c.samples[0][0]>c.samples[7][0] && c.samples[7][0]>7.9 && c.samples[7][0]<8.1)
+    let w=blend(Weather {azimuth:6.2},Weather {azimuth:0.1},0.5)
+    assert(w.sun().z>0.8)
+}
+
+// A wrapped 16x16 shadow tile in cloud coordinates. Sun movement and wind
+// move the projection, so only weather transitions require recaching.
+up type ShadowTile = {
+    generation:i64=0, coverage:f64=0.0, packed:[16][4]u32=[[0;4];16],
+}
+up fn ShadowTile.update(t:*ShadowTile,coverage:f64,noise:*[4]f32) {
+    if t.generation!=0 && m.abs_f64(coverage-t.coverage)<0.003 {return}
+    t.generation+=1; t.coverage=coverage
+    loop y in 0..16 {
+        loop j in 0..4 {
+            var bits:u32=0
+            loop i in 0..4 {
+                let d=0.5*(noise[4*y+j][i] as f64-0.5)+coverage
+                let s=m.max_f64(0.0,m.min_f64(1.0,(d-0.48)*5.0))
+                bits=bits | (((s*s*(3.0-2.0*s)*255.0+0.5) as u32)<<(8*i))
+            }
+            t.packed[y][j]=bits
+        }
+    }
+}
+test "cloud shadow cadence ignores subthreshold changes and recaches large transitions" {
+    var tile=ShadowTile {};var noise=[[0.5 as f32;4];64]
+    tile.update(0.4,&noise[0])
+    assert(tile.packed[0][0]==0)
+    tile.update(0.401,&noise[0]);assert(tile.generation==1)
+    tile.update(0.9,&noise[0]);assert(tile.generation==2 && tile.packed[15][3]==4294967295)
+}
+
+// Single period of optical depth, projected to the base of the cloud
+// layer. Advect the lookup in the shader instead of regenerating it.
+up type Projection={
+    tile:ShadowTile=ShadowTile {},sun:v.Vec3=v.Vec3 {},altitude:f64=0.0,depth:f64=0.0,
+    period:f64=0.0,mass:f64=0.0,
+}
+fn smooth(x:f64) -> f64 {let u=m.clamp_f64(x,0.0,1.0);return u*u*(3.0-2.0*u)}
+up fn Projection.refresh(p:*Projection,f:*media.Settings,sun:v.Vec3) {
+    if p.tile.generation!=0 && m.abs_f64(f.coverage-p.tile.coverage)<0.003 &&
+        p.sun.dot(sun)>0.9999 && f.altitude==p.altitude && f.thickness==p.depth &&
+        f.cloud_period==p.period && f.cloud_mass==p.mass {return}
+    p.sun=sun;p.altitude=f.altitude;p.depth=f.thickness;p.period=f.cloud_period;p.mass=f.cloud_mass
+    p.tile.coverage=f.coverage;p.tile.generation+=1
+    let ds=p.depth/(6.0*m.max_f64(0.04,sun.y))
+    loop y in 0..16 {
+        loop j in 0..4 {
+            var bits:u32=0
+            loop i in 0..4 {
+                let start=v.vec3((4*j+i) as f64*p.period/16.0,p.altitude,y as f64*p.period/16.0)
+                var optical=0.0
+                if sun.y>0.01 && f.coverage>0.0 {
+                    loop k in 0..6 {
+                        let h=(k as f64+0.5)/6.0
+                        let q=start.add(sun.scale(ds*(k as f64+0.5))).scale(1.0/p.period)
+                        let a=noise.density_tile(q.x,q.y,q.z,33317)
+                        let band=smooth(h/0.15)*(1.0-smooth((h-0.42)/0.58))
+                        let d=m.clamp_f64((a[0]+f.coverage-1.0)*2.8,0.0,1.0)*band
+                        if d>0.0 {
+                            let e=noise.density_tile(q.x*2.75,q.y*2.75,q.z*2.75,33317)
+                            optical+=ds*p.mass*m.max_f64(0.0,d-0.28*e[1]*(1.0-d))
+                        }
+                    }
+                }
+                bits=bits | ((((1.0-m.exp(-optical))*255.0+0.5) as u32)<<(8*i))
+            }
+            p.tile.packed[y][j]=bits
+        }
+    }
+}
+// At ground level, share the view integral between the dome, reflections
+// and surface lighting. Factor out the directional phase functions so a
+// sharp aureole follows the sun without requiring an angular texture.
+// The existing 32 column rows retain their optical depths in xy.
+// Each pair carries one RGB molecular integral and one aerosol integral.
+up type Skylight={
+    ready:bool=false,mu:f64=0.0,aerosol:f64=0.0,
+    up_rgb:v.Vec3=v.Vec3 {},horizon:v.Vec3=v.Vec3 {},
+}
+fn path_length(r:f64,dy:f64) -> f64 {
+    let b=r*dy
+    return m.sqrt(b*b+6471.0*6471.0-r*r)-b
+}
+up fn Skylight.update(l:*Skylight,table:*Columns,w:*Weather) {
+    let mu=w.sun().y
+    let haze=m.clamp_f64(w.aerosol,0.0,0.2)
+    // A sun that moves every frame (a day cycle) would redo the integral every frame. Within
+    // 5e-4 of the last sun height (about 0.03 degrees at the horizon) the table stands.
+    if l.ready && m.abs_f64(l.mu-mu)<0.0005 && l.aerosol==haze {return}
+    l.ready=true;l.mu=mu;l.aerosol=haze
+    let beta=v.vec3(0.0058,0.0135,0.0331)
+    var total_sky=v.Vec3 {}
+    loop i in 0..16 {
+        let t=i as f64/15.0
+        let dy=t*t
+        let distance=path_length(6371.002,dy)
+        var column=0.0;var dust=0.0
+        var light=v.Vec3 {};var glow=0.0
+        // Quadratic spacing resolves the dense first kilometres even on
+        // a grazing path. Use the local vertical for the secondary ray.
+        loop j in 0..20 {
+            let step=distance*(2*j+1) as f64/400.0
+            let d=distance*((j*j+j) as f64+0.5)/400.0
+            let r=m.sqrt(6371.002*6371.002+d*d+2.0*6371.002*d*dy)
+            let height=r-6371.0
+            let ray=m.exp(-height/8.0)*step
+            let mist=m.exp(-height/1.2)*step
+            column+=0.5*ray;dust+=0.5*mist
+            if mu>=0.0 || r*r*(1.0-mu*mu)>6371.0*6371.0 {
+                let len=path_length(r,mu)
+                var a=column; var b=dust
+                loop k in 0..12 {
+                    let s=len*(k*k+k) as f64/144.0+len/288.0
+                    let h=m.sqrt(r*r+s*s+2.0*r*mu*s)-6371.0
+                    let ds=len*(2*k+1) as f64/144.0
+                    a+=m.exp(-h/8.0)*ds;b+=m.exp(-h/1.2)*ds
+                }
+                let q= -1.1*haze*b
+                let tr=v.vec3(m.exp(q-beta.x*a),m.exp(q-beta.y*a),m.exp(q-beta.z*a))
+                light=light.add(v.vec3(tr.x*beta.x,tr.y*beta.y,tr.z*beta.z).scale(ray))
+                glow+=tr.y*haze*mist
+            }
+            column+=0.5*ray;dust+=0.5*mist
+        }
+        table.samples[2*i][2]=light.x as f32;table.samples[2*i][3]=light.y as f32
+        table.samples[2*i+1][2]=light.z as f32;table.samples[2*i+1][3]=glow as f32
+        if i==1 {l.horizon=light.scale(1.24)}
+        // Azimuthal average of 1 + dot(sun,ray)^2 with cosine weighting.
+        let phase=1.0+mu*mu*dy*dy+0.5*(1.0-mu*mu)*(1.0-dy*dy)
+        let weight=if i==15 {0.5} else {1.0}
+        total_sky=total_sky.add(light.scale(17.0*0.059683104*phase*4.0*t*dy*weight/15.0))
+    }
+    l.up_rgb=total_sky
+}
+test "skylight keeps the optical columns and follows sun elevation" {
+    var t=columns()
+    let start=t.samples[0][0]
+    var l=Skylight {}
+    var w=Weather {}
+    l.update(&t,&w)
+    let noon=l.up_rgb
+    assert(noon.z>noon.x && noon.x>0.0 && l.horizon.y>0.0)
+    w.elevation= -0.2
+    l.update(&t,&w)
+    assert(l.up_rgb.y<noon.y && t.samples[0][0]==start)
+}
+
+// ---- Sky irradiance as SH2 (F2 stage A) ----
+// Real SH basis (l <= 2) in world axes, y up: the same order and constants as `outdoorDiffuse`.
+fn sh_basis(d:v.Vec3) -> [9]f64 {
+    return [0.282095,0.488603*d.y,0.488603*d.z,0.488603*d.x,1.092548*d.x*d.y,1.092548*d.y*d.z,
+        0.315392*(3.0*d.z*d.z-1.0),1.092548*d.x*d.z,0.546274*(d.x*d.x-d.y*d.y)]
+}
+// Clear-sky radiance in direction `d` from the shared column integrals (port of `groundSky`
+// with the true aerosol phase: roughness zero). Zero below the horizon.
+up fn clear_sky(t:*Columns,d:v.Vec3,sun:v.Vec3) -> v.Vec3 {
+    if d.y<=0.0 {return v.Vec3 {}}
+    let at=m.sqrt(m.clamp_f64(d.y,0.0,1.0))*15.0
+    let i=m.min_i64(at as i64,14)
+    let f=at-i as f64
+    let a=t.samples[2*i]; let b=t.samples[2*i+1]; let c=t.samples[2*i+2]; let e=t.samples[2*i+3]
+    let air=v.vec3(a[2] as f64+(c[2]-a[2]) as f64*f,a[3] as f64+(c[3]-a[3]) as f64*f,b[2] as f64+(e[2]-b[2]) as f64*f)
+    let mist=b[3] as f64+(e[3]-b[3]) as f64*f
+    let mu=m.clamp_f64(d.dot(sun),-1.0,1.0)
+    let g=0.76
+    let q=m.max_f64(0.001,1.0+g*g-2.0*g*mu)
+    let phase=(1.0-g*g)*0.07957747/(q*m.sqrt(q))
+    let warm=1.0-m.clamp_f64((sun.y-0.01)/0.29,0.0,1.0)
+    let w2=warm*warm*(3.0-2.0*warm)
+    let mie=v.vec3(1.0+0.75*w2,1.0-0.24*w2,1.0-0.71*w2)
+    let rayleigh=0.059683104*(1.0+mu*mu)
+    return v.vec3(air.x*rayleigh+mie.x*phase*mist,air.y*rayleigh+mie.y*phase*mist,air.z*rayleigh+mie.z*phase*mist).scale(17.0)
+}
+// Cosine-convolved SH2 of a sky (irradiance over pi): `clear` scales the clear sky so its upward
+// value is `clear_up`; `flat` is a uniform upper hemisphere; `ground` a uniform lower one.
+up type SkySh = { c:[9]v.Vec3=[v.Vec3 {};9] }
+up fn SkySh.evaluate(s:*SkySh,n:v.Vec3) -> v.Vec3 {
+    let y=sh_basis(n)
+    var r=v.Vec3 {}
+    loop k in 0..9 {r=r.add(s.c[k].scale(y[k]))}
+    return r
+}
+fn project(t:*Columns,sun:v.Vec3,clear:v.Vec3,flat:v.Vec3,ground:v.Vec3) -> SkySh {
+    var out=SkySh {}
+    let rows=32; let cols=64
+    loop i in 0..rows {
+        let theta=(i as f64+0.5)/rows as f64*m.PI
+        let st=m.sin(theta)
+        let weight=st*(m.PI/rows as f64)*(2.0*m.PI/cols as f64)
+        loop j in 0..cols {
+            let phi=(j as f64+0.5)/cols as f64*2.0*m.PI
+            let d=v.vec3(st*m.cos(phi),m.cos(theta),st*m.sin(phi))
+            let sky=clear_sky(t,d,sun)
+            var l=if d.y>0.0 {v.vec3(sky.x*clear.x,sky.y*clear.y,sky.z*clear.z).add(flat)} else {ground}
+            let y=sh_basis(d)
+            loop k in 0..9 {out.c[k]=out.c[k].add(l.scale(y[k]*weight))}
+        }
+    }
+    // Cosine lobe (pi, 2pi/3, pi/4 per band) over pi: irradiance over pi.
+    let band=[1.0,2.0/3.0,2.0/3.0,2.0/3.0,0.25,0.25,0.25,0.25,0.25]
+    loop k in 0..9 {out.c[k]=out.c[k].scale(band[k])}
+    return out
+}
+up fn sky_sh(t:*Columns,sun:v.Vec3,clear_up:v.Vec3,flat:v.Vec3,ground:v.Vec3) -> SkySh {
+    // Measure the unscaled clear sky's upward value, then scale it per channel to `clear_up`.
+    let unit=project(t,sun,v.vec3(1.0,1.0,1.0),v.Vec3 {},v.Vec3 {})
+    let rise=unit.evaluate(v.vec3(0.0,1.0,0.0))
+    let scale=v.vec3(if rise.x>1e-12 {clear_up.x/rise.x} else {0.0},if rise.y>1e-12 {clear_up.y/rise.y} else {0.0},
+        if rise.z>1e-12 {clear_up.z/rise.z} else {0.0})
+    return project(t,sun,scale,flat,ground)
+}
+test "sky SH2 keeps the upward value, brightens towards the sun and matches a flat sky" {
+    var t=columns()
+    var l=Skylight {}
+    var w=Weather {}
+    l.update(&t,&w)
+    let sun=w.sun()
+    let clear=v.vec3(0.5,0.6,0.8)
+    let s=sky_sh(&t,sun,clear,v.Vec3 {},v.Vec3 {})
+    let rise=s.evaluate(v.vec3(0.0,1.0,0.0))
+    assert(m.abs_f64(rise.x-0.5)<0.02 && m.abs_f64(rise.z-0.8)<0.03)
+    let side=v.vec3(sun.x,0.0,sun.z).normalize()
+    let toward=s.evaluate(side); let away=s.evaluate(side.scale(-1.0))
+    assert(toward.y>away.y)
+    // A flat upper hemisphere over a flat ground reproduces the old hemisphere blend's ends.
+    let f=sky_sh(&t,sun,v.Vec3 {},v.vec3(1.0,1.0,1.0),v.vec3(0.2,0.2,0.2))
+    assert(m.abs_f64(f.evaluate(v.vec3(0.0,1.0,0.0)).x-1.0)<0.06 && m.abs_f64(f.evaluate(v.vec3(0.0,-1.0,0.0)).x-0.2)<0.06)
+}
+
+
+test "the sun dims and reddens with its path through the air, white at the zenith" {
+    var w=Weather {}
+    w.elevation=1.5707963267948966
+    let noon=w.energy()
+    assert(m.abs_f64(noon.x-w.irradiance)<1e-9 && m.abs_f64(noon.z-w.irradiance)<1e-9)
+    w.elevation=0.54
+    let day=w.energy()
+    assert(day.x<noon.x && day.z<day.y && day.y<day.x && day.x>0.9*w.irradiance)
+    w.elevation=0.05
+    let dusk=w.energy()
+    assert(dusk.x<day.x && dusk.z/dusk.x<day.z/day.x)
+    w.elevation= -0.1
+    let night=w.energy()
+    assert(night.x==0.0 && night.y==0.0 && night.z==0.0)
+    // More aerosol dims the sun further.
+    w.elevation=0.3
+    let clear=w.energy()
+    w.aerosol=0.02
+    assert(w.energy().y<clear.y)
+}

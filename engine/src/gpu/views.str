@@ -1,0 +1,122 @@
+//! State exchanged at view boundaries. No device resources are copied or freed here.
+use kit.strata3d.gpu.timing
+use kit.strata3d.gpu.resolution
+use kit.strata3d.core.reflections as refs
+use kit.vk.api as vk
+use kit.strata3d.gpu.rendering
+use kit.strata3d.core.colour
+use kit.strata3d.gpu.display
+use kit.strata3d.core.media
+use kit.strata3d.gpu.indirect_field as diffuse
+use kit.strata3d.gpu.shadow_cache as tiles
+use kit.math.linalg as v
+use std.vec
+use kit.strata3d.gpu.resources.Buffer
+use kit.strata3d.gpu.resources.Image
+use kit.strata3d.gpu.resources.Frame
+use kit.strata3d.gpu.resources.Lighting
+use kit.strata3d.gpu.resources.PreviousRows
+use kit.strata3d.gpu.resources.History
+
+up type Choice={id:u64,source:i64,revision:u64,mesh:i64}
+
+// A parked view owns its temporal images, shadow cache and previous poses.
+// Mesh, texture and pipeline resources belong to the device and stay shared.
+up type Parked = {
+    reflections:refs.Binding=refs.Binding {},
+    stable_history:bool=false, contact:bool=false, specular_filter:bool=false, multiscatter:bool=false, use_plane:bool=false, use_probe:bool=false, trace:bool=false, penumbra:bool=false,
+    view_layers:u64=18446744073709551615, view_exclude:u64=0,
+    finish:colour.Finish=colour.Finish {},
+    active_view:u64=0,
+    view_exposure:f32=1.0,
+    raster:resolution.Raster=resolution.Raster {},
+    history:History=History {},
+    medium:media.Settings=media.Settings {},
+    field:diffuse.Field,
+    tracking:tiles.Tracker,
+    prior_lod:vec.Vec[Choice],
+    generations:vec.Vec[u64],
+    previous:vec.Vec[PreviousRows],
+    old_ids:vec.Vec[u64],
+    lighting:Lighting=Lighting {},
+    scratch:Image=Image {},
+    width:u32=0,
+    height:u32=0,
+    framebuffer:rendering.Target=rendering.Target {},
+    color:Image=Image {},
+    depth:Image=Image {},
+    multisample:Image=Image {},
+    hdr:Image=Image {},
+    output:display.Output=display.Output {},
+    linear:Buffer=Buffer {},
+    motion_readback:Buffer=Buffer {},
+    readback:Buffer=Buffer {},
+}
+
+up type Local={
+    diffuse:bool=false,
+    storage:Buffer=Buffer {},pool:vk.VkDescriptorPool=null,set:vk.VkDescriptorSet=null,
+    owner:u64=0,side:u32=0,plane:bool=false,complete:bool=false,
+    face:i64=0,origin:v.Vec3=v.Vec3 {},extent:v.Vec3=v.Vec3 {},
+    generation:u64=0,started:i64=0,published:i64= -1,revision:u64=0,
+}
+// One fenced scratch target. Published results are copied into a
+// consumer's own fenced lighting buffer on the same graphics queue.
+up type Capture = {
+    clock:timing.Interval=timing.Interval {},
+    frame:Frame=Frame {}, pending:bool=false, recording:bool=false, submitted:u64=0,
+    lighting:Lighting=Lighting {}, hdr:Image=Image {}, depth:Image=Image {}, ms:Image=Image {},
+    target:rendering.Target=rendering.Target {},capacity:u32=0,slots:[8]Local=[Local {};8],
+    diffuse:bool=false,
+    slot:i64=0,side:u32=16,owner:u64=0,
+    face:i64=0, cube:bool=false, plane:bool=false, origin:v.Vec3=v.Vec3 {},extent:v.Vec3=v.Vec3 {},
+}
+up fn Capture.ready(c:*Capture,index:i64,plane:bool) -> bool {
+    return refs.valid(index) && !c.slots[index].diffuse && c.slots[index].complete && c.slots[index].plane==plane
+}
+up fn exchange[Device](g:*Device,p:*Parked) {
+    g.pixels_ready=false;g.hdr_ready=false;g.motion_ready=false
+    let raster=g.raster;g.raster=p.raster;p.raster=raster
+    let binding=g.reflections;g.reflections=p.reflections;p.reflections=binding
+    let prev_stable_history=g.stable_history; g.stable_history=p.stable_history; p.stable_history=prev_stable_history
+    let prev_contact=g.contact; g.contact=p.contact; p.contact=prev_contact
+    let prev_ms=g.multiscatter;g.multiscatter=p.multiscatter;p.multiscatter=prev_ms
+    let prev_specular_filter=g.specular_filter; g.specular_filter=p.specular_filter; p.specular_filter=prev_specular_filter
+    let prev_use_plane=g.use_plane; g.use_plane=p.use_plane; p.use_plane=prev_use_plane
+    let prev_use_probe=g.use_probe; g.use_probe=p.use_probe; p.use_probe=prev_use_probe
+    let prev_trace=g.trace; g.trace=p.trace; p.trace=prev_trace
+    let prev_penumbra=g.penumbra; g.penumbra=p.penumbra; p.penumbra=prev_penumbra
+    let layers=g.view_layers; g.view_layers=p.view_layers; p.view_layers=layers
+    let excluded=g.view_exclude; g.view_exclude=p.view_exclude; p.view_exclude=excluded
+    let finish=g.finish; g.finish=p.finish; p.finish=finish
+    let temp_active_view=g.active_view; g.active_view=p.active_view; p.active_view=temp_active_view
+    let temp_view_exposure=g.view_exposure; g.view_exposure=p.view_exposure; p.view_exposure=temp_view_exposure
+    let temp_history=g.history; g.history=p.history; p.history=temp_history
+    let tmp_medium=g.medium;g.medium=p.medium;p.medium=tmp_medium
+    let tmp_field=g.field;g.field=p.field;p.field=tmp_field
+    let temp_tracking=g.tracking; g.tracking=p.tracking; p.tracking=temp_tracking
+    let lod=g.prior_lod;g.prior_lod=p.prior_lod;p.prior_lod=lod
+    let temp_generations=g.generations; g.generations=p.generations; p.generations=temp_generations
+    let temp_previous=g.previous; g.previous=p.previous; p.previous=temp_previous
+    let temp_old_ids=g.old_ids; g.old_ids=p.old_ids; p.old_ids=temp_old_ids
+    let temp_lighting=g.lighting; g.lighting=p.lighting; p.lighting=temp_lighting
+    let temp_scratch=g.scratch; g.scratch=p.scratch; p.scratch=temp_scratch
+    if g.surface_handle==null {
+        let temp_width=g.width; g.width=p.width; p.width=temp_width
+        let temp_height=g.height; g.height=p.height; p.height=temp_height
+        let temp_framebuffer=g.framebuffer; g.framebuffer=p.framebuffer; p.framebuffer=temp_framebuffer
+        let temp_color=g.color; g.color=p.color; p.color=temp_color
+        let temp_depth=g.depth; g.depth=p.depth; p.depth=temp_depth
+        let temp_multisample=g.multisample; g.multisample=p.multisample; p.multisample=temp_multisample
+        let temp_hdr=g.hdr; g.hdr=p.hdr; p.hdr=temp_hdr
+        let temp_output=g.output; g.output=p.output; p.output=temp_output
+        let temp_linear=g.linear; g.linear=p.linear; p.linear=temp_linear
+        let temp_motion_readback=g.motion_readback; g.motion_readback=p.motion_readback; p.motion_readback=temp_motion_readback
+        let temp_readback=g.readback; g.readback=p.readback; p.readback=temp_readback
+    }
+    g.timeline.view=g.active_view
+    g.quiet_frames=0
+}
+
+// Between frames only. Keep at most four independent image sets resident.
+// A full pool requires explicit retirement so a probe cannot evict a camera.

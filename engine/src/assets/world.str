@@ -10,8 +10,10 @@ use kit.math.linalg as v
 use std.math
 use std.mem
 use std.vec
+use std.atomic
 
 up type Entity = {
+    owner:u64=0,
     index: u32 = 0,
     generation: u32 = 0,
 }
@@ -19,7 +21,7 @@ up type Entity = {
 up let INVALID_ENTITY: Entity = Entity { index: 0, generation: 0 }
 
 up fn entity_eq(a: Entity, b: Entity) -> bool {
-    return a.index == b.index && a.generation == b.generation
+    return a.owner==b.owner && a.index == b.index && a.generation == b.generation
 }
 
 up type Transform = {
@@ -29,7 +31,7 @@ up type Transform = {
     scale: v.Vec3 = v.Vec3 { x: 1.0, y: 1.0, z: 1.0 },
 }
 
-up type LightKind: u8 = | Directional = 0 | Point = 1 | Spot = 2
+up type LightKind: u8 = | Directional = 0 | Point = 1 | Spot = 2 | Rectangle = 3
 
 up type LightComponent = {
     kind: LightKind = LightKind.Point,
@@ -38,6 +40,7 @@ up type LightComponent = {
     radius: f64 = 6.0,
     inner_cos: f64 = 0.92,
     outer_cos: f64 = 0.78,
+    width:f64=1.0, height:f64=1.0, // full rectangle dimensions in metres
 }
 
 up type CameraComponent = {
@@ -47,7 +50,18 @@ up type CameraComponent = {
     primary: bool = false,
 }
 
+// Stable application keys. Zero inherits the library default. The generation
+// identifies an immutable authored revision, never a device slot or lease.
+up type References = {
+    instance:u64=0, region:u64=0, lod:u64=0, finish:u64=0,
+    textures:u64=0, decals:u64=0, rig:u64=0, generation:u64=0,
+}
+up fn References.present(r:References) -> bool {
+    return (r.instance|r.region|r.lod|r.finish|r.textures|r.decals|r.rig|r.generation)!=0
+}
+
 up type MeshComponent = {
+    refs:References=References {},
     asset_id: u32 = 0,
     part_index: i32 = 0,
     has_override: bool = false,
@@ -56,11 +70,13 @@ up type MeshComponent = {
 }
 
 up type EntitySlot = {
+    row_revision:u64=0,
     alive: bool = false,
     generation: u32 = 1,
     active: bool = true,
     visible: bool = true,
     dirty: bool = true,
+    bounds_dirty:bool=false,
     name: [32]u8 = [0; 32],
     name_len: u8 = 0,
 
@@ -88,7 +104,27 @@ up type EntitySlot = {
     camera: CameraComponent = CameraComponent {},
 }
 
+// Entities are local to one loaded world. The identity is never serialized.
+var next_world:u64=1
+fn fresh_owner() -> u64 {
+    let id=atomic.fetch_add(&next_world,1 as u64,atomic.Order.Relaxed)
+    if id==0 { panic("world identity exhausted") }
+    return id
+}
+
+up let TRANSFORM:u32=1
+up let MESH:u32=2
+up let APPEARANCE:u32=4
+up let MEMBERSHIP:u32=8
+up let LIGHT:u32=16
+up let CAMERA:u32=32
+up let CAPACITY:i64=16384
+up type Change = {index:u32, flags:u32}
+up type Cursor = {owner:u64=0, revision:u64=0, membership:u64=0}
 up type World = {
+    emitter_revision:u64=0,
+    owner:u64, revision:u64=0, membership:u64=0, visited:i64=0,
+    changes:vec.Vec[Change], pending:vec.Vec[i32],
     slots: vec.Vec[EntitySlot],
     free_list: vec.Vec[u32],
     // Pre-allocated scratch stack for zero-allocation dirty propagation & traversal
@@ -271,10 +307,34 @@ fn set_inline_name(dst: *[32]u8, dst_len: *u8, name: str) {
 // World Lifecycle & Entity Operations
 // ===========================================================================
 
+// A journal gap loses the edit list, but existing slot mappings remain
+// valid while membership is unchanged. Consume after update_transforms().
+up fn World.cursor(w:*World) -> Cursor {
+    return Cursor {owner:w.owner,revision:w.revision,membership:w.membership}
+}
+up fn World.same_membership(w:*World,c:Cursor) -> bool {
+    return w.owner==c.owner && c.membership==w.membership && c.revision<=w.revision
+}
+up fn World.incremental(w:*World,c:Cursor) -> bool {
+    return w.same_membership(c) && w.revision-c.revision<=w.changes.len as u64
+}
+up fn World.change_at(w:*World,seq:u64) -> Change {
+    assert(seq<w.revision && w.revision-seq<=w.changes.len as u64)
+    return w.changes.ptr[seq % (CAPACITY as u64)]
+}
+fn note(w:*World,idx:u32,flags:u32) {
+    let c=Change {index:idx,flags:flags}
+    if (flags & MEMBERSHIP)!=0 { w.membership+=1 }
+    if w.changes.len<CAPACITY { w.changes.push(c) } else { w.changes.ptr[w.revision % (CAPACITY as u64)]=c }
+    w.revision+=1
+    if (flags & (TRANSFORM|MESH|APPEARANCE))!=0 { w.slots.ptr[idx].row_revision=w.revision }
+}
+
 up fn World.new() -> World {
     var scratch = vec.Vec.new[i32](&mem.heap)
     scratch.reserve(128)
     return World {
+        owner:fresh_owner(), pending:vec.Vec.new[i32](&mem.heap), changes:vec.Vec.new[Change](&mem.heap),
         slots: vec.Vec.new[EntitySlot](&mem.heap),
         free_list: vec.Vec.new[u32](&mem.heap),
         scratch: scratch,
@@ -284,12 +344,15 @@ up fn World.new() -> World {
 
 up fn World.destroy(w: *World) {
     w.slots.free()
+    w.pending.free(); w.changes.free()
     w.free_list.free()
     w.scratch.free()
     w.alive_count = 0
 }
 
 up fn World.clear(w: *World) {
+    w.emitter_revision=0
+    w.owner=fresh_owner(); w.pending.len=0; w.changes.len=0; w.revision=0; w.membership=0; w.visited=0
     w.slots.len = 0
     w.free_list.len = 0
     w.scratch.len = 0
@@ -297,7 +360,7 @@ up fn World.clear(w: *World) {
 }
 
 up fn World.alive(w: *World, e: Entity) -> bool {
-    if e.generation == 0 { return false }
+    if e.owner!=w.owner || e.generation == 0 { return false }
     let idx = e.index as i64
     if idx < 0 || idx >= w.slots.len { return false }
     let s = &w.slots.ptr[idx]
@@ -313,7 +376,7 @@ up fn World.entity_at(w: *World, idx: i32) -> Entity {
     if idx < 0 || (idx as i64) >= w.slots.len { return INVALID_ENTITY }
     let s = &w.slots.ptr[idx as i64]
     if !s.alive { return INVALID_ENTITY }
-    return Entity { index: idx as u32, generation: s.generation }
+    return Entity { owner:w.owner, index: idx as u32, generation: s.generation }
 }
 
 up fn World.spawn(w: *World, name: str) -> Entity {
@@ -331,7 +394,8 @@ up fn World.spawn(w: *World, name: str) -> Entity {
     let s = &w.slots.ptr[idx as i64]
     set_inline_name(&s.name, &s.name_len, name)
     w.alive_count += 1
-    return Entity { index: idx, generation: gen }
+    w.pending.push(idx as i32); note(w,idx,MEMBERSHIP)
+    return Entity { owner:w.owner, index: idx, generation: gen }
 }
 
 fn unlink_from_parent(w: *World, idx: i32) {
@@ -354,6 +418,12 @@ fn unlink_from_parent(w: *World, idx: i32) {
 }
 
 fn mark_subtree_dirty(w: *World, root_idx: i32) {
+    if w.slots.ptr[root_idx].dirty { return }
+    if w.slots.ptr[root_idx].first_child<0 {
+        w.slots.ptr[root_idx].dirty=true
+        if !w.slots.ptr[root_idx].bounds_dirty { w.pending.push(root_idx) }
+        return
+    }
     w.scratch.len = 0
     w.scratch.push(root_idx)
     loop w.scratch.len > 0 {
@@ -361,6 +431,7 @@ fn mark_subtree_dirty(w: *World, root_idx: i32) {
         w.scratch.len -= 1
         let s = &w.slots.ptr[cur as i64]
         s.dirty = true
+        if !s.bounds_dirty { w.pending.push(cur) }
         var ch = s.first_child
         loop ch >= 0 {
             if !w.slots.ptr[ch as i64].dirty {
@@ -377,6 +448,7 @@ up fn World.set_parent(w: *World, child: Entity, parent: Entity) -> bool {
     if !w.alive(child) { return false }
     let cidx = child.index as i32
     if parent.generation == 0 {
+        note(w,child.index,MEMBERSHIP)
         unlink_from_parent(w, cidx)
         mark_subtree_dirty(w, cidx)
         return true
@@ -393,6 +465,7 @@ up fn World.set_parent(w: *World, child: Entity, parent: Entity) -> bool {
         guard += 1
     }
     if w.slots.ptr[cidx as i64].parent == pidx { return true }
+    note(w,child.index,MEMBERSHIP)
     unlink_from_parent(w, cidx)
     let first = w.slots.ptr[pidx as i64].first_child
     w.slots.ptr[cidx as i64].parent = pidx
@@ -430,9 +503,12 @@ up fn World.destroy_entity(w: *World, e: Entity) -> bool {
         s.first_child = -1
         s.next_sibling = -1
         s.prev_sibling = -1
-        s.generation = s.generation +% (1 as u32)
-        if s.generation == 0 { s.generation = 1 }
-        w.free_list.push(cur as u32)
+        note(w,cur as u32,MEMBERSHIP)
+        // A wrapped generation would resurrect an old handle. Retire the slot.
+        if s.generation!=4294967295 {
+            s.generation+=1
+            w.free_list.push(cur as u32)
+        }
         w.alive_count -= 1
     }
     return true
@@ -473,9 +549,11 @@ up fn World.set_scale(w: *World, e: Entity, sc: v.Vec3) -> bool {
 up fn World.set_mesh(w: *World, e: Entity, m: MeshComponent) -> bool {
     let s = w.slot_of(e)
     if s == null { return false }
+    note(w,e.index,if s.has_mesh {MESH} else {MESH|MEMBERSHIP})
     s.has_mesh = true
     s.mesh = m
-    s.dirty = true
+    if !s.dirty && !s.bounds_dirty { w.pending.push(e.index as i32) }
+    s.bounds_dirty=true
     return true
 }
 
@@ -484,28 +562,34 @@ up fn World.set_material_override(w: *World, e: Entity, surf: material.Surface) 
     if s == null || !s.has_mesh { return false }
     s.mesh.has_override = true
     s.mesh.material_override = surf
+    note(w,e.index,APPEARANCE)
     return true
 }
 
 up fn World.set_light(w: *World, e: Entity, l: LightComponent) -> bool {
     let s = w.slot_of(e)
     if s == null { return false }
+    if !s.has_light && !s.has_camera { w.emitter_revision=w.revision+1 }
     s.has_light = true
     s.light = l
+    note(w,e.index,LIGHT)
     return true
 }
 
 up fn World.set_camera(w: *World, e: Entity, c: CameraComponent) -> bool {
     let s = w.slot_of(e)
     if s == null { return false }
+    if !s.has_light && !s.has_camera { w.emitter_revision=w.revision+1 }
     s.has_camera = true
     s.camera = c
+    note(w,e.index,CAMERA)
     return true
 }
 
 up fn World.set_visible(w: *World, e: Entity, vis: bool) -> bool {
     let s = w.slot_of(e)
     if s == null { return false }
+    if s.visible!=vis { note(w,e.index,MEMBERSHIP) }
     s.visible = vis
     return true
 }
@@ -513,45 +597,49 @@ up fn World.set_visible(w: *World, e: Entity, vis: bool) -> bool {
 up fn World.set_active(w: *World, e: Entity, act: bool) -> bool {
     let s = w.slot_of(e)
     if s == null { return false }
+    if s.active!=act { note(w,e.index,MEMBERSHIP) }
     s.active = act
     return true
 }
 
-/// Propagates all dirty local transforms to world matrices and world bounds.
-/// Zero heap allocations per frame. Returns the number of entities updated.
+// Dirty transforms cover their descendants. A local bounds edit alone does
+// not. Pending indices can be stale or repeated after removal and slot reuse.
+fn resolve_node(w:*World,idx:i32) {
+    let s=&w.slots.ptr[idx]
+    if s.dirty {
+        let local=transform_to_mat4(s.local)
+        if s.parent>=0 { s.world=mat4_mul(w.slots.ptr[s.parent].world,local) } else { s.world=local }
+        note(w,idx as u32,TRANSFORM)
+    }
+    if s.has_mesh { s.world_bounds=transform_bounds(s.mesh.local_bounds,s.world) }
+    s.dirty=false; s.bounds_dirty=false
+}
 up fn World.update_transforms(w: *World) -> i64 {
-    var updated: i64 = 0
-    // Traverse from every root down; only recompute dirty subtrees.
-    w.scratch.len = 0
-    loop i in 0..w.slots.len {
-        let s = &w.slots.ptr[i]
-        if s.alive && s.parent < 0 {
-            w.scratch.push(i as i32)
+    w.visited=0
+    if w.pending.len==0 { return 0 }
+    w.scratch.len=0
+    var updated:i64=0
+    // Sequential access recovers locality when most rows have changed.
+    let dense=w.pending.len*3>=w.slots.len
+    let count=if dense {w.slots.len} else {w.pending.len}
+    loop j in 0..count {
+        let idx=if dense {j as i32} else {w.pending.ptr[j]}
+        let s=&w.slots.ptr[idx]
+        w.visited+=1
+        if !s.alive || (!s.dirty && !s.bounds_dirty) { continue }
+        // Resolve dirty ancestors first even if a child was edited first.
+        var p=s.parent
+        loop p>=0 && w.slots.ptr[p].dirty {
+            w.scratch.push(p); w.visited+=1
+            p=w.slots.ptr[p].parent
         }
+        loop w.scratch.len>0 {
+            w.scratch.len-=1
+            resolve_node(w,w.scratch.ptr[w.scratch.len]); updated+=1
+        }
+        resolve_node(w,idx); updated+=1
     }
-    loop w.scratch.len > 0 {
-        let idx = w.scratch.ptr[w.scratch.len - 1]
-        w.scratch.len -= 1
-        let s = &w.slots.ptr[idx as i64]
-        if s.dirty {
-            let lm = transform_to_mat4(s.local)
-            if s.parent >= 0 {
-                s.world = mat4_mul(w.slots.ptr[s.parent as i64].world, lm)
-            } else {
-                s.world = lm
-            }
-            if s.has_mesh {
-                s.world_bounds = transform_bounds(s.mesh.local_bounds, s.world)
-            }
-            s.dirty = false
-            updated += 1
-        }
-        var ch = s.first_child
-        loop ch >= 0 {
-            w.scratch.push(ch)
-            ch = w.slots.ptr[ch as i64].next_sibling
-        }
-    }
+    w.pending.len=0
     return updated
 }
 
@@ -592,7 +680,7 @@ up fn ChildIter.next(it: *ChildIter) -> ?Entity {
     let s = &it.world.slots.ptr[idx as i64]
     it.next_idx = s.next_sibling
     if !s.alive { return null }
-    return Entity { index: idx as u32, generation: s.generation }
+    return Entity { owner:it.world.owner, index: idx as u32, generation: s.generation }
 }
 
 /// Returns a zero-allocation iterator over the direct children of `e` (`loop c in w.children(e)`).

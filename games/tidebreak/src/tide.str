@@ -4,6 +4,7 @@ use tide_game
 use tide_world as level
 use tide_art as art
 use kit.strata3d.render.host
+use kit.strata3d.render.settings
 use kit.window.run
 
 up fn main() -> i64 {
@@ -16,5 +17,5 @@ up fn main() -> i64 {
     _ = g.start_audio(system.game())
     defer g.audio.free()
     defer g.extras.free()
-    return host.play(&g,run.WindowConfig { title:"Tidebreak / Relay 07",width:1440,height:810,min_width:800,min_height:450 })
+    return host.play_options(&g,run.WindowConfig { title:"Tidebreak / Relay 07",width:1440,height:810,min_width:800,min_height:450 },"tidebreak.graphics",settings.RenderSettings {samples:4,shadows:false,ao:false,gi:false,taa:false})
 }

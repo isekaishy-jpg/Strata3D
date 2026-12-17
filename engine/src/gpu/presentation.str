@@ -1,0 +1,79 @@
+//! Window acquisition, submission and presentation. The caller owns the image and frame rings.
+use kit.vk.api as vk
+use std.time
+use kit.strata3d.gpu.pacing
+
+up fn present[Device](g:*Device, count: u32, background: u32, world: u32, iw: u32, ih: u32) -> i32 {
+    var committed=false
+    let write_index=g.history.index;let meter=g.history.meter
+    defer {
+        if !committed {
+            g.abandon_history()
+            g.history.index=write_index;g.history.meter=meter
+            g.cut_history()
+        }
+    }
+    if iw==0 || ih==0 || background>world || world>count {return -1}
+    if g.stale {
+        let ready = g.rebuild()
+        if ready != 1 { return ready }
+    }
+    let acquire = g.acquire_image
+    let present = g.queue_present
+    let targets = g.targets
+    if acquire == null || present == null || targets == null { return -1 }
+    let frame = &g.frames[g.next]
+    var index: u32 = 0
+    let acquire_start=if g.profile.enabled { time.now_ns() } else { 0 }
+    let status = acquire(g.d, g.chain, 100000000, frame.available, null, &index)
+    if g.profile.enabled { g.profile.acquire_us=((time.now_ns()-acquire_start)/1000) as i64 }
+    if status == vk.VK_ERROR_OUT_OF_DATE_KHR { g.stale = true return 0 }
+    if status == vk.VK_TIMEOUT || status == vk.VK_NOT_READY { return 0 }
+    if status != 0 && status != vk.VK_SUBOPTIMAL_KHR { return -1 }
+    if index >= g.images { return -1 }
+    let target = &targets[index as i64]
+    let record_start=if g.profile.enabled { time.now_ns() } else { 0 }
+    if !g.record(frame, target, count, background, world, iw, ih) {
+        // The acquire signalled `available`; consume that with an empty wait, or the next acquire
+        // on this frame would hand Vulkan a semaphore that is already signalled.
+        var wait_stage: u32 = vk.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+        var drain = vk.VkSubmitInfo { waitSemaphoreCount: 1, pWaitSemaphores: &frame.available, pWaitDstStageMask: &wait_stage }
+        _ = g.f.queueSubmit(g.queue, 1, &drain, null)
+        return -1
+    }
+    if g.profile.enabled { g.profile.record_us=((time.now_ns()-record_start)/1000) as i64 }
+    let submit_start=if g.profile.enabled { time.now_ns() } else { 0 }
+    // Waits for the acquired image and for every upload submitted so far; signals the present
+    // semaphore and the graphics timeline.
+    let value=g.gfx.submit(&g.f,g.queue,frame.cmd,frame.available,vk.VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        &g.xfer,g.xfer.submitted,target.ready)
+    if value == 0 { return -1 }
+    frame.value=value
+    g.skins.submitted()
+    committed=true
+    g.latest_reader=g.next
+    g.fresh_history=0
+    if g.profile.enabled { g.profile.submit_us=((time.now_ns()-submit_start)/1000) as i64 }
+    g.snapshot(&frame.queries)
+    frame.queries.captured.hud_w=iw; frame.queries.captured.hud_h=ih
+    g.ui_submitted()
+    g.next = 1 - g.next
+    var info = vk.VkPresentInfoKHR { waitSemaphoreCount: 1, pWaitSemaphores: &target.ready,
+        swapchainCount: 1, pSwapchains: &g.chain, pImageIndices: &index }
+    // Tag the present for display pacing (see `pacing.str`).
+    var present_id: u64 = pacing.next_id(g)
+    var tag = vk.VkPresentIdKHR { swapchainCount: 1, pPresentIds: &present_id }
+    if present_id != 0 { info.pNext = &tag as *u8 }
+    let present_start=if g.profile.enabled { time.now_ns() } else { 0 }
+    let result = present(g.queue, &info)
+    if g.profile.enabled { g.profile.present_us=((time.now_ns()-present_start)/1000) as i64 }
+    frame.queries.captured.present_us=g.profile.present_us
+    frame.queries.captured.presented=result==0 || result==vk.VK_SUBOPTIMAL_KHR
+    if result == vk.VK_ERROR_OUT_OF_DATE_KHR { g.stale = true return 0 }
+    if result != 0 && result != vk.VK_SUBOPTIMAL_KHR { return -1 }
+    g.stale = status == vk.VK_SUBOPTIMAL_KHR || result == vk.VK_SUBOPTIMAL_KHR
+    pacing.presented(g, present_id)
+    g.presented += 1
+    return 1
+}
+

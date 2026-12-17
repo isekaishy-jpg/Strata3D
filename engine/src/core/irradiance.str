@@ -1,0 +1,119 @@
+//! Linear incident radiance reduced to cosine-convolved SH2 (E / pi)
+//! plus directional first and second distance moments. All distances
+//! use metres. CPU layout is 59 vec4 rows. gpu.indirect_field packs the GPU copy.
+use kit.math.linalg as v
+use std.math as m
+
+up let ROWS:i64=59
+up type Probe={
+    position:[4]f32=[0.0;4], // w=0 unavailable, -1 embedded, 1 active
+    metadata:[4]f32=[0.0;4], // tick, confidence, relocation distance, nearest sample
+    sh:[9][4]f32=[[0.0;4];9],
+    moments:[48][4]f32=[[0.0;4];48],
+}
+up type Hit={radiance:v.Vec3,distance:f64}
+up type Filter={
+    sum:[9]v.Vec3=[v.Vec3 {};9],
+    cube:[6]v.Vec3=[v.Vec3 {};6],weights:[6]f64=[0.0;6],
+    depth:[96]v.Vec3=[v.Vec3 {};96],total:f64=0.0,nearest:f64=1.0e9,
+}
+up fn row(p:v.Vec3,w:f64) -> [4]f32 {return [p.x as f32,p.y as f32,p.z as f32,w as f32]}
+up fn rgb(a:[4]f32) -> v.Vec3 {return v.vec3(a[0] as f64,a[1] as f64,a[2] as f64)}
+up fn positive(c:v.Vec3) -> v.Vec3 {
+    return v.vec3(m.max_f64(0.0,c.x),m.max_f64(0.0,c.y),m.max_f64(0.0,c.z))
+}
+up fn axis(face:i64,u:f64,w:f64) -> v.Vec3 {
+    if face==0 {return v.vec3(1.0,-w,-u)}
+    if face==1 {return v.vec3(-1.0,-w,u)}
+    if face==2 {return v.vec3(u,1.0,w)}
+    if face==3 {return v.vec3(u,-1.0,-w)}
+    if face==4 {return v.vec3(u,-w,1.0)}
+    return v.vec3(-u,-w,-1.0)
+}
+up fn ray(i:i64,n:i64) -> v.Vec3 {
+    return axis(i/(n*n),(2.0*(i%n) as f64+1.0)/n as f64-1.0,(2.0*(i/n%n) as f64+1.0)/n as f64-1.0)
+}
+fn bin(d:v.Vec3) -> i64 {
+    let x=m.abs_f64(d.x);let y=m.abs_f64(d.y);let z=m.abs_f64(d.z)
+    var face=0;var a=0.0;var b=0.0
+    if x>=y && x>=z {
+        if x<1e-9 {return 0}
+        if d.x>0.0 {a= -d.z/x} else {face=1;a=d.z/x}
+        b= -d.y/x
+    } else if y>=z {
+        if d.y>0.0 {face=2;b=d.z/y} else {face=3;b= -d.z/y}
+        a=d.x/y
+    } else {
+        if d.z>0.0 {face=4;a=d.x/z} else {face=5;a= -d.x/z}
+        b= -d.y/z
+    }
+    return face*16+4*m.min_i64(3,((b+1.0)*2.0) as i64)+m.min_i64(3,((a+1.0)*2.0) as i64)
+}
+// Project with the cosine convolution factors already applied. The
+// quadratic basis uses five traceless terms to eliminate redundancy.
+fn basis(d:v.Vec3) -> [9]f64 {
+    return [1.0,d.x,d.y,d.z,d.x*d.y,d.x*d.z,d.y*d.z,d.x*d.x-d.y*d.y,3.0*d.z*d.z-1.0]
+}
+up fn Filter.push(f:*Filter,i:i64,n:i64,s:Hit) {
+    let raw=ray(i,n)
+    let inv=1.0/raw.length()
+    let d=raw.scale(inv)
+    let weight=inv*inv*inv
+    let lin=s.radiance.scale(weight)
+    let b=basis(d)
+    loop j in 0..9 {f.sum[j]=f.sum[j].add(lin.scale(b[j]))}
+    let distances=[d.x,-d.x,d.y,-d.y,d.z,-d.z]
+    loop j in 0..6 {
+        let c=m.max_f64(0.0,distances[j])
+        f.cube[j]=f.cube[j].add(lin.scale(c))
+        f.weights[j]+=weight*c
+    }
+    let id=16*(i/(n*n))+4*((i/n%n)*4/n)+(i%n)*4/n
+    let range=s.distance
+    f.nearest=m.min_f64(f.nearest,range)
+    f.depth[id]=f.depth[id].add(v.vec3(range,range*range,1.0).scale(weight))
+    f.total+=weight
+}
+up fn Filter.resolve(f:*Filter,point:v.Vec3,tick:i64,offset:f64) -> Probe {
+    var p=Probe {position:row(point,-1.0)}
+    if !(f.total>0.0) {return p}
+    let band=[1.0,2.0,2.0,2.0,3.75,3.75,3.75,0.9375,0.3125]
+    loop i in 0..9 {p.sh[i]=row(f.sum[i].scale(band[i]/f.total),0.0)}
+    loop i in 0..96 {
+        let a=f.depth[i]
+        if !(a.z>0.0) {return p}
+        p.moments[i/2][2*(i%2)]=(a.x/a.z) as f32
+        p.moments[i/2][2*(i%2)+1]=(a.y/a.z) as f32
+    }
+    p.position[3]=1.0
+    p.metadata=[tick as f32,1.0,offset as f32,f.nearest as f32]
+    return p
+}
+up fn Probe.sample(p:*Probe,n:v.Vec3) -> v.Vec3 {
+    let b=basis(n)
+    var light=v.Vec3 {}
+    loop j in 0..9 {light=light.add(rgb(p.sh[j]).scale(b[j]))}
+    return positive(light)
+}
+up fn Filter.six(f:*Filter,n:v.Vec3) -> v.Vec3 {
+    let dots=[n.x,-n.x,n.y,-n.y,n.z,-n.z]
+    var light=v.Vec3 {}
+    loop j in 0..6 {
+        if dots[j]>0.0 && f.weights[j]>0.0 {light=light.add(f.cube[j].scale(dots[j]*dots[j]/f.weights[j]))}
+    }
+    return light
+}
+up fn Probe.clearance(p:*Probe,delta:v.Vec3) -> f64 {
+    let i=bin(delta)
+    return p.moments[i/2][2*(i%2)] as f64-delta.length()
+}
+up fn Probe.visibility(p:*Probe,delta:v.Vec3) -> f64 {
+    let i=bin(delta)
+    let pair=p.moments[i/2]
+    let avg=pair[2*(i%2)] as f64
+    let distance=delta.length()-avg
+    if distance<=0.0 {return 1.0}
+    let variance=m.max_f64(1.0e-6,pair[2*(i%2)+1] as f64-avg*avg)
+    let chance=variance/(variance+distance*distance)
+    return chance*chance*chance
+}

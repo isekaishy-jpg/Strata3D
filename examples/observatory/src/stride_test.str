@@ -1,0 +1,50 @@
+use inspector
+use kit.physics.world
+use kit.math.linalg as v
+use std.math
+use std.fmt
+
+test "fixed gait events, blocked root motion and socket track actual displacement" {
+    var source=inspector.Source.new();defer source.destroy()
+    var a=source.spawn(v.Vec3 {});defer a.destroy()
+    var b=source.spawn(v.Vec3 {});defer b.destroy()
+    var bodies=[world.box(v.vec3(-5.0,-0.5,-4.0),v.vec3(5.0,0.0,8.0)),
+        world.box(v.vec3(-5.0,0.0,2.6),v.vec3(5.0,3.0,3.1))]
+    loop i in 1..301 {
+        assert(a.advance(i as u64,bodies[0..2],1.0))
+        assert(b.advance(i as u64,bodies[0..2],1.0))
+        if i%4==0 {
+            assert(b.advance(i as u64,bodies[0..2],1.0))
+            var out=[v.Mat4.identity();8]
+            assert(b.walker.pose.compute_skin_palette(&source.skeleton,v.Mat4.identity(),out[0..8])==8)
+        }
+        assert(a.lamp.sub(b.lamp).length()<1e-7 && a.steps==b.steps)
+        assert(a.lamp.sub(a.walker.body.feet()).length()<1.6)
+        if i==45 {
+            let ankle=source.skeleton.eval_index(3)
+            let h=a.walker.pose.global.ptr[ankle as i64].transform_point(v.Vec3 {}).y
+            assert(h>0.21)
+        }
+    }
+    let feet=a.walker.body.feet()
+    fmt.println("events={} z={} actual={} request={} lamp={}",a.steps,feet.z,a.walker.actual.z,a.walker.request.z,a.lamp.y)
+    assert(feet.z>1.9 && feet.z<2.6 && a.steps>=4 && a.steps<=5)
+    assert(a.walker.actual.z<0.00001 && a.walker.request.z>0.016 && a.walker.state.cur_state==0)
+}
+test "idle foot lock inherits moving support without gait events" {
+    var source=inspector.Source.new();defer source.destroy()
+    var a=source.spawn(v.Vec3 {});defer a.destroy()
+    var bodies=[world.box(v.vec3(-3.0,-0.5,-4.0),v.vec3(3.0,0.0,4.0))]
+    var planted=0.0
+    loop i in 1..181 {
+        if i==31 {bodies[0].velocity=v.vec3(0.35,0.0,0.0)}
+        assert(a.advance(i as u64,bodies[0..1],0.0))
+        world.advance(bodies[0..1],1.0/60.0)
+        if i==30 {planted=a.locks[0].world_pos.x}
+        if i>30 {
+            assert(a.locks[0].locked && a.error<0.001)
+            assert(math.abs_f64(a.locks[0].world_pos.x-planted-(i-30) as f64*0.35/60.0)<1e-6)
+        }
+    }
+    assert(a.steps==0 && a.walker.body.feet().x>0.84)
+}

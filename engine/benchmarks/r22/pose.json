@@ -1,0 +1,10 @@
+[
+{"trial":"study","build":"base","pairs":3,"GPU total":[3915,4161,4205],"Queued frame":[5176,5533,5770],"Draw preparation":[21,42,56],"CPU record":[124,174,220],"Surface source":[1854,1992,2030],"Horizon AO + GI":[1247,1396,1499]},
+{"trial":"study","build":"candidate","pairs":3,"GPU total":[3907,4153,4192],"Queued frame":[5140,5553,5768],"Draw preparation":[20,36,41],"CPU record":[124,168,260],"Surface source":[1851,1982,2012],"Horizon AO + GI":[1241,1390,1490]},
+{"trial":"instances-taa","build":"base","pairs":3,"GPU total":[728,838,869],"Queued frame":[2280,2623,2835],"Draw preparation":[113,162,200],"CPU record":[357,486,640],"Surface source":[1,1,5],"Horizon AO + GI":[1,1,2]},
+{"trial":"instances-taa","build":"candidate","pairs":3,"GPU total":[727,843,895],"Queued frame":[2178,2558,2883],"Draw preparation":[128,215,259],"CPU record":[252,353,534],"Surface source":[1,1,2],"Horizon AO + GI":[1,1,2]},
+{"trial":"instances-pair-color-index","build":"base","pairs":3,"GPU total":[892,930,948],"Queued frame":[4963,5591,6477],"Draw preparation":[769,908,993],"CPU record":[2234,2792,3269],"Surface source":[0,1,6],"Horizon AO + GI":[1,1,2]},
+{"trial":"instances-pair-color-index","build":"candidate","pairs":3,"GPU total":[892,926,946],"Queued frame":[5057,5547,5883],"Draw preparation":[784,965,1140],"CPU record":[2280,2658,2795],"Surface source":[0,1,4],"Horizon AO + GI":[1,1,2]},
+{"trial":"instances-pair-color-compute","build":"base","pairs":3,"GPU total":[941,968,1001],"Queued frame":[4334,4964,5408],"Draw preparation":[817,973,1075],"CPU record":[1501,1912,2339],"Surface source":[1,1,5],"Horizon AO + GI":[1,2,2]},
+{"trial":"instances-pair-color-compute","build":"candidate","pairs":3,"GPU total":[944,989,1028],"Queued frame":[4414,6097,6941],"Draw preparation":[827,1015,1281],"CPU record":[1559,2570,3039],"Surface source":[1,1,1],"Horizon AO + GI":[1,1,2]}
+]

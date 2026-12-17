@@ -1,0 +1,79 @@
+//! Participating media. Linear radiance, metres, inverse metres and
+//! dimensionless anisotropy. Emission is radiance added per metre.
+use kit.math.linalg as v
+use std.math as m
+
+up type Medium={
+    scattering:v.Vec3=v.Vec3 {},absorption:v.Vec3=v.Vec3 {},emission:v.Vec3=v.Vec3 {},g:f64=0.0,
+}
+fn nonnegative(p:v.Vec3) -> bool {
+    return p.x>=0.0 && p.y>=0.0 && p.z>=0.0 && p.x<60000.0 && p.y<60000.0 && p.z<60000.0
+}
+up fn Medium.valid(s:Medium) -> bool {
+    return s.g>= -0.99 && s.g<=0.99 && nonnegative(s.scattering) && nonnegative(s.absorption) && nonnegative(s.emission)
+}
+up fn Medium.extinction(s:Medium) -> v.Vec3 {return s.absorption.add(s.scattering)}
+up fn phase(g:f64,mu:f64) -> f64 {
+    let d=1.0+g*g-2.0*g*m.clamp_f64(mu,-1.0,1.0)
+    return (1.0-g*g)/(4.0*m.PI*d*m.sqrt(d))
+}
+up type Segment={transmission:v.Vec3=v.vec3(1.0,1.0,1.0),inscatter:v.Vec3=v.Vec3 {}}
+fn mul(a:v.Vec3,b:v.Vec3) -> v.Vec3 {return v.vec3(a.x*b.x,a.y*b.y,a.z*b.z)}
+up fn Segment.apply(a:Segment,c:v.Vec3) -> v.Vec3 {return a.inscatter.add(mul(a.transmission,c))}
+up fn Segment.then(a:Segment,b:Segment) -> Segment {
+    return Segment {transmission:mul(a.transmission,b.transmission),inscatter:a.apply(b.inscatter)}
+}
+fn path(t:f64,d:f64) -> f64 {
+    return if t*d<1e-6 {d*(1.0-0.5*t*d)} else {(1.0-m.exp(-t*d))/t}
+}
+up fn slab(s:Medium,meters:f64,mu:f64,light:v.Vec3) -> Segment {
+    if !(meters>0.0) {return Segment {}}
+    let t=s.extinction()
+    let source=s.emission.add(mul(s.scattering,light).scale(phase(s.g,mu)))
+    let response=v.vec3(path(t.x,meters),path(t.y,meters),path(t.z,meters))
+    return Segment {inscatter:mul(source,response),
+        transmission:v.vec3(m.exp(-t.x*meters),m.exp(-t.y*meters),m.exp(-t.z*meters))}
+}
+up type Local={
+    center:v.Vec3=v.Vec3 {},half:v.Vec3=v.vec3(1.0,1.0,1.0),ellipsoid:bool=false,
+    material:Medium=Medium {},edge:f64=0.1,noise:f64=0.0,scale:f64=1.0,
+}
+up type Settings={
+    enabled:bool=false,tile_x:i64=16,tile_y:i64=16,slices:i64=48,
+    near:f64=0.1,far:f64=160.0,curve:f64=2.0,falloff:f64=0.0,base:f64=0.0,
+    // sky_ambient: the outdoors system sets `ambient` to the sky's mean radiance every frame (F6).
+    fog:Medium=Medium {},ambient:v.Vec3=v.Vec3 {},sky_ambient:bool=false,
+    wind:v.Vec3=v.Vec3 {},period:f64=36.0,noise:f64=0.0,
+    cloud_tile:i64=4,cloud_steps:i64=16,clouds:bool=false,altitude:f64=900.0,thickness:f64=440.0,coverage:f64=0.5,
+    cloud_mass:f64=0.024,cloud_period:f64=4200.0,
+    lights:i64=4,shadows:bool=true,history:f64=0.85,debug:i64=0,
+    local:[8]Local=[Local {};8],count:i64=0,revision:u64=0,
+}
+up fn Local.valid(item:Local) -> bool {
+    return item.material.valid() && nonnegative(item.half) &&
+        item.half.x>0.0 && item.half.y>0.0 && item.half.z>0.0 && item.edge>=0.0 && item.edge<=1.0 &&
+        item.noise>=0.0 && item.noise<=1.0 && item.scale>0.0 && item.scale<1e6 && item.center.length()<1e7
+}
+up fn Settings.add(s:*Settings,item:Local) -> bool {
+    if s.count<0 || s.count>=8 || !item.valid() {return false}
+    s.local[s.count]=item;s.count+=1
+    return true
+}
+up fn Settings.depth(s:*Settings,boundary:i64) -> f64 {
+    let u=m.clamp_f64(boundary as f64/s.slices as f64,0.0,1.0)
+    if u<=0.0 {return s.near}
+    return s.near+(s.far-s.near)*m.exp(m.ln(u)*s.curve)
+}
+up fn Settings.valid(s:*Settings) -> bool {
+    if s.count<0 || s.count>8 {return false}
+    loop i in 0..s.count {if !s.local[i].valid() {return false}}
+    return s.tile_x>=4 && s.tile_y>=4 && s.tile_x<=128 && s.tile_y<=128 &&
+        s.slices>=4 && s.slices<=192 && s.near>=0.0 && s.far>=s.near+0.01 && s.far<=60000.0 &&
+        s.curve>=1.0 && s.curve<=5.0 && s.fog.valid() && nonnegative(s.ambient) &&
+        s.debug>=0 && s.debug<=5 && s.lights>=0 && s.lights<=32 &&
+        s.history>=0.0 && s.history<=0.99 && s.noise>=0.0 && s.noise<=1.0 &&
+        s.period>=0.01 && s.period<1e6 && s.falloff>=0.0 && s.falloff<100.0 && m.abs_f64(s.base)<1e6 &&
+        s.wind.length()<1e5 && s.coverage>=0.0 && s.coverage<=1.0 && s.thickness>=0.1 && s.thickness<1e5 &&
+        s.cloud_steps>=4 && s.cloud_steps<=96 && s.cloud_tile>=1 && s.cloud_tile<=16 &&
+        s.cloud_period>0.1 && s.cloud_period<1e6 && s.cloud_mass>=0.0 && s.cloud_mass<10.0 && m.abs_f64(s.altitude)<1e5
+}

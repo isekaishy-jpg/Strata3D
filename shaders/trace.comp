@@ -1,0 +1,94 @@
+#version 450
+// Probe tracing over the voxel scene (F2 stage C). One workgroup per probe of the automatic field,
+// one ray per invocation, marched cell by cell (DDA). A hit returns albedo × sun × cos / pi with the
+// sun's visibility from a second march; a miss returns the sky. The workgroup reduces its rays to
+// the cosine-convolved L1 terms of irradiance over pi (constant = mean radiance, directional =
+// 2 × mean of radiance × direction) and writes them into the field texture in the fast path's
+// layout (four bands per probe along z, validity in the constant band's alpha).
+layout(local_size_x=64) in;
+layout(set=0,binding=0,rgba8) uniform readonly image3D voxels;
+layout(std430,set=0,binding=1) readonly buffer VoxelBox { vec4 originPitch; } box;
+layout(set=0,binding=2,rgba16f) uniform writeonly image3D field;
+layout(push_constant) uniform Trace {
+    vec4 sun;        // direction towards the sun
+    vec4 sunEnergy;  // rgb
+    vec4 sky;        // rgb radiance of a miss
+    vec4 near;       // origin, pitch of level 0
+    vec4 outer;      // origin, pitch of level 1
+    vec4 counts;     // probes per level (x, y, z); w = first probe of this dispatch
+} pc;
+shared vec3 s0[64]; shared vec3 sx[64]; shared vec3 sy[64]; shared vec3 sz[64];
+
+vec3 fibonacci(uint i) {
+    float h=1.-(2.*float(i)+1.)/64.;
+    float r=sqrt(max(0.,1.-h*h));
+    float phi=float(i)*2.39996323;
+    return vec3(r*cos(phi),h,r*sin(phi));
+}
+// March from p (world) along d (unit) up to 'limit' cells. Returns the hit cell's albedo with
+// occupancy in w, the face normal crossed into it and the distance to that face in world units.
+vec4 march(vec3 p,vec3 d,int limit,out vec3 normal,out float t) {
+    vec3 g=(p-box.originPitch.xyz)/box.originPitch.w;
+    ivec3 cell=ivec3(floor(g));
+    ivec3 size=imageSize(voxels);
+    ivec3 stepDir=ivec3(sign(d));
+    bvec3 moving=notEqual(stepDir,ivec3(0));
+    vec3 inv=1./max(abs(d),vec3(1e-6));
+    vec3 tMax=mix(vec3(1e30),(vec3(cell)+max(vec3(stepDir),vec3(0.))-g)*vec3(stepDir)*inv,moving);
+    vec3 delta=mix(vec3(1e30),inv,moving);
+    normal=vec3(0.);t=0.;
+    for(int i=0;i<limit;i++) {
+        if(tMax.x<tMax.y && tMax.x<tMax.z) {t=tMax.x;cell.x+=stepDir.x;tMax.x+=delta.x;normal=vec3(-float(stepDir.x),0.,0.);}
+        else if(tMax.y<tMax.z) {t=tMax.y;cell.y+=stepDir.y;tMax.y+=delta.y;normal=vec3(0.,-float(stepDir.y),0.);}
+        else {t=tMax.z;cell.z+=stepDir.z;tMax.z+=delta.z;normal=vec3(0.,0.,-float(stepDir.z));}
+        if(any(lessThan(cell,ivec3(0))) || any(greaterThanEqual(cell,size))) return vec4(0.);
+        vec4 v=imageLoad(voxels,cell);
+        if(v.a>0.) {t*=box.originPitch.w;return vec4(v.rgb,1.);}
+    }
+    return vec4(0.);
+}
+void main() {
+    ivec4 dims=ivec4(pc.counts);
+    uint probe=uint(dims.w)+gl_WorkGroupID.x;
+    uint perLevel=uint(dims.x*dims.y*dims.z);
+    uint level=probe/perLevel, index=probe%perLevel;
+    ivec3 at=ivec3(int(index)%dims.x,int(index)/dims.x%dims.y,int(index)/(dims.x*dims.y));
+    vec4 grid=level==0u?pc.near:pc.outer;
+    vec3 p=grid.xyz+vec3(at)*grid.w;
+    // A probe inside geometry is invalid: every band zero.
+    vec3 g=(p-box.originPitch.xyz)/box.originPitch.w;
+    ivec3 home=ivec3(floor(g));
+    bool inside=all(greaterThanEqual(home,ivec3(0))) && all(lessThan(home,imageSize(voxels)));
+    bool buried=inside && imageLoad(voxels,home).a>0.;
+    uint i=gl_LocalInvocationID.x;
+    vec3 d=fibonacci(i);
+    vec3 normal; float t;
+    vec4 hit=buried?vec4(0.):march(p,d,96,normal,t);
+    vec3 radiance=pc.sky.rgb;
+    if(hit.w>0.) {
+        radiance=vec3(0.);
+        float cosine=max(dot(normal,pc.sun.xyz),0.);
+        if(cosine>0.) {
+            // From just outside the crossed face towards the sun.
+            vec3 surface=p+d*t+normal*(box.originPitch.w*.01);
+            vec3 unused; float far;
+            vec4 blocker=march(surface,pc.sun.xyz,96,unused,far);
+            if(blocker.w<=0.) radiance=hit.rgb*pc.sunEnergy.rgb*cosine/3.14159265;
+        }
+    }
+    s0[i]=radiance; sx[i]=radiance*d.x; sy[i]=radiance*d.y; sz[i]=radiance*d.z;
+    barrier();
+    for(uint s=32u;s>0u;s>>=1u) {
+        if(i<s) {s0[i]+=s0[i+s];sx[i]+=sx[i+s];sy[i]+=sy[i+s];sz[i]+=sz[i+s];}
+        barrier();
+    }
+    if(i==0u) {
+        int nz=dims.z;
+        int z=at.z+int(level)*4*nz;
+        float valid=buried?0.:1.;
+        imageStore(field,ivec3(at.x,at.y,z),vec4(s0[0]/64.*valid,valid));
+        imageStore(field,ivec3(at.x,at.y,z+nz),vec4(sx[0]*(2./64.)*valid,0.));
+        imageStore(field,ivec3(at.x,at.y,z+2*nz),vec4(sy[0]*(2./64.)*valid,0.));
+        imageStore(field,ivec3(at.x,at.y,z+3*nz),vec4(sz[0]*(2./64.)*valid,0.));
+    }
+}

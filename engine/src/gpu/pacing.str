@@ -1,0 +1,49 @@
+//! Display-paced frames with VK_KHR_present_id and VK_KHR_present_wait.
+//!
+//! With FIFO presentation alone the CPU runs up to two frames ahead and blocks on whichever frame
+//! fence comes due, so frames are often drawn in bursts (two a millisecond apart, then a wait of
+//! two refreshes) while the display shows them at an even rate: what each frame shows is timed
+//! unevenly, and motion judders even when the GPU is nearly idle. Here every present carries an
+//! increasing id, and before a frame samples time (`wait`, called by the host before the game's
+//! update) the CPU waits until the present before the last one has reached the screen. One frame
+//! stays queued, so CPU and GPU still overlap, but every frame starts in step with the display.
+//! Without both extensions (enabled through caps.str), or without vsync, nothing changes.
+use kit.vk.api as vk
+use kit.vk.dispatch as load
+use kit.vk.loader
+
+/// After device creation: remembers whether pacing is available and loads its entry point.
+up fn enable[Device](g: *Device, on: bool) {
+    g.paced = false
+    g.wait_present = null
+    if !on { return }
+    let f = load.vkWaitForPresentKHR(&g.device)
+    if f == null { return }
+    g.wait_present = f
+    g.paced = true
+}
+
+/// The id for the present about to be made on `g.chain` (ids restart with each swapchain), or 0
+/// when this present is not paced.
+up fn next_id[Device](g: *Device) -> u64 {
+    if !g.paced || g.mode != vk.VK_PRESENT_MODE_FIFO_KHR || g.chain == null { return 0 }
+    if g.paced_chain != g.chain {
+        g.paced_chain = g.chain
+        g.present_serial = 0
+    }
+    return g.present_serial + 1
+}
+
+/// Records that present `id` was queued (call only when the present succeeded).
+up fn presented[Device](g: *Device, id: u64) {
+    if id != 0 { g.present_serial = id }
+}
+
+/// Before the frame samples time: waits (at most 50 ms) until the present before the last one
+/// has reached the screen. A no-op until two presents have been queued on the current swapchain.
+up fn wait[Device](g: *Device) {
+    let f = g.wait_present
+    if f == null || !g.paced || g.mode != vk.VK_PRESENT_MODE_FIFO_KHR || g.chain == null || g.paced_chain != g.chain { return }
+    if g.present_serial < 2 { return }
+    _ = f(g.d, g.chain, g.present_serial - 1, 50000000)
+}

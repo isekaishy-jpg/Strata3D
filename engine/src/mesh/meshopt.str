@@ -988,9 +988,44 @@ up fn generate_normals(m: *geometry.Mesh, smooth_angle_deg: f64) {
 // 9. Tangent generation with handedness (Lengyel / MikkTSpace convention)
 // ---------------------------------------------------------------------------
 
+// Split shared corners at changes in UV orientation before accumulating
+// derivatives. Call before attaching per-vertex data. Existing seams and
+// duplicate corners are preserved, and repeated calls are idempotent.
+up fn split_mirrors(m:*geometry.Mesh) -> i64 {
+    if !m.valid() { return 0 }
+    let count=m.vertices.len
+    let signs=mem.alloc_array[i64](&mem.heap,count)
+    defer mem.free_array[i64](&mem.heap,signs,count)
+    loop i in 0..count { signs[i]=0 }
+    loop t in 0..(m.indices.len/3) {
+        let idx=m.indices.ptr
+        let a=m.vertices.ptr[idx[3*t]].uv
+        let b=m.vertices.ptr[idx[3*t+1]].uv
+        let c=m.vertices.ptr[idx[3*t+2]].uv
+        let det=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+        if math.abs_f64(det as f64)<1.0e-12 { continue }
+        let sign:i64=if det<0.0 {-1} else {1}
+        loop j in 0..3 {
+            let k=t*3+j
+            let i=idx[k] as i64
+            if signs[i]==0 { signs[i]=sign; continue }
+            if signs[i]*sign>0 { continue }
+            if math.abs_i64(signs[i])==1 {
+                let copy=m.vertices.ptr[i]
+                signs[i]=signs[i]* (m.vertices.len+1)
+                m.vertices.push(copy)
+            }
+            idx[k]=(math.abs_i64(signs[i])-1) as u32
+        }
+    }
+    return m.vertices.len-count
+}
+
 /// Compute orthonormal tangent vectors and bitangent handedness (`tangent[3] = +1` or `-1`)
 /// from positions, normals, and UVs. Falls back cleanly on degenerate UVs.
 up fn generate_tangents(m: *geometry.Mesh) {
+    if !m.valid() { return }
+    let _=split_mirrors(m)
     let tris = m.indices.len / 3
     let vcount = m.vertices.len
     if tris == 0 || vcount == 0 { return }

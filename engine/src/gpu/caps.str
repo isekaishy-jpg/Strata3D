@@ -1,0 +1,344 @@
+//! Device capabilities: what the device supports, what the renderer enabled, and the limits it
+//! works within. `Request.prepare` runs once before `vkCreateDevice`; the resulting `Caps` is the
+//! only place the rest of the renderer looks to decide whether a feature may be used.
+//!
+//! Enabling a feature changes nothing by itself; code paths opt in by reading `Caps`. Robustness
+//! features (robust image access, pipeline robustness) are never enabled: they change results.
+use kit.vk.api as vk
+use kit.vk.dispatch as load
+use kit.vk.loader
+use std.mem
+
+/// What the device was created with. All false / zero until `Request.prepare` fills it.
+up type Caps = {
+    /// The device's API version (at most the instance's: 1.4 where both have it, else 1.3).
+    api: u32 = 0,
+    // Vulkan 1.1
+    storage16: bool = false, draw_parameters: bool = false,
+    // Vulkan 1.2
+    indirect_count: bool = false, storage8: bool = false, int8: bool = false, int64_atomics: bool = false,
+    bindless: bool = false,          // descriptor indexing: non-uniform indexing, runtime arrays,
+                                     // partially bound, variable count, update-after-bind
+    sampler_minmax: bool = false, scalar_layout: bool = false, std_layout: bool = false,
+    separate_depth_stencil: bool = false, host_query_reset: bool = false,
+    timeline: bool = false, buffer_address: bool = false, memory_model: bool = false,
+    subgroup_extended: bool = false, output_layer: bool = false,
+    // Vulkan 1.3
+    sync2: bool = false, dynamic_rendering: bool = false, maintenance4: bool = false,
+    subgroup_size_control: bool = false, full_subgroups: bool = false, demote: bool = false,
+    terminate: bool = false, cache_control: bool = false, zero_workgroup: bool = false,
+    integer_dot: bool = false,
+    // Vulkan 1.4
+    local_read: bool = false, maintenance5: bool = false, maintenance6: bool = false,
+    push_descriptor: bool = false, host_image_copy: bool = false, subgroup_rotate: bool = false,
+    float_controls2: bool = false, expect_assume: bool = false, index_uint8: bool = false,
+    instance_divisor: bool = false,
+    // Extensions
+    present_wait: bool = false,      // VK_KHR_present_id + VK_KHR_present_wait
+    memory_budget: bool = false,     // VK_EXT_memory_budget
+    memory_priority: bool = false,   // VK_EXT_memory_priority
+    unused_attachments: bool = false, // VK_EXT_dynamic_rendering_unused_attachments
+    debug_utils: bool = false,       // VK_EXT_debug_utils on the instance (names and labels)
+    // Limits
+    subgroup_size: u32 = 0, subgroup_stages: u32 = 0, subgroup_operations: u32 = 0,
+    max_push_constants: u32 = 0, max_bindless_images: u32 = 0, max_bindless_resources: u32 = 0,
+}
+
+fn listed(props: *vk.VkExtensionProperties, count: i64, name: str) -> bool {
+    loop i in 0..count {
+        var same = true
+        loop k in 0..name.len { if props[i].extensionName[k] != name.ptr[k] { same = false; break } }
+        if same { return true }
+    }
+    return false
+}
+
+/// Whether the loader offers instance extension `name` (a NUL-terminated name constant).
+up fn instance_has(entry: *loader.Entry, name: str) -> bool {
+    let list = load.vkEnumerateInstanceExtensionProperties(entry)
+    if list == null { return false }
+    var n: u32 = 0
+    if list(null, &n, null) != 0 || n == 0 { return false }
+    let count = n as i64
+    let props = mem.alloc_array[vk.VkExtensionProperties](&mem.heap, count)
+    defer mem.free_array[vk.VkExtensionProperties](&mem.heap, props, count)
+    loop i in 0..count { props[i] = vk.VkExtensionProperties {} }
+    if list(null, &n, props) != 0 { return false }
+    return listed(props, n as i64, name)
+}
+
+// Whether device `gpu` offers extension `name`.
+fn device_has(instance: *loader.Instance, gpu: vk.VkPhysicalDevice, name: str) -> bool {
+    let list = load.vkEnumerateDeviceExtensionProperties(instance)
+    if list == null { return false }
+    var n: u32 = 0
+    if list(gpu, null, &n, null) != 0 || n == 0 { return false }
+    let count = n as i64
+    let props = mem.alloc_array[vk.VkExtensionProperties](&mem.heap, count)
+    defer mem.free_array[vk.VkExtensionProperties](&mem.heap, props, count)
+    loop i in 0..count { props[i] = vk.VkExtensionProperties {} }
+    if list(gpu, null, &n, props) != 0 { return false }
+    return listed(props, n as i64, name)
+}
+
+/// Device-creation storage: it must live until `vkCreateDevice` returns.
+up type Request = {
+    f11: vk.VkPhysicalDeviceVulkan11Features = vk.VkPhysicalDeviceVulkan11Features {},
+    f12: vk.VkPhysicalDeviceVulkan12Features = vk.VkPhysicalDeviceVulkan12Features {},
+    f13: vk.VkPhysicalDeviceVulkan13Features = vk.VkPhysicalDeviceVulkan13Features {},
+    f14: vk.VkPhysicalDeviceVulkan14Features = vk.VkPhysicalDeviceVulkan14Features {},
+    present_id: vk.VkPhysicalDevicePresentIdFeaturesKHR = vk.VkPhysicalDevicePresentIdFeaturesKHR {},
+    present_wait: vk.VkPhysicalDevicePresentWaitFeaturesKHR = vk.VkPhysicalDevicePresentWaitFeaturesKHR {},
+    priority: vk.VkPhysicalDeviceMemoryPriorityFeaturesEXT = vk.VkPhysicalDeviceMemoryPriorityFeaturesEXT {},
+    unused: vk.VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT = vk.VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT {},
+    names: [12]?*u8 = [null; 12],
+    count: u32 = 0,
+    caps: Caps = Caps {},
+}
+
+fn Request.add(r: *Request, name: str) {
+    r.names[r.count as i64] = name.ptr
+    r.count += 1
+}
+
+/// Queries `gpu`, decides what to enable and returns the device create info's `pNext` chain
+/// (the features, in front of `next`). `window` adds the swapchain and present extensions;
+/// `minimal` (the reduced test device) enables nothing beyond Vulkan 1.0 core.
+up fn Request.prepare(r: *Request, instance: *loader.Instance, gpu: vk.VkPhysicalDevice,
+                      window: bool, minimal: bool, instance_api: u32, debug_utils: bool, next: ?*u8) -> ?*u8 {
+    r.count = 0
+    r.caps = Caps { debug_utils: debug_utils }
+    if window { r.add(vk.VK_KHR_SWAPCHAIN_EXTENSION_NAME_Z) }
+    let describe = load.vkGetPhysicalDeviceProperties2(instance)
+    let query = load.vkGetPhysicalDeviceFeatures2(instance)
+    if describe == null || query == null { return next }
+
+    // Properties: API version, subgroups, bindless limits.
+    var p11 = vk.VkPhysicalDeviceVulkan11Properties {}
+    var p12 = vk.VkPhysicalDeviceVulkan12Properties { pNext: &p11 as *u8 }
+    var props = vk.VkPhysicalDeviceProperties2 { pNext: &p12 as *u8 }
+    describe(gpu, &props)
+    let api = if props.properties.apiVersion < instance_api { props.properties.apiVersion } else { instance_api }
+    r.caps.api = api
+    r.caps.subgroup_size = p11.subgroupSize
+    r.caps.subgroup_stages = p11.subgroupSupportedStages
+    r.caps.subgroup_operations = p11.subgroupSupportedOperations
+    r.caps.max_push_constants = props.properties.limits.maxPushConstantsSize
+    r.caps.max_bindless_images = p12.maxPerStageDescriptorUpdateAfterBindSampledImages
+    r.caps.max_bindless_resources = p12.maxPerStageUpdateAfterBindResources
+    if minimal {
+        // Only what the renderer cannot work without: demotion (SPIR-V 1.6 lowers `discard` to
+        // it) and the Vulkan 1.3-mandatory timeline semaphores, synchronization2 and dynamic
+        // rendering it is built on.
+        var d11 = vk.VkPhysicalDeviceVulkan11Features {}
+        var d12 = vk.VkPhysicalDeviceVulkan12Features { pNext: &d11 as *u8 }
+        var d13 = vk.VkPhysicalDeviceVulkan13Features { pNext: &d12 as *u8 }
+        var only = vk.VkPhysicalDeviceFeatures2 { pNext: &d13 as *u8 }
+        query(gpu, &only)
+        r.caps.demote = d13.shaderDemoteToHelperInvocation != 0
+        r.caps.timeline = d12.timelineSemaphore != 0
+        r.caps.sync2 = d13.synchronization2 != 0
+        r.caps.dynamic_rendering = d13.dynamicRendering != 0
+        if !r.caps.demote { return next }
+        let indexing = d12.descriptorIndexing != 0 && d12.runtimeDescriptorArray != 0 && d12.descriptorBindingPartiallyBound != 0 &&
+            d12.descriptorBindingSampledImageUpdateAfterBind != 0 && d12.descriptorBindingUpdateUnusedWhilePending != 0
+        r.caps.bindless = indexing
+        // Shader draw parameters: arena draws recover a mesh's own vertex numbers (mesh.vert).
+        r.caps.draw_parameters = d11.shaderDrawParameters != 0
+        r.f11 = vk.VkPhysicalDeviceVulkan11Features { pNext: next, shaderDrawParameters: d11.shaderDrawParameters }
+        r.f12 = vk.VkPhysicalDeviceVulkan12Features { pNext: &r.f11 as *u8, timelineSemaphore: d12.timelineSemaphore }
+        if indexing {
+            r.f12.descriptorIndexing = 1; r.f12.runtimeDescriptorArray = 1; r.f12.descriptorBindingPartiallyBound = 1
+            r.f12.descriptorBindingSampledImageUpdateAfterBind = 1; r.f12.descriptorBindingUpdateUnusedWhilePending = 1
+            r.f12.shaderSampledImageArrayNonUniformIndexing = d12.shaderSampledImageArrayNonUniformIndexing
+        }
+        r.f13 = vk.VkPhysicalDeviceVulkan13Features { pNext: &r.f12 as *u8, shaderDemoteToHelperInvocation: 1,
+            synchronization2: d13.synchronization2, dynamicRendering: d13.dynamicRendering }
+        return &r.f13 as *u8
+    }
+
+    // Supported features: 1.1-1.3 always (the floor), 1.4 when the device and instance have it.
+    let has14 = api >= vk.VK_API_VERSION_1_4
+    let pacing = window && device_has(instance, gpu, vk.VK_KHR_PRESENT_ID_EXTENSION_NAME_Z) &&
+        device_has(instance, gpu, vk.VK_KHR_PRESENT_WAIT_EXTENSION_NAME_Z)
+    let priority = device_has(instance, gpu, vk.VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME_Z)
+    let unused = device_has(instance, gpu, vk.VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME_Z)
+    var s11 = vk.VkPhysicalDeviceVulkan11Features {}
+    var s12 = vk.VkPhysicalDeviceVulkan12Features {}
+    var s13 = vk.VkPhysicalDeviceVulkan13Features {}
+    var s14 = vk.VkPhysicalDeviceVulkan14Features {}
+    var sid = vk.VkPhysicalDevicePresentIdFeaturesKHR {}
+    var swait = vk.VkPhysicalDevicePresentWaitFeaturesKHR {}
+    var spri = vk.VkPhysicalDeviceMemoryPriorityFeaturesEXT {}
+    var suna = vk.VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT {}
+    s11.pNext = &s12 as *u8
+    s12.pNext = &s13 as *u8
+    var tail: *?*u8 = &s13.pNext
+    if has14 { tail.* = &s14 as *u8; tail = &s14.pNext }
+    if pacing { tail.* = &sid as *u8; sid.pNext = &swait as *u8; tail = &swait.pNext }
+    if priority { tail.* = &spri as *u8; tail = &spri.pNext }
+    if unused { tail.* = &suna as *u8 }
+    var all = vk.VkPhysicalDeviceFeatures2 { pNext: &s11 as *u8 }
+    query(gpu, &all)
+
+    // Enable the supported subset the renderer uses.
+    r.f11 = vk.VkPhysicalDeviceVulkan11Features {}
+    r.f11.storageBuffer16BitAccess = s11.storageBuffer16BitAccess
+    r.f11.uniformAndStorageBuffer16BitAccess = s11.uniformAndStorageBuffer16BitAccess
+    r.f11.storagePushConstant16 = s11.storagePushConstant16
+    r.f11.shaderDrawParameters = s11.shaderDrawParameters
+    r.caps.storage16 = s11.storageBuffer16BitAccess != 0
+    r.caps.draw_parameters = s11.shaderDrawParameters != 0
+
+    r.f12 = vk.VkPhysicalDeviceVulkan12Features {}
+    r.f12.drawIndirectCount = s12.drawIndirectCount
+    r.f12.storageBuffer8BitAccess = s12.storageBuffer8BitAccess
+    r.f12.uniformAndStorageBuffer8BitAccess = s12.uniformAndStorageBuffer8BitAccess
+    r.f12.storagePushConstant8 = s12.storagePushConstant8
+    r.f12.shaderBufferInt64Atomics = s12.shaderBufferInt64Atomics
+    r.f12.shaderSharedInt64Atomics = s12.shaderSharedInt64Atomics
+    r.f12.shaderInt8 = s12.shaderInt8
+    let bindless = s12.descriptorIndexing != 0 && s12.runtimeDescriptorArray != 0 &&
+        s12.descriptorBindingPartiallyBound != 0 && s12.descriptorBindingVariableDescriptorCount != 0 &&
+        s12.shaderSampledImageArrayNonUniformIndexing != 0 && s12.descriptorBindingSampledImageUpdateAfterBind != 0 &&
+        s12.descriptorBindingUpdateUnusedWhilePending != 0
+    if bindless {
+        r.f12.descriptorIndexing = 1
+        r.f12.runtimeDescriptorArray = 1
+        r.f12.descriptorBindingPartiallyBound = 1
+        r.f12.descriptorBindingVariableDescriptorCount = 1
+        r.f12.descriptorBindingUpdateUnusedWhilePending = s12.descriptorBindingUpdateUnusedWhilePending
+        r.f12.shaderSampledImageArrayNonUniformIndexing = 1
+        r.f12.shaderStorageBufferArrayNonUniformIndexing = s12.shaderStorageBufferArrayNonUniformIndexing
+        r.f12.shaderStorageImageArrayNonUniformIndexing = s12.shaderStorageImageArrayNonUniformIndexing
+        r.f12.descriptorBindingSampledImageUpdateAfterBind = 1
+        r.f12.descriptorBindingStorageImageUpdateAfterBind = s12.descriptorBindingStorageImageUpdateAfterBind
+        r.f12.descriptorBindingStorageBufferUpdateAfterBind = s12.descriptorBindingStorageBufferUpdateAfterBind
+    }
+    r.f12.samplerFilterMinmax = s12.samplerFilterMinmax
+    r.f12.scalarBlockLayout = s12.scalarBlockLayout
+    r.f12.uniformBufferStandardLayout = s12.uniformBufferStandardLayout
+    r.f12.shaderSubgroupExtendedTypes = s12.shaderSubgroupExtendedTypes
+    r.f12.separateDepthStencilLayouts = s12.separateDepthStencilLayouts
+    r.f12.hostQueryReset = s12.hostQueryReset
+    r.f12.timelineSemaphore = s12.timelineSemaphore
+    r.f12.bufferDeviceAddress = s12.bufferDeviceAddress
+    r.f12.vulkanMemoryModel = s12.vulkanMemoryModel
+    r.f12.vulkanMemoryModelDeviceScope = s12.vulkanMemoryModelDeviceScope
+    r.f12.shaderOutputViewportIndex = s12.shaderOutputViewportIndex
+    r.f12.shaderOutputLayer = s12.shaderOutputLayer
+    r.f12.subgroupBroadcastDynamicId = s12.subgroupBroadcastDynamicId
+    r.caps.indirect_count = s12.drawIndirectCount != 0
+    r.caps.storage8 = s12.storageBuffer8BitAccess != 0
+    r.caps.int8 = s12.shaderInt8 != 0
+    r.caps.int64_atomics = s12.shaderBufferInt64Atomics != 0
+    r.caps.bindless = bindless
+    r.caps.sampler_minmax = s12.samplerFilterMinmax != 0
+    r.caps.scalar_layout = s12.scalarBlockLayout != 0
+    r.caps.std_layout = s12.uniformBufferStandardLayout != 0
+    r.caps.separate_depth_stencil = s12.separateDepthStencilLayouts != 0
+    r.caps.host_query_reset = s12.hostQueryReset != 0
+    r.caps.timeline = s12.timelineSemaphore != 0
+    r.caps.buffer_address = s12.bufferDeviceAddress != 0
+    r.caps.memory_model = s12.vulkanMemoryModel != 0
+    r.caps.subgroup_extended = s12.shaderSubgroupExtendedTypes != 0
+    r.caps.output_layer = s12.shaderOutputLayer != 0
+
+    r.f13 = vk.VkPhysicalDeviceVulkan13Features {}
+    r.f13.synchronization2 = s13.synchronization2
+    r.f13.dynamicRendering = s13.dynamicRendering
+    r.f13.maintenance4 = s13.maintenance4
+    r.f13.subgroupSizeControl = s13.subgroupSizeControl
+    r.f13.computeFullSubgroups = s13.computeFullSubgroups
+    r.f13.shaderDemoteToHelperInvocation = s13.shaderDemoteToHelperInvocation
+    r.f13.shaderTerminateInvocation = s13.shaderTerminateInvocation
+    r.f13.pipelineCreationCacheControl = s13.pipelineCreationCacheControl
+    r.f13.shaderZeroInitializeWorkgroupMemory = s13.shaderZeroInitializeWorkgroupMemory
+    r.f13.shaderIntegerDotProduct = s13.shaderIntegerDotProduct
+    r.caps.sync2 = s13.synchronization2 != 0
+    r.caps.dynamic_rendering = s13.dynamicRendering != 0
+    r.caps.maintenance4 = s13.maintenance4 != 0
+    r.caps.subgroup_size_control = s13.subgroupSizeControl != 0
+    r.caps.full_subgroups = s13.computeFullSubgroups != 0
+    r.caps.demote = s13.shaderDemoteToHelperInvocation != 0
+    r.caps.terminate = s13.shaderTerminateInvocation != 0
+    r.caps.cache_control = s13.pipelineCreationCacheControl != 0
+    r.caps.zero_workgroup = s13.shaderZeroInitializeWorkgroupMemory != 0
+    r.caps.integer_dot = s13.shaderIntegerDotProduct != 0
+
+    r.f14 = vk.VkPhysicalDeviceVulkan14Features {}
+    if has14 {
+        r.f14.dynamicRenderingLocalRead = s14.dynamicRenderingLocalRead
+        r.f14.maintenance5 = s14.maintenance5
+        r.f14.maintenance6 = s14.maintenance6
+        r.f14.pushDescriptor = s14.pushDescriptor
+        r.f14.hostImageCopy = s14.hostImageCopy
+        r.f14.shaderSubgroupRotate = s14.shaderSubgroupRotate
+        r.f14.shaderSubgroupRotateClustered = s14.shaderSubgroupRotateClustered
+        r.f14.shaderFloatControls2 = s14.shaderFloatControls2
+        r.f14.shaderExpectAssume = s14.shaderExpectAssume
+        r.f14.indexTypeUint8 = s14.indexTypeUint8
+        r.f14.vertexAttributeInstanceRateDivisor = s14.vertexAttributeInstanceRateDivisor
+        r.f14.vertexAttributeInstanceRateZeroDivisor = s14.vertexAttributeInstanceRateZeroDivisor
+        r.caps.local_read = s14.dynamicRenderingLocalRead != 0
+        r.caps.maintenance5 = s14.maintenance5 != 0
+        r.caps.maintenance6 = s14.maintenance6 != 0
+        r.caps.push_descriptor = s14.pushDescriptor != 0
+        r.caps.host_image_copy = s14.hostImageCopy != 0
+        r.caps.subgroup_rotate = s14.shaderSubgroupRotate != 0
+        r.caps.float_controls2 = s14.shaderFloatControls2 != 0
+        r.caps.expect_assume = s14.shaderExpectAssume != 0
+        r.caps.index_uint8 = s14.indexTypeUint8 != 0
+        r.caps.instance_divisor = s14.vertexAttributeInstanceRateDivisor != 0
+    }
+
+    // The create info chain: 1.1 -> 1.2 -> 1.3 [-> 1.4] [-> present id -> present wait] [-> priority] -> next.
+    r.f11.pNext = &r.f12 as *u8
+    r.f12.pNext = &r.f13 as *u8
+    var link: *?*u8 = &r.f13.pNext
+    if has14 { link.* = &r.f14 as *u8; link = &r.f14.pNext }
+    if pacing && sid.presentId != 0 && swait.presentWait != 0 {
+        r.present_id = vk.VkPhysicalDevicePresentIdFeaturesKHR { pNext: &r.present_wait as *u8, presentId: 1 }
+        r.present_wait = vk.VkPhysicalDevicePresentWaitFeaturesKHR { presentWait: 1 }
+        link.* = &r.present_id as *u8
+        link = &r.present_wait.pNext
+        r.add(vk.VK_KHR_PRESENT_ID_EXTENSION_NAME_Z)
+        r.add(vk.VK_KHR_PRESENT_WAIT_EXTENSION_NAME_Z)
+        r.caps.present_wait = true
+    }
+    if priority && spri.memoryPriority != 0 {
+        r.priority = vk.VkPhysicalDeviceMemoryPriorityFeaturesEXT { memoryPriority: 1 }
+        link.* = &r.priority as *u8
+        link = &r.priority.pNext
+        r.add(vk.VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME_Z)
+        r.caps.memory_priority = true
+    }
+    // Renderings may leave a colour slot empty (the forward bounce outside forward frames).
+    if unused && suna.dynamicRenderingUnusedAttachments != 0 {
+        r.unused = vk.VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT { dynamicRenderingUnusedAttachments: 1 }
+        link.* = &r.unused as *u8
+        link = &r.unused.pNext
+        r.add(vk.VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME_Z)
+        r.caps.unused_attachments = true
+    }
+    if device_has(instance, gpu, vk.VK_EXT_MEMORY_BUDGET_EXTENSION_NAME_Z) {
+        r.add(vk.VK_EXT_MEMORY_BUDGET_EXTENSION_NAME_Z)
+        r.caps.memory_budget = true
+    }
+    link.* = next
+    return &r.f11 as *u8
+}
+
+/// Per-heap budget and usage in bytes (`VK_EXT_memory_budget`); false when unavailable.
+up fn heap_budget(instance: *loader.Instance, gpu: vk.VkPhysicalDevice, c: *Caps,
+                  budget: *[16]u64, usage: *[16]u64, heaps: *u32) -> bool {
+    if !c.memory_budget { return false }
+    let query = load.vkGetPhysicalDeviceMemoryProperties2(instance)
+    if query == null { return false }
+    var b = vk.VkPhysicalDeviceMemoryBudgetPropertiesEXT {}
+    var p = vk.VkPhysicalDeviceMemoryProperties2 { pNext: &b as *u8 }
+    query(gpu, &p)
+    heaps.* = p.memoryProperties.memoryHeapCount
+    loop i in 0..16 { budget.*[i] = b.heapBudget[i]; usage.*[i] = b.heapUsage[i] }
+    return true
+}

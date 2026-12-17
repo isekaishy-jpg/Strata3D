@@ -1,0 +1,139 @@
+//! Optional renderer inspector. No atlas, outline or widget initialization
+//! is needed by a headless renderer. Draw only the visible range of the DAG.
+use kit.strata3d.ui.layer
+use kit.strata3d.ui.outlines
+use kit.strata3d.gpu.timing
+use kit.strata3d.gpu.budget
+use kit.strata3d.gpu.dependencies as dep
+use kit.text.font
+use kit.text.slug
+use kit.vector.path
+use kit.ui.controls as ctl
+use kit.ui.draw as ui
+use kit.ui.widgets
+use std.mem
+use std.fmt
+use std.math as m
+
+up type Inspector={
+    page:i64=0,debug:i64=0,dpi:f64=1.0,
+    book:outlines.Book=outlines.Book.new(230079),
+    rows:widgets.VirtualList=widgets.VirtualList {row_height:18.0,viewport_h:162.0,overscan:0},
+}
+up fn Inspector.scale(d:*Inspector,w:i32,h:i32) -> f64 {
+    return m.max_f64(0.5,m.min_f64(d.dpi,m.min_f64(w as f64/444.0,h as f64/336.0)))
+}
+up fn text(l:*layer.Layer,id:i64,x:i32,y:i32,s:str,c:u32) -> bool {
+    return l.measure(id,s,font.Spec {family:"Consolas",size:14.0,weight:500})!=null && l.paint(id,x,y,c)
+}
+up fn fill(l:*layer.Layer,x:i32,y:i32,w:i32,h:i32,c:u32) {
+    l.list.push_solid(ctl.rect(x,y,w,h),ui.color(c,255))
+}
+up fn Inspector.mark(d:*Inspector,l:*layer.Layer,x:i32,y:i32) -> bool {
+    if d.book.shapes.len==0 {
+        var shape=path.Path.new(&mem.heap);defer shape.free()
+        var o=slug.GlyphOutline.new(&mem.heap);defer o.free()
+        if !shape.rounded_rect(1.0,9.0,4.0,10.0,1.7,1.7) ||
+           !shape.rounded_rect(8.0,1.0,4.0,18.0,1.7,1.7) ||
+           !shape.rounded_rect(15.0,5.0,4.0,14.0,1.7,1.7) {return false}
+        slug.GlyphOutline.from_path(&shape,path.Affine.identity(),61,&o)
+        if !d.book.add(&o,0.0,0.0,20.0,20.0) {return false}
+    }
+    let k=l.list.scale
+    return outlines.draw(&l.list,61,ui.px_rect(ctl.px(x,k),ctl.px(y,k),ctl.px(x+20,k),ctl.px(y+20,k)),ui.color(0x65edc3,255))
+}
+fn chart(l:*layer.Layer,t:*timing.Timeline,x:i32,y:i32) {
+    fill(l,x,y,396,49,0x0c141f)
+    fill(l,x,y+23,396,1,0x314254)
+    var peak:i64=1000
+    loop i in 0..t.frames.len {
+        let entry=&t.frames.ptr[i]
+        if entry.view==t.view && entry.timing==timing.Availability.Ready {peak=m.max_i64(peak,entry.gpu_us)}
+    }
+    let range=m.max_i64(1000,(peak+999)/1000*1000)
+    var plotted:i32=0
+    loop i in 0..t.frames.len {
+        if plotted>=99 {break}
+        let s=&t.frames.ptr[(t.next+179-i)%180]
+        if s.view!=t.view {continue}
+        let left=x+392-4*plotted
+        plotted+=1
+        if s.timing!=timing.Availability.Ready {continue}
+        let height=m.min_i64(48,1+s.gpu_us*48/range) as i32
+        fill(l,left,y+49-height,3,height,if s.gpu_us>8333 {0xffb675} else {0x4ac6ae})
+    }
+}
+fn dependencies(g:*dep.Graph,i:i64,a:mem.Allocator) -> str {
+    let node=g.order.ptr[i]
+    let item=&g.nodes.ptr[node]
+    var edge=item.head
+    var inputs=""
+    loop edge>=0 {
+        let link=&g.reads.ptr[edge]
+        if inputs.len>=17 {inputs=fmt.format(a,"{} +",inputs);break}
+        inputs=fmt.format(a,"{} {}",inputs,link.source)
+        edge=link.next
+    }
+    if item.imported {return fmt.format(a,"#{}  {}   import",node,item.label)}
+    return fmt.format(a,"#{}  {}   <{}",node,item.label,inputs)
+}
+up fn Inspector.paint(d:*Inspector,l:*layer.Layer,t:*timing.Timeline,dag:*dep.Graph,ledger:*budget.Ledger,
+                      last:?timing.FrameStats,message:str) -> bool {
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let x=12 as i32;let y=12 as i32
+    let title=["FRAME TIME","PASS INPUTS","RESIDENCY    KiB","SUBMISSION"]
+    l.list.push_solid(ctl.rect(x,y,420,300),ui.color(0x111b28,245))
+    if !d.mark(l,x+12,y+11) || !text(l,0,x+44,y+12,title[d.page],0xf1f7ff) ||
+        !text(l,1,x+244,y+12,fmt.format(&a,"View {}   F9   {}/4",t.view,d.page+1),0x91b3cb) {return false}
+    chart(l,t,x+12,y+40)
+    let hint=if message.len!=0 {message} else {["F6 Views   F8 Settings   F10 Export   99 samples","Arrows scroll   # pass   < inputs",
+        "Resource    active    cached    held     peak","F6 Views   F8 Settings   F10 Export"][d.page]}
+    if !text(l,2,x+12,y+274,hint,0x71dbbe) {return false}
+    if d.page==1 {
+        d.rows.set_count(dag.order.len)
+        let span=d.rows.visible_range()
+        loop i in span.first..span.last {
+            if !text(l,i-span.first+3,x+12,y+95+d.rows.row_y(i) as i32,dependencies(dag,i,&a),0xdce9f6) {return false}
+        }
+        return true
+    }
+    if d.page==2 {
+        let names=["Mesh     ","Textures ","Targets  ","History  ","Capture  ","Particles","Palette  ","Diffuse  ","Volumes  ","Streaming"]
+        loop i in 0..10 {
+            let b=&ledger.usage[i]
+            let top=y+93+17*i as i32
+            if !text(l,3+i,x+12,top,names[i],if b.pressure {0xffad74} else {0xdce9f6}) {return false}
+            let values=[b.active,b.cached,b.reserved,b.peak]
+            loop j in 0..4 {
+                if !text(l,13+i*4+j,x+105+76*j as i32,top,fmt.format(&a,"{}",values[j]/1024),0xa3c0d4) {return false}
+            }
+        }
+        return true
+    }
+    if last==null || last.timing!=timing.Availability.Ready {return text(l,3,x+12,y+100,"Waiting for completed GPU timestamps",0xffbe81)}
+    let s=last
+    let modes=["Final","Clusters","Velocity","History rejection"]
+    let frame=[fmt.format(&a,"GPU  {} us    CPU record  {} us",s.gpu_us,s.record_us),
+        fmt.format(&a,"{} x {}   ->   {} x {}   {}x MSAA",s.width,s.height,s.display_w,s.display_h,s.samples),
+        fmt.format(&a,"Shadow {}    Surface {}    Depth {}",s.atlas_us,s.source_us,s.hierarchy_us),
+        fmt.format(&a,"Horizon {}    Filter {}    World {}",s.horizon_us,s.denoise_us,s.world_us),
+        fmt.format(&a,"Fog {}    March {}    Clouds {}",s.inject_us,s.march_us,s.cloud_us),
+        fmt.format(&a,"Resolve {}    Alpha {}    Bloom {}",s.taa_us,s.alpha_us,s.bloom_us),
+        fmt.format(&a,"Display {}    HUD {}    Upload {}",s.display_us,s.overlay_us,s.ui_upload_us),
+        fmt.format(&a,"Acquire {}    Wait {}    Present {}",s.acquire_us,s.fence_us,s.present_us),
+        fmt.format(&a,"{}    Frame {}    Flags {}",modes[d.debug],s.frame,s.fallback)]
+    let f=s.families
+    let draws=[fmt.format(&a,"{} draws   {} tris   {} rejected",s.draws,s.triangles,s.rejected),
+        fmt.format(&a,"{} binds    {} pipelines    {} dispatch",s.bindings,s.pipelines,s.dispatches),
+        fmt.format(&a,"Masked {}    Stack {}    Unlit {}",f[0],f[1],f[5]),
+        fmt.format(&a,"Standard {}    Coat {}    Complex {}",f[2],f[3],f[4]),
+        fmt.format(&a,"Lights {}    Pages {}    Projections {}",s.lights,s.mask_pages,s.projections),
+        fmt.format(&a,"Blockers {}    Pyramid {} KiB",s.blockers,s.pyramid_bytes/1024),
+        fmt.format(&a,"Probe {}    Pass {}    {} us",s.capture,s.capture_kind,s.capture_us),
+        fmt.format(&a,"Skin {} verts    {} KiB    {} us",s.skin_vertices,s.skin_bytes/1024,s.skin_us),
+        fmt.format(&a,"History {}    Volume {} KiB",s.history,s.volume_bytes/1024)]
+    loop i in 0..9 {
+        if !text(l,3+i,x+12,y+97+i as i32*18,if d.page==0 {frame[i]} else {draws[i]},if i==0 {0x65edc3} else {0xdce9f6}) {return false}
+    }
+    return true
+}

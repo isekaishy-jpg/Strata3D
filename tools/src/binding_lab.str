@@ -1,0 +1,136 @@
+//! Optional sampler array trial. Read only generated shader inputs from
+//! a benchmark directory. No changes to the production pipeline layout.
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.gpu.resources.Buffer
+use kit.strata3d.gpu.sampling
+use kit.vk.api as vk
+use kit.texture.bake
+use kit.texture.recipe
+use std.fs
+use std.mem
+use std.time
+use std.hash
+use std.fmt
+
+fn measure(g:*vulkan.Gpu,mode:i64,views:[5]vk.VkImageView) -> ?u64 {
+    let f=&g.f;let d=g.d
+    let stage=vk.VK_SHADER_STAGE_COMPUTE_BIT
+    let combined=vk.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+    let storage=vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+    let size=if mode==2 {4 as u32} else {1 as u32}
+    let count=if mode==1 {4 as u32} else {1 as u32}
+    var out=Buffer {}
+    defer g.release_buffer(&out)
+    if !g.buffer(&out,1048576,vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {return null}
+    let mapped=out.mapped
+    if mapped==null {return null}
+    var layout:vk.VkDescriptorSetLayout=null
+    var entries=[vk.VkDescriptorSetLayoutBinding {descriptorType:combined,descriptorCount:size,stageFlags:stage},
+        vk.VkDescriptorSetLayoutBinding {binding:1,descriptorType:storage,descriptorCount:1,stageFlags:stage}]
+    var config=vk.VkDescriptorSetLayoutCreateInfo {bindingCount:2,pBindings:&entries[0]}
+    if f.createDescriptorSetLayout(d,&config,null,&layout)!=0 {return null}
+    defer f.destroyDescriptorSetLayout(d,layout,null)
+    var pool:vk.VkDescriptorPool=null
+    var sizes=[vk.VkDescriptorPoolSize {type_:combined,descriptorCount:size*count},
+        vk.VkDescriptorPoolSize {type_:storage,descriptorCount:count}]
+    var pool_info=vk.VkDescriptorPoolCreateInfo {maxSets:count,poolSizeCount:2,pPoolSizes:&sizes[0]}
+    if f.createDescriptorPool(d,&pool_info,null,&pool)!=0 {return null}
+    defer f.destroyDescriptorPool(d,pool,null)
+    var sets=[layout;4];var tiles:[4]vk.VkDescriptorSet=[null;4]
+    var alloc=vk.VkDescriptorSetAllocateInfo {descriptorPool:pool,descriptorSetCount:count,pSetLayouts:&sets[0]}
+    if f.allocateDescriptorSets(d,&alloc,&tiles[0])!=0 {return null}
+    var images=[vk.VkDescriptorImageInfo {sampler:g.sampling_layout.sampler,imageLayout:vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};5]
+    loop i in 0..5 {images[i].imageView=views[i]}
+    var dest=vk.VkDescriptorBufferInfo {buffer:out.handle,range:1048576}
+    loop i in 0..(count as i64) {
+        let offset=if mode==0 {0} else {1+i}
+        var writes=[vk.VkWriteDescriptorSet {dstSet:tiles[i],descriptorType:combined,descriptorCount:size,pImageInfo:&images[offset]},
+            vk.VkWriteDescriptorSet {dstSet:tiles[i],dstBinding:1,descriptorType:storage,descriptorCount:1,pBufferInfo:&dest}]
+        f.updateDescriptorSets(d,2,&writes[0],0,null)
+    }
+    var range=vk.VkPushConstantRange {stageFlags:stage,size:4}
+    var li=vk.VkPipelineLayoutCreateInfo {pushConstantRangeCount:1,pPushConstantRanges:&range,setLayoutCount:1,pSetLayouts:&layout}
+    var pl:vk.VkPipelineLayout=null
+    if f.createPipelineLayout(d,&li,null,&pl)!=0 {return null}
+    defer f.destroyPipelineLayout(d,pl,null)
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let names=["array.spv","page.spv","index.spv"]
+    let bytes=fs.read_file(names[mode],&a) catch {return null}
+    if bytes.len==0 || bytes.len%4!=0 {return null}
+    var cs=vk.VkShaderModuleCreateInfo {codeSize:bytes.len as u64,pCode:bytes.ptr as *u32}
+    var module:vk.VkShaderModule=null
+    if f.createShaderModule(d,&cs,null,&module)!=0 {return null}
+    defer f.destroyShaderModule(d,module,null)
+    var shader=vk.VkPipelineShaderStageCreateInfo {stage:stage,module:module,pName:"main\0".ptr}
+    var info=vk.VkComputePipelineCreateInfo {stage:shader,layout:pl}
+    var pipe:vk.VkPipeline=null
+    if f.createComputePipelines(d,g.f.cache,1,&info,null,&pipe)!=0 {return null}
+    defer f.destroyPipeline(d,pipe,null)
+    var qp:vk.VkQueryPool=null
+    var qi=vk.VkQueryPoolCreateInfo {queryType:vk.VK_QUERY_TYPE_TIMESTAMP,queryCount:2}
+    if f.createQueryPool(d,&qi,null,&qp)!=0 {return null}
+    defer f.destroyQueryPool(d,qp,null)
+    let cmd=g.cmd
+    let compute=vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    var barrier=vk.VkMemoryBarrier {srcAccessMask:vk.VK_ACCESS_SHADER_WRITE_BIT,
+        dstAccessMask:vk.VK_ACCESS_SHADER_WRITE_BIT|vk.VK_ACCESS_HOST_READ_BIT}
+    var begin=vk.VkCommandBufferBeginInfo {flags:vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}
+    var submit=vk.VkSubmitInfo {commandBufferCount:1,pCommandBuffers:&g.cmd}
+    loop sample in 0..144 {
+        let start=time.now_ns()
+        if f.resetCommandPool(d,g.pool,0)!=0 || f.beginCommandBuffer(cmd,&begin)!=0 {return null}
+        f.cmdResetQueryPool(cmd,qp,0,2)
+        f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,qp,0)
+        f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,pipe)
+        loop k in 0..(count as i64) {
+            var page=k as u32
+            f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&tiles[k],0,null)
+            f.cmdPushConstants(cmd,pl,stage,0,4,&page as *u8)
+            f.cmdDispatch(cmd,64/count,64,1)
+            f.cmdPipelineBarrier(cmd,compute,compute|vk.VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,null,0,null)
+        }
+        f.cmdWriteTimestamp(cmd,vk.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,qp,1)
+        if f.endCommandBuffer(cmd)!=0 {return null}
+        let cpu=time.now_ns()-start
+        if f.queueSubmit(g.queue,1,&submit,null)!=0 || f.queueWaitIdle(g.queue)!=0 {return null}
+        var times=[0 as u64;2]
+        if f.getQueryPoolResults(d,qp,0,2,16,&times[0] as *u8,8,vk.VK_QUERY_RESULT_64_BIT)!=0 {return null}
+        let ns=(((times[1]-%times[0])&g.profile.mask) as f64*g.profile.period_ns) as i64
+        fmt.println("{},{},{},{}",mode,sample,ns,cpu)
+    }
+    let data=mapped as *u8
+    return hash.fnv1a_64_bytes(data[0..1048576])
+}
+up fn main() -> i64 {
+    let g=vulkan.binding_trial()
+    if g==null {return 1}
+    let gpu=g;defer gpu.destroy()
+    fmt.println("samplers={} sampled={} indexed={}",g.sampler_limit,g.sampled_limit,g.descriptor_trial)
+    if !g.compute || g.profile.mask==0 {return 0}
+    var a=mem.Arena.pages(4194304);defer a.destroy()
+    let rows=mem.alloc_array[bake.Maps](&a,4)
+    var images:[5]vk.VkImageView=[null;5]
+    loop i in 0..4 {
+        var spec=recipe.Recipe {kind:i,seed:941}
+        let data=bake.generate(&spec,128,128,&a,null)
+        if data==null {return 2}
+        rows[i]=data
+        let token=g.stack_maps(rows[i..(i+1)],8)
+        if token==null {return 3}
+        images[i+1]=g.textures.ptr[g.map_sets.ptr[sampling.slot(token)].maps.base].image.view
+    }
+    let token=g.stack_maps(rows[0..4],8)
+    if token==null {return 4}
+    images[0]=g.textures.ptr[g.map_sets.ptr[sampling.slot(token)].maps.base].image.view
+    let pixels=mem.alloc_array[u32](&a,4096)
+    loop i in 0..4096 {pixels[i]=0}
+    if g.stream(0)==null || !g.submit(0,pixels) {return 5}
+    var ref:u64=0
+    loop i in 0..(if g.descriptor_trial {3} else {2}) {
+        let result=measure(g,i,images)
+        if result==null {return 6}
+        fmt.println("digest {} {}",i,result)
+        if i==0 {ref=result} else if ref!=result {return 7}
+    }
+    return 0
+}

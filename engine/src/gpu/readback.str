@@ -1,0 +1,112 @@
+//! Headless recording, submission and readback, independent of swapchain presentation.
+use kit.vk.api as vk
+use kit.strata3d.gpu.barriers
+use kit.strata3d.gpu.sampling
+use kit.strata3d.gpu.framegraph as graph
+use std.time
+
+up fn submit_batches[Device](g:*Device, count: u32, background: u32, world: u32, pixels: ?*u32) -> bool {
+    g.pixels_ready=false;g.hdr_ready=false;g.motion_ready=false
+    if pixels==null && (g.capture_hdr || g.capture_motion) {return false}
+    var committed=false
+    let write_index=g.history.index;let meter=g.history.meter
+    defer {
+        if !committed {
+            g.abandon_history()
+            g.history.index=write_index;g.history.meter=meter
+            g.cut_history()
+        }
+    }
+    if background > world || world > count { return false }
+    let record_start=if g.profile.enabled {time.now_ns()} else {0}
+    let cmd = g.cmd
+    if g.f.resetCommandPool(g.d, g.pool, 0) != 0 { return false }
+    var begin = vk.VkCommandBufferBeginInfo { flags: vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }
+    if g.f.beginCommandBuffer(cmd, &begin) != 0 { return false }
+    g.open_ring(&g.offscreen_ring)
+    defer g.close_ring()
+    var area = vk.VkRect2D { extent: vk.VkExtent2D { width: g.width, height: g.height } }
+    var viewport = vk.VkViewport { width: g.width as f32, height: g.height as f32, maxDepth: 1.0 }
+    g.f.cmdSetViewport(cmd, 0, 1, &viewport)
+    g.f.cmdSetScissor(cmd, 0, 1, &area)
+    g.queries.begin(g.d,&g.f,cmd,&g.profile)
+    g.record_edits(cmd,&g.vertices,count)
+    g.queries.mark(&g.f,cmd,18)
+    if !g.prepare_meshes(cmd,&g.vertices,count,&g.lighting,0,0,g.width,g.height,&g.queries) { return false }
+    if g.plan.screens==0 { g.queries.mark(&g.f,cmd,19) }
+    g.queries.mark(&g.f,cmd,2)
+    g.record_ui(cmd,&g.vertices,count)
+    g.queries.mark(&g.f,cmd,20)
+    g.draw_frame(cmd,&g.vertices,count,background,world,&g.framebuffer,&g.lighting,&g.output,&g.queries)
+    if pixels!=null {
+        var region = vk.VkBufferImageCopy {
+            imageSubresource: vk.VkImageSubresourceLayers { aspectMask: vk.VK_IMAGE_ASPECT_COLOR_BIT, layerCount: 1 },
+            imageExtent: vk.VkExtent3D { width: g.width, height: g.height, depth: 1 },
+        }
+        if g.capture_hdr {
+            if g.linear.handle == null && !g.buffer(&g.linear,g.width as u64 * g.height as u64 * 8,vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT) { return false }
+            let read = vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            let src_layout = vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+            let image=if g.plan.has(graph.ALPHA) {g.history.images[4].color.handle} else if g.raster.active {g.history.images[1-g.history.index].color.handle} else {g.hdr.handle}
+            sampling.transition(&g.f,cmd,image,0,1,read,src_layout)
+            g.f.cmdCopyImageToBuffer(cmd,image,src_layout,g.linear.handle,1,&region)
+            sampling.transition(&g.f,cmd,image,0,1,src_layout,read)
+        }
+        if g.capture_motion && g.history.active {
+            if g.motion_readback.handle==null && !g.buffer(&g.motion_readback,g.width as u64*g.height as u64*8,vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT) { return false }
+            // resolve advanced index to the next write slot already.
+            let image=g.history.images[if g.plan.has(graph.TEMPORAL) {3-g.history.index} else {2+g.history.index}].color.handle
+            let read=vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            let src_layout=vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+            sampling.transition(&g.f,cmd,image,0,1,read,src_layout)
+            g.f.cmdCopyImageToBuffer(cmd,image,src_layout,g.motion_readback.handle,1,&region)
+            sampling.transition(&g.f,cmd,image,0,1,src_layout,read)
+        }
+        g.f.cmdCopyImageToBuffer(cmd, g.color.handle, vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.readback.handle, 1, &region)
+        var barrier = vk.VkMemoryBarrier { srcAccessMask: vk.VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask: vk.VK_ACCESS_HOST_READ_BIT }
+        barriers.global(&g.f,cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,&barrier)
+    }
+    g.queries.close_labels(&g.f,cmd)
+    if g.f.endCommandBuffer(cmd) != 0 { return false }
+    if g.profile.enabled { g.profile.record_us=((time.now_ns()-record_start)/1000) as i64 }
+    let submit_start=if g.profile.enabled { time.now_ns() } else {0}
+    let value=g.gfx.submit(&g.f,g.queue,g.cmd,null,0,&g.xfer,g.xfer.submitted,null)
+    if value==0 { return false }
+    g.headless_value=value
+    g.skins.submitted()
+    committed=true
+    g.fresh_history=0
+    let wait_start=if g.profile.enabled { time.now_ns() } else {0}
+    if g.profile.enabled { g.profile.submit_us=((wait_start-submit_start)/1000) as i64 }
+    g.snapshot(&g.queries)
+    g.queries.captured.hud_w=g.width; g.queries.captured.hud_h=g.height
+    if !g.gfx.wait(&g.f,g.d,g.headless_value,vk.VK_WHOLE_SIZE) {return false}
+    let copy_start=if g.profile.enabled {time.now_ns()} else {0}
+    if g.profile.enabled {g.queries.captured.fence_us=((copy_start-wait_start)/1000) as i64}
+    g.latest_reader= -1
+    g.ui_submitted()
+    if pixels!=null {
+        let src = g.readback.mapped as ?*u32
+        if src == null { return false }
+        loop i in 0..(g.width as i64 * g.height as i64) {
+            let pixel = src[i]
+            let coverage = pixel >> 24
+            if coverage == 255 {
+                pixels[i] = pixel & 0xffffff
+            } else if coverage != 0 {
+                // Resolve over transparent black preserves premultiplied color.
+                let k = 255 - coverage
+                let bg = pixels[i]
+                let rb = ((((bg & 0xff00ff)*k) >> 8) & 0xff00ff)
+                let green = ((((bg & 0xff00)*k) >> 8) & 0xff00)
+                pixels[i] = (pixel & 0xffffff) + rb + green
+            }
+        }
+        if g.profile.enabled { g.queries.captured.readback_us=((time.now_ns()-copy_start)/1000) as i64 }
+        g.pixels_ready=true;g.hdr_ready=g.capture_hdr;g.motion_ready=g.capture_motion && g.history.active
+    }
+    if g.live.pending && g.profile.enabled {_=g.capture_ready()}
+    g.queries.collect(g.d,&g.f,&g.profile,&g.timeline)
+    return true
+}
+

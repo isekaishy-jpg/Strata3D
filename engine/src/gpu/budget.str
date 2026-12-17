@@ -1,0 +1,92 @@
+//! Payload accounting, independent of device memory block reservations.
+//! A zero limit is unbounded. In-flight is a subset of active plus cached.
+//! Observe once per update to track peaks without a renderer-wide walk.
+up let MESH:i64=0
+up let TEXTURE:i64=1
+up let TARGET:i64=2
+up let HISTORY:i64=3
+up let PROBE:i64=4
+up let PARTICLE:i64=5
+up let PALETTE:i64=6
+up let GI:i64=7
+up let VOLUME:i64=8
+up let STREAM:i64=9
+up type Usage = {
+    requested:u64=0,reserved:u64=0,high:u64=0,shared:u64=0,
+    active:u64=0,cached:u64=0,flight:u64=0,retired:u64=0,peak:u64=0,
+    limit:u64=0,pressure:bool=false,
+}
+up fn Usage.observe(b:*Usage,active:u64,cached:u64,flight:u64,retired:u64) {
+    b.active=active; b.cached=cached; b.flight=flight; b.retired=retired
+    let total=active+cached+retired
+    if total>b.peak {b.peak=total}
+    if b.limit==0 || total<=b.limit-b.limit/5 {b.pressure=false} else if total>b.limit {b.pressure=true}
+}
+up type Ledger = {
+    usage:[10]Usage=[Usage {};10], mesh_bytes:u64=0, upload_limit:u64=0,
+    spent:u64=0, refused:u64=0,
+}
+// Counters tied to Vulkan requirements survive view swaps and parking.
+// Suballocations consume only their own interval. The device reports
+// backing heap totals separately, including padding and unused space.
+// Check a substitutable interval before creating any resources.
+// Old bytes belong to this view and are freed before the new claim.
+up fn Ledger.fits(b:*Ledger,kind:i64,old:u64,bytes:u64) -> bool {
+    let u=&b.usage[kind]
+    u.requested=bytes
+    if old>u.reserved || (u.limit!=0 && (bytes>u.limit || u.reserved-old>u.limit-bytes)) {
+        b.refused+=1;u.pressure=true;return false
+    }
+    return true
+}
+up fn Ledger.claim(b:*Ledger,kind:i64,bytes:u64) -> bool {
+    if kind<0 {return true}
+    if kind>=b.usage.len {return false}
+    let u=&b.usage[kind]
+    u.requested=bytes
+    let max:u64=18446744073709551615
+    if bytes>max-u.reserved || (u.limit!=0 && (bytes>u.limit || u.reserved>u.limit-bytes)) {
+        b.refused+=1;u.pressure=true;return false
+    }
+    u.reserved+=bytes
+    if u.reserved>u.high {u.high=u.reserved}
+    return true
+}
+up fn Ledger.give(b:*Ledger,kind:i64,bytes:u64,shared:bool) {
+    if kind<0 {return}
+    let u=&b.usage[kind]
+    assert(bytes<=u.reserved)
+    u.reserved-=bytes
+    if shared {assert(bytes<=u.shared);u.shared-=bytes}
+    if u.limit==0 || u.reserved<=u.limit-u.limit/5 {u.pressure=false}
+}
+up fn Ledger.admit(b:*Ledger,amount:u64) -> bool {
+    if b.upload_limit!=0 && (amount>b.upload_limit || b.spent>b.upload_limit-amount) {
+        b.refused+=1;return false
+    }
+    return true
+}
+test "pressure persists until the low water mark and rejections consume no credit" {
+    var b=Ledger {upload_limit:100,spent:87}
+    let h=&b.usage[HISTORY]
+    h.limit=100
+    h.observe(80,30,5,3); assert(h.pressure && h.peak==113)
+    h.observe(80,5,0,0); assert(h.pressure)
+    h.observe(80,0,0,0); assert(!h.pressure)
+    assert(!b.admit(14) && b.admit(13) && b.refused==1)
+}
+
+test "admission checks joint peak and overflow before publication" {
+    var b=Ledger {}
+    loop i in TARGET..10 {
+        let u=&b.usage[i]
+        u.limit=100
+        assert(b.claim(i,73))
+        u.shared=73
+        assert(!b.claim(i,28) && u.reserved==73 && u.high==73)
+        assert(!b.claim(i,18446744073709551615))
+        b.give(i,73,true)
+        assert(u.reserved==0 && u.shared==0 && !u.pressure)
+    }
+}
+

@@ -1,0 +1,15 @@
+	timestampComputeAndGraphics                     = true
+	timestampPeriod                                 = 1
+	VK_EXT_memory_budget                          : extension revision 1
+	VK_KHR_pipeline_executable_properties         : extension revision 1
+		timestampValidBits          = 64
+		timestampValidBits          = 64
+		timestampValidBits          = 64
+		timestampValidBits          = 32
+		timestampValidBits          = 32
+	multiDrawIndirect                       = true
+	drawIndirectFirstInstance               = true
+	pipelineStatisticsQuery                 = true
+	shaderSampledImageArrayNonUniformIndexing          = true
+	descriptorBindingPartiallyBound                    = true
+	runtimeDescriptorArray                             = true

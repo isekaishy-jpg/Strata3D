@@ -1,0 +1,291 @@
+//! Pipelines described as data and compiled on worker threads.
+//!
+//! Creation sites hand the queue a create info; the queue copies it with every structure it points
+//! to (the sites reuse and modify their locals between pipelines) and creates all pipelines at
+//! `run`, in parallel through the shared, driver-synchronised pipeline cache. Shader modules handed
+//! to `keep` are destroyed after the run. A failure of a required pipeline fails the run; an
+//! optional one leaves its handle null.
+use kit.vk.api as vk
+use kit.jobs.pool as jobs
+use kit.strata3d.gpu.vkprocs
+use std.mem
+use std.vec
+
+up type Graphics = {
+    info: vk.VkGraphicsPipelineCreateInfo = vk.VkGraphicsPipelineCreateInfo {},
+    stages: [2]vk.VkPipelineShaderStageCreateInfo = [vk.VkPipelineShaderStageCreateInfo {}; 2],
+    vertex: vk.VkPipelineVertexInputStateCreateInfo = vk.VkPipelineVertexInputStateCreateInfo {},
+    bindings: [4]vk.VkVertexInputBindingDescription = [vk.VkVertexInputBindingDescription {}; 4],
+    attributes: [16]vk.VkVertexInputAttributeDescription = [vk.VkVertexInputAttributeDescription {}; 16],
+    assembly: vk.VkPipelineInputAssemblyStateCreateInfo = vk.VkPipelineInputAssemblyStateCreateInfo {},
+    viewport: vk.VkPipelineViewportStateCreateInfo = vk.VkPipelineViewportStateCreateInfo {},
+    raster: vk.VkPipelineRasterizationStateCreateInfo = vk.VkPipelineRasterizationStateCreateInfo {},
+    samples: vk.VkPipelineMultisampleStateCreateInfo = vk.VkPipelineMultisampleStateCreateInfo {},
+    depth: vk.VkPipelineDepthStencilStateCreateInfo = vk.VkPipelineDepthStencilStateCreateInfo {},
+    blend: vk.VkPipelineColorBlendStateCreateInfo = vk.VkPipelineColorBlendStateCreateInfo {},
+    attachments: [4]vk.VkPipelineColorBlendAttachmentState = [vk.VkPipelineColorBlendAttachmentState {}; 4],
+    dynamic: vk.VkPipelineDynamicStateCreateInfo = vk.VkPipelineDynamicStateCreateInfo {},
+    states: [4]vk.VkDynamicState = [0; 4],
+    // Which optional state pointers were present.
+    present: u32 = 0,
+    out: *vk.VkPipeline,
+    required: bool = true,
+    result: i32 = 0,
+}
+
+up type Compute = {
+    info: vk.VkComputePipelineCreateInfo = vk.VkComputePipelineCreateInfo {},
+    out: *vk.VkPipeline,
+    required: bool = true,
+    result: i32 = 0,
+}
+
+up type Queue = {
+    d: vk.VkDevice = null,
+    f: ?*vkprocs.Procs = null,
+    graphics: vec.Vec[Graphics],
+    compute: vec.Vec[Compute],
+    modules: vec.Vec[vk.VkShaderModule],
+    // SPIR-V size of each module made through `make`, to start the costliest compiles first.
+    made: vec.Vec[vk.VkShaderModule], sizes: vec.Vec[u64], order: vec.Vec[i64],
+    // Slots that take another slot's pipeline after the run (`alias`), as (source, destination).
+    aliases: vec.Vec[*vk.VkPipeline],
+    // Slots created with dynamic cull state (`dynamic_slot`), and their pipelines after the run.
+    dynamic_slots: vec.Vec[*vk.VkPipeline], dynamic: vec.Vec[vk.VkPipeline],
+    created: i64 = 0,
+}
+
+let VERTEX: u32 = 1
+let ASSEMBLY: u32 = 2
+let VIEWPORT: u32 = 4
+let RASTER: u32 = 8
+let SAMPLES: u32 = 16
+let DEPTH: u32 = 32
+let BLEND: u32 = 64
+let DYNAMIC: u32 = 128
+
+up fn Queue.new(a: mem.Allocator, d: vk.VkDevice, f: *vkprocs.Procs) -> Queue {
+    return Queue { d: d, f: f, graphics: vec.Vec.new[Graphics](a), compute: vec.Vec.new[Compute](a),
+        modules: vec.Vec.new[vk.VkShaderModule](a), made: vec.Vec.new[vk.VkShaderModule](a),
+        sizes: vec.Vec.new[u64](a), order: vec.Vec.new[i64](a), aliases: vec.Vec.new[*vk.VkPipeline](a),
+        dynamic_slots: vec.Vec.new[*vk.VkPipeline](a), dynamic: vec.Vec.new[vk.VkPipeline](a) }
+}
+
+up fn Queue.free(q: *Queue) { q.graphics.free(); q.compute.free(); q.modules.free(); q.made.free(); q.sizes.free(); q.order.free(); q.aliases.free(); q.dynamic_slots.free(); q.dynamic.free() }
+
+/// Marks `slot` as created with dynamic cull state (see `dynamic_cull`).
+up fn Queue.dynamic_slot(q: *Queue, slot: *vk.VkPipeline) { q.dynamic_slots.push(slot) }
+
+/// Whether `pipeline` takes cull mode and front face as dynamic state.
+up fn Queue.is_dynamic(q: *Queue, pipeline: vk.VkPipeline) -> bool {
+    if pipeline == null { return false }
+    loop i in 0..q.dynamic.len { if q.dynamic.ptr[i] == pipeline { return true } }
+    return false
+}
+
+/// After the run, `dst` holds the same pipeline as `src` (one pipeline serving two slots).
+up fn Queue.alias(q: *Queue, src: *vk.VkPipeline, dst: *vk.VkPipeline) {
+    q.aliases.push(src); q.aliases.push(dst)
+}
+
+/// Clears every aliased slot so each pipeline is destroyed once. Call before destroying pipelines.
+up fn Queue.unalias(q: *Queue) {
+    var i: i64 = 0
+    loop i + 1 < q.aliases.len { q.aliases.ptr[i + 1].* = null; i += 2 }
+}
+
+/// Makes `info` take cull mode and front face as dynamic state (keeping its other dynamic
+/// states), so open and closed geometry use one pipeline: the draw sets the winding
+/// (`vkCmdSetCullMode` / `vkCmdSetFrontFace`). `states` and `dynamic` must outlive the call.
+up fn dynamic_cull(info: *vk.VkGraphicsPipelineCreateInfo, states: *[4]vk.VkDynamicState, dynamic: *vk.VkPipelineDynamicStateCreateInfo) {
+    var n: u32 = 0
+    let old = info.pDynamicState
+    if old != null {
+        let d = old
+        let list = d.pDynamicStates
+        if list != null { let l = list; loop i in 0..(d.dynamicStateCount as i64) { if n < 2 { states.*[n as i64] = l[i]; n += 1 } } }
+    }
+    states.*[n as i64] = vk.VK_DYNAMIC_STATE_CULL_MODE; n += 1
+    states.*[n as i64] = vk.VK_DYNAMIC_STATE_FRONT_FACE; n += 1
+    dynamic.* = vk.VkPipelineDynamicStateCreateInfo { dynamicStateCount: n, pDynamicStates: &states.*[0] }
+    info.pDynamicState = dynamic
+}
+
+/// `vkCreateShaderModule`, remembering the module's size (returns the Vulkan result).
+up fn Queue.make(q: *Queue, info: *vk.VkShaderModuleCreateInfo, out: *vk.VkShaderModule) -> i32 {
+    let f = q.f
+    if f == null { return -1 }
+    let procs = f
+    let result = procs.createShaderModule(q.d, info, null, out)
+    if result == 0 { q.made.push(out.*); q.sizes.push(info.codeSize) }
+    return result
+}
+
+fn Queue.size_of(q: *Queue, module: vk.VkShaderModule) -> u64 {
+    loop i in 0..q.made.len { if q.made.ptr[i] == module { return q.sizes.ptr[i] } }
+    return 0
+}
+
+/// Destroys `module` once the queued pipelines have been created (modules from `make` always are).
+up fn Queue.keep(q: *Queue, module: vk.VkShaderModule) {
+    if module == null { return }
+    loop i in 0..q.made.len { if q.made.ptr[i] == module { return } }
+    loop i in 0..q.modules.len { if q.modules.ptr[i] == module { return } }
+    q.modules.push(module)
+}
+
+fn fits(info: *vk.VkGraphicsPipelineCreateInfo) -> bool {
+    if info.stageCount > 2 || info.pTessellationState != null { return false }
+    let vertex = info.pVertexInputState
+    if vertex != null {
+        let v = vertex
+        if v.vertexBindingDescriptionCount > 4 || v.vertexAttributeDescriptionCount > 16 { return false }
+    }
+    let blend = info.pColorBlendState
+    if blend != null { let b = blend; if b.attachmentCount > 4 { return false } }
+    let dynamic = info.pDynamicState
+    if dynamic != null { let s = dynamic; if s.dynamicStateCount > 4 { return false } }
+    let samples = info.pMultisampleState
+    if samples != null { let m = samples; if m.pSampleMask != null { return false } }
+    return true
+}
+
+/// Queues a graphics pipeline written to `out` at `run`. Returns false only when a required
+/// pipeline that cannot be queued also fails to create immediately.
+up fn Queue.graphics(q: *Queue, info: *vk.VkGraphicsPipelineCreateInfo, out: *vk.VkPipeline, required: bool) -> bool {
+    if !fits(info) {
+        let f = q.f
+        if f == null { return false }
+        let procs = f
+        if procs.createGraphicsPipelines(q.d, procs.cache, 1, info, null, out) != 0 { out.* = null; return !required }
+        return true
+    }
+    var j = Graphics { info: info.*, out: out, required: required }
+    let stages = info.pStages
+    if stages != null { let list = stages; loop i in 0..(info.stageCount as i64) { j.stages[i] = list[i] } }
+    let vertex = info.pVertexInputState
+    if vertex != null {
+        let v = vertex
+        j.vertex = v.*; j.present = j.present | VERTEX
+        let bindings = v.pVertexBindingDescriptions
+        if bindings != null { let list = bindings; loop i in 0..(v.vertexBindingDescriptionCount as i64) { j.bindings[i] = list[i] } }
+        let attributes = v.pVertexAttributeDescriptions
+        if attributes != null { let list = attributes; loop i in 0..(v.vertexAttributeDescriptionCount as i64) { j.attributes[i] = list[i] } }
+    }
+    let assembly = info.pInputAssemblyState
+    if assembly != null { let a = assembly; j.assembly = a.*; j.present = j.present | ASSEMBLY }
+    let viewport = info.pViewportState
+    if viewport != null { let v = viewport; j.viewport = v.*; j.present = j.present | VIEWPORT }
+    let raster = info.pRasterizationState
+    if raster != null { let r = raster; j.raster = r.*; j.present = j.present | RASTER }
+    let samples = info.pMultisampleState
+    if samples != null { let m = samples; j.samples = m.*; j.present = j.present | SAMPLES }
+    let depth = info.pDepthStencilState
+    if depth != null { let s = depth; j.depth = s.*; j.present = j.present | DEPTH }
+    let blend = info.pColorBlendState
+    if blend != null {
+        let b = blend
+        j.blend = b.*; j.present = j.present | BLEND
+        let attachments = b.pAttachments
+        if attachments != null { let list = attachments; loop i in 0..(b.attachmentCount as i64) { j.attachments[i] = list[i] } }
+    }
+    let dynamic = info.pDynamicState
+    if dynamic != null {
+        let s = dynamic
+        j.dynamic = s.*; j.present = j.present | DYNAMIC
+        let states = s.pDynamicStates
+        if states != null { let list = states; loop i in 0..(s.dynamicStateCount as i64) { j.states[i] = list[i] } }
+    }
+    q.graphics.push(j)
+    return true
+}
+
+/// Queues a compute pipeline written to `out` at `run`.
+up fn Queue.compute(q: *Queue, info: *vk.VkComputePipelineCreateInfo, out: *vk.VkPipeline, required: bool) -> bool {
+    q.compute.push(Compute { info: info.*, out: out, required: required })
+    return true
+}
+
+// Points a queued create info at the job's own copies (the queue no longer grows).
+fn Graphics.link(j: *Graphics) {
+    let i = &j.info
+    i.pStages = &j.stages[0]
+    if (j.present & VERTEX) != 0 {
+        j.vertex.pVertexBindingDescriptions = &j.bindings[0]; j.vertex.pVertexAttributeDescriptions = &j.attributes[0]
+        i.pVertexInputState = &j.vertex
+    }
+    if (j.present & ASSEMBLY) != 0 { i.pInputAssemblyState = &j.assembly }
+    if (j.present & VIEWPORT) != 0 { i.pViewportState = &j.viewport }
+    if (j.present & RASTER) != 0 { i.pRasterizationState = &j.raster }
+    if (j.present & SAMPLES) != 0 { i.pMultisampleState = &j.samples }
+    if (j.present & DEPTH) != 0 { i.pDepthStencilState = &j.depth }
+    if (j.present & BLEND) != 0 { j.blend.pAttachments = &j.attachments[0]; i.pColorBlendState = &j.blend }
+    if (j.present & DYNAMIC) != 0 { j.dynamic.pDynamicStates = &j.states[0]; i.pDynamicState = &j.dynamic }
+}
+
+fn build(slot: i64, raw: *u8) {
+    let q = raw as *Queue
+    let f = q.f
+    if f == null { return }
+    let procs = f
+    let index = q.order.ptr[slot]
+    if index < q.graphics.len {
+        let j = &q.graphics.ptr[index]
+        j.result = procs.createGraphicsPipelines(q.d, procs.cache, 1, &j.info, null, j.out)
+        if j.result != 0 { j.out.* = null }
+        return
+    }
+    let c = &q.compute.ptr[index - q.graphics.len]
+    c.result = procs.createComputePipelines(q.d, procs.cache, 1, &c.info, null, c.out)
+    if c.result != 0 { c.out.* = null }
+}
+
+/// Creates every queued pipeline on `pool`'s workers (a temporary pool when null), destroys the
+/// kept shader modules and empties the queue. False when a required pipeline failed.
+up fn Queue.run(q: *Queue, pool: ?*jobs.Pool) -> bool {
+    loop i in 0..q.graphics.len { q.graphics.ptr[i].link() }
+    let total = q.graphics.len + q.compute.len
+    // Largest shader first: the run takes as long as its longest compile started last.
+    q.order.len = 0
+    var weight = vec.Vec.new[u64](&mem.heap)
+    defer weight.free()
+    loop i in 0..total {
+        q.order.push(i)
+        var w: u64 = 0
+        if i < q.graphics.len {
+            let j = &q.graphics.ptr[i]
+            loop k in 0..(j.info.stageCount as i64) { let size = q.size_of(j.stages[k].module); if size > w { w = size } }
+        } else { w = q.size_of(q.compute.ptr[i - q.graphics.len].info.stage.module) }
+        weight.push(w)
+    }
+    loop i in 1..total {
+        var k = i
+        loop k > 0 && weight.ptr[q.order.ptr[k - 1]] < weight.ptr[q.order.ptr[k]] {
+            let t = q.order.ptr[k]; q.order.ptr[k] = q.order.ptr[k - 1]; q.order.ptr[k - 1] = t
+            k -= 1
+        }
+    }
+    if total > 0 {
+        if pool != null { jobs.parallel_for(pool, total, build, q as *u8) } else {
+            let own = jobs.Pool.new(&mem.heap, jobs.default_workers())
+            jobs.parallel_for(own, total, build, q as *u8)
+            own.destroy()
+        }
+    }
+    var good = true
+    loop i in 0..q.graphics.len { let j = &q.graphics.ptr[i]; if j.result != 0 && j.required { good = false } }
+    loop i in 0..q.compute.len { let c = &q.compute.ptr[i]; if c.result != 0 && c.required { good = false } }
+    q.created += total
+    var a: i64 = 0
+    loop a + 1 < q.aliases.len { q.aliases.ptr[a + 1].* = q.aliases.ptr[a].*; a += 2 }
+    loop i in 0..q.dynamic_slots.len { let p = q.dynamic_slots.ptr[i].*; if p != null { q.dynamic.push(p) } }
+    q.dynamic_slots.len = 0
+    let f = q.f
+    if f != null {
+        let procs = f
+        loop i in 0..q.modules.len { procs.destroyShaderModule(q.d, q.modules.ptr[i], null) }
+        loop i in 0..q.made.len { procs.destroyShaderModule(q.d, q.made.ptr[i], null) }
+    }
+    q.graphics.len = 0; q.compute.len = 0; q.modules.len = 0; q.made.len = 0; q.sizes.len = 0
+    return good
+}

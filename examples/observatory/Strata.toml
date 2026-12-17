@@ -1,0 +1,7 @@
+[package]
+name = "observatory"
+version = "0.1.0"
+entry = "src/observatory.str"
+
+[dev-dependencies]
+strata3d = "../../engine"

@@ -1,0 +1,232 @@
+//! Finite path and source tests in scene-linear RGBA16F.
+use kit.strata3d.core.media
+use kit.strata3d.render.render
+use kit.strata3d.render.outdoors
+use kit.strata3d.render.capture
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.core.photometry as ies
+use kit.strata3d.core.emitters
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.model
+use kit.math.linalg as v
+use std.fmt
+use std.mem
+use std.math as m
+use std.fs
+use std.env
+use std.str as strings
+
+use kit.strata3d.mesh.botany
+use kit.strata3d.core.colour
+use kit.strata3d.core.texture
+use kit.strata3d.gpu.framegraph as graph
+use kit.strata3d.gpu.resolution
+
+use kit.ui.controls as ctl
+use kit.ui.draw
+use kit.strata3d.ui.gpu as sgpu
+use kit.strata3d.ui.layer
+use kit.text.font
+use std.hash
+fn cube(x:f64,y:f64,z:f64,w:f64,h:f64,d:f64,c:v.Vec3) -> material.Instance {
+    var o=material.Instance {}
+    o.x[0]=w as f32;o.y[1]=h as f32;o.z[2]=d as f32
+    o.x[3]=x as f32;o.y[3]=y as f32;o.z[3]=z as f32
+    o.surface.base_color=[c.x as f32,c.y as f32,c.z as f32]
+    return o
+}
+fn camera_x(i:i64) -> f64 {
+    if i<12 {return 0.0}
+    if i<24 {return (i-11) as f64*0.026}
+    if i<36 {return 0.312}
+    return 0.312-0.022*(i-35) as f64
+}
+fn object_x(i:i64) -> f64 {return if i<24 {-0.63} else {-0.63+0.056*(i-23) as f64}}
+fn stage(r:*render.Renderer,box:i64,twig:i64,i:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    r.begin(render.Camera {eye:v.vec3(camera_x(i),0.0,0.0),focal:1.0,near:0.1},0)
+    g.scene.clear();g.scene.directional(v.vec3(-0.79,0.48,-0.45),v.vec3(3.8,3.6,3.4))
+    g.wind.weather(7.0,2.0,if i<12 {0.0} else {i as f64/30.0})
+    var items=[material.Instance {};50]
+    var keys=[0 as u64;51]
+    loop j in 0..51 {keys[j]=j as u64+1}
+    items[0]=cube(0.0,0.0,10.0,14.0,6.0,0.25,v.vec3(0.25,0.36,0.47))
+    items[1]=cube(0.0,-1.4,6.0,11.0,0.05,5.0,v.vec3(0.14,0.17,0.19))
+    items[1].surface.specular_roughness=0.105
+    loop j in 0..44 {
+        items[2+j]=cube((j-22) as f64*0.23,0.4+0.1*m.sin(j as f64),7.5,0.019,1.85,0.024,v.vec3(0.04,0.05,0.06))
+    }
+    items[46]=cube(0.0,1.44,5.0,2.3,0.332,0.05,v.vec3(0.025,0.033,0.046))
+    items[47]=cube(-1.8+0.077*m.max_i64(0,i-11) as f64,1.44,4.9,0.33,0.07,0.014,v.vec3(0.04,0.15,0.24))
+    if i<31 {
+        items[47].surface.emission_color=[0.12,0.68,1.0]
+        items[47].surface.emission_luminance=12.0
+    }
+    items[48]=cube(1.62,-0.62,4.0,0.44,0.76,0.28,v.vec3(0.22,0.41,0.65))
+    items[48].surface.base_metalness=0.92
+    items[48].surface.specular_roughness=0.14
+    items[49]=cube(object_x(i),0.0,3.0,0.36,0.64,0.25,v.vec3(0.77,0.095,0.027))
+    if i==28 || i==29 {keys[49]=117}
+    if !g.enqueue(box,items[0..50]) {return false}
+    var leaf=[cube(-1.68,-1.35,3.1,1.21,1.3,1.28,v.Vec3 {})]
+    leaf[0].surface=botany.finish(botany.SHRUB,0.4)
+    if !g.enqueue(twig,leaf[0..1]) || !g.track(keys[0..51]) {return false}
+    let glass=alpha.Paint {mode:alpha.DISTORT,colour:v.vec3(0.6,0.89,0.96),opacity:0.35,thickness:0.14,roughness:0.14}
+    if !g.translucent.panel(v.vec3(1.35,0.0,2.6),v.vec3(0.32,0.0,0.0),v.vec3(0.0,0.61,0.0),glass,2.6) {return false}
+    return g.translucent.panel(v.vec3(-0.95,-0.62,2.6),v.vec3(0.12,0.0,0.0),v.vec3(0.0,0.12,0.0),
+        alpha.Paint {mode:alpha.ADD,colour:v.vec3(1.0,0.56,0.12),opacity:0.6},2.6)
+}
+fn audit(r:*render.Renderer,i:i64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    let raw=g.motion_pixels()
+    if raw==null {return false}
+    let w=g.scene.viewport[2] as i64;let height=g.scene.viewport[3] as i64
+    let focal=g.camera.right[3] as f64*w as f64*0.5
+    let x=(w as f64*0.5+(object_x(i)-camera_x(i))*focal/2.75) as i64
+    let at=(x+height/2*g.width as i64)*4
+    let z=capture.linear(raw[at+2])
+    if i==28 || i==30 {return z==0.0}
+    if i==0 {return true}
+    let jitter=g.history.offset
+    let expected=(object_x(i-1)-object_x(i)+camera_x(i)-camera_x(i-1))*focal/2.75+
+        (jitter[2]-jitter[0]) as f64*w as f64*0.5
+    let dx=capture.signed_half(raw[at]) as f64
+    if m.abs_f64(dx-expected)>0.016 || m.abs_f64(z as f64-2.75)>0.004 {
+        fmt.println("motion_error,{},{},{},{}",i,dx,expected,z)
+        return false
+    }
+    return true
+}
+fn panel(r:*render.Renderer,l:*layer.Layer) -> bool {
+    let g=r.gpu
+    if g==null || !l.begin(r.color.pixels.width,r.color.pixels.height,1.0,1) {return false}
+    defer l.pages.end_frame()
+    l.list.push_solid(ctl.rect(0,0,144,32),draw.color(0x101820,255))
+    l.list.push_solid(ctl.rect(9,9,14,14),draw.color(0x6cdacb,255))
+    l.list.push_solid(ctl.rect(12,12,8,8),draw.color(0x162431,255))
+    return l.measure(0,"Terrain  /  03",font.Spec {family:"Consolas",size:13.0})!=null &&
+        l.paint(0,30,8,0xffffff) && sgpu.overlay_list(g,&l.list,&l.pages)
+}
+fn effects(r:*render.Renderer,id:i64,twig:i64,timing:bool) -> i64 {
+    let g=r.gpu
+    if g==null {return 21}
+    var l=layer.Layer.new();defer l.free()
+    g.taa=true
+    var lut=[255 as u8;32]
+    loop i in 0..8 {
+        lut[i*4]=((i%2)*255) as u8;lut[i*4+1]=((i/4)*255) as u8;lut[i*4+2]=(((i/2)%2)*255) as u8
+    }
+    var strip=texture.Pixels {width:4,height:2,rgba:lut[0..32]}
+    if !g.ui_image(42,&strip) {return 22}
+    var digest:u64=0
+    let scales=[100,50,67,75,100,67,75]
+    loop run in 0..(if timing {3} else {1}) {
+        loop step in 0..7 {
+            let j=(step+run)%7
+            g.cut_history()
+            g.finish=colour.Finish {enabled:true,automatic:j==1 || j==6,grade:colour.Grade {
+                bloom:if j==2 || j==6 {0.8} else {0.0},shutter:if j==4 || j==6 {0.65} else {0.0},
+                aperture:if j==5 || j==6 {5.0} else {0.0},focus:2.75},lut:if j==3 || j==6 {42 as u64} else {0 as u64}}
+            g.raster.enabled=true;g.raster.feedback.scale=if timing {67} else {scales[j]}
+            loop k in 0..(if timing {144} else {16}) {
+                if !stage(r,id,twig,24+k%24) {return 23}
+                if timing {
+                    if !g.measure_meshes() {return 24}
+                } else {
+                    if !panel(r,&l) {return 25}
+                    r.finish()
+                    let pixels=g.output_pixels()
+                    if pixels==null || r.failed_gpu {return 26}
+                    var mark:u64=0
+                    loop y in 0..32 {
+                        let line=&pixels[y*g.width as i64] as *u8
+                        mark=mark*%16777619^hash.fnv1a_64_bytes(line[0..576])
+                    }
+                    if j==0 && k==0 {digest=mark}
+                    if mark!=digest || (pixels[10*g.width+10]&16777215)!=0x6cdacb {return 27}
+                }
+                let row=g.timeline.recent(0)
+                if row==null || (g.plan.key&graph.GRADE)==0 || g.plan.has(graph.METER)!=g.finish.automatic ||
+                    g.plan.has(graph.LENS)!=(j>=4) || g.plan.has(graph.BLOOM)!=(j==2 || j==6) {return 28}
+                fmt.println("post,{},{},{},{},{},{},{},{},{},{}",run,j,k,row.gpu_us,row.lens_us,row.meter_us,row.bloom_us,
+                    row.display_us,row.overlay_us,row.reserved)
+            }
+        }
+    }
+    if timing {return 0}
+    // Exercise two independent feedback loops using completed timestamps.
+    loop j in 0..128 {
+        let view=(j%2) as u64
+        if !r.select_view(view,if j<92 {320} else {384},if j<92 {180} else {216}) {return 29}
+        if j<2 {
+            g.raster=resolution.Raster {enabled:true,automatic:true}
+            g.raster.feedback.policy.hold=8
+            g.raster.feedback.policy.target_us=if view==0 {250} else {60000}
+            g.raster.feedback.scale=if view==0 {100} else {50}
+        }
+        if j==48 {g.cut_history()}
+        if !stage(r,id,twig,j%48) || !panel(r,&l) {return 30}
+        r.finish()
+        if r.failed_gpu || !g.raster.active {return 31}
+        fmt.println("adaptive,{},{},{},{},{},{}",j,view,g.raster.feedback.scale,g.raster.width,g.raster.height,g.raster.feedback.changes)
+    }
+    return 0
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let measure=args.len>1 && strings.eq(args.ptr[1],"--measure")
+    let w=if measure {960} else {320};let h=if measure {540} else {180}
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(w as i32,h as i32) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    var box=geometry.Mesh.new();defer box.destroy()
+    model.block(&box,v.Vec3 {},v.vec3(1.0,1.0,1.0),0.018)
+    var leaf=botany.build(botany.SHRUB,921,0);defer leaf.destroy()
+    let id=g.upload(&box);let twig=g.upload(&leaf)
+    if id==null || twig==null {return 3}
+    g.profile.enabled=true;g.shadows=true;g.indirect=true;g.ssgi=true;g.temporal_indirect=true;g.shadow_radius=8.0
+    if args.len>1 && strings.eq(args.ptr[1],"--post") {return effects(&r,id,twig,false)}
+    if args.len>1 && strings.eq(args.ptr[1],"--grade") {
+        if !r.resize(960,540) {return 12}
+        return effects(&r,id,twig,true)
+    }
+    let paths=["classic.raw","stable.raw","half.raw","two-thirds.raw","three-quarters.raw","native.raw","reject.raw","velocity.raw","super.raw"]
+    let scales=[100,100,50,67,75,100,67,67,100]
+    var a=mem.Arena.new(&mem.heap);defer a.destroy()
+    let buf=mem.alloc_array[u8](&a,if measure {1} else {w*h*16*48})
+    loop run in 0..(if measure {3} else {1}) {
+        loop j in 0..(if measure {6} else {9}) {
+            let q=if measure {(run+j)%6} else {j}
+            if q==8 && !r.resize((2*w) as i32,(2*h) as i32) {return 4}
+            let bytes=if q==8 {w*h*16} else {w*h*4}
+            g.cut_history();g.taa=q!=8;g.stable_history=q==1
+            g.capture_motion= !measure && q<6
+            g.raster=resolution.Raster {enabled:q>=2 && q<8,debug:if q==6 {1 as u32} else if q==7 {2 as u32} else {0 as u32}}
+            g.raster.feedback.scale=scales[q]
+            loop k in 0..(if measure {144} else {48}) {
+                if !stage(&r,id,twig,k%48) {return 5}
+                if measure {
+                    if !g.measure_meshes() {return 6}
+                } else {
+                    r.finish()
+                    let pixels=g.output_pixels()
+                    if pixels==null || r.failed_gpu {return 7}
+                    mem.copy_bytes(&buf[k*bytes],pixels as *u8,bytes)
+                    if q<6 && !audit(&r,k) {return 8}
+                }
+                let s=g.timeline.recent(0)
+                if s==null || g.raster.active!=(q>=2 && q<8) {return 9}
+                fmt.println("resolve,{},{},{},{},{},{},{},{},{},{},{}",run,q,k,s.width,s.height,s.gpu_us,s.taa_us,s.reserved,s.atlas_us,s.horizon_us,s.alpha_us)
+            }
+            if !measure {
+                let written=fs.write_file(paths[q],buf[0..(48*bytes)]) catch {return 10}
+                if written!=48*bytes {return 11}
+            }
+        }
+    }
+    return 0
+}

@@ -1,11 +1,16 @@
 use kit.window.run
 use kit.strata3d.render.host
 use game
+use std.mem
+use kit.strata3d.play.save
 use kit.strata3d.audio.system
 
 up fn main() -> i64 {
+    var a = mem.Arena.pages(65536)
+    defer a.destroy()
     var sky = game.Skytrail {}
     defer sky.free()
+    sky.boot(save.directory("Skytrail",&a))
     _ = sky.start_audio(system.game())
     return host.play(&sky, run.WindowConfig {
         title: "Skytrail  /  Strata3D",

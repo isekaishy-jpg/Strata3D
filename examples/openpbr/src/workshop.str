@@ -1,0 +1,271 @@
+use std.mem
+use std.math as m
+use std.fmt
+use kit.window.run
+use kit.math.linalg as v
+use kit.texture.recipe
+use kit.texture.bake
+use kit.texture.paint
+use kit.texture.stream
+use kit.jobs.pool as jobs
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.mesh.brush
+use kit.strata3d.mesh.masks
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.render.render
+use kit.strata3d.physics.spatial
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.openpbr.surface as op
+use kit.openpbr.color as col
+use hud
+
+up type Workshop = {
+    decals:bool=true,
+    pool:?*jobs.Pool=null, ticket:?*stream.Ticket=null, seed:u64=460,
+    mask_device:u64=0, mask_lod:bool=false,
+    preview:?paint.Canvas=null, preview_active:bool=false,
+    maps:u32=0,device:u64=0,land:bool=false,canvas:paint.Canvas,
+    br:paint.Brush=paint.Brush {}, vertex:bool=true,down:bool=false,
+    x:i64=-1,y:i64=-1, projection:i64=0, low:bool=false,
+    status:str="", pixel_radius:f64=0.0, hovering:bool=false,
+}
+
+up fn create(mesh:*geometry.Mesh,land:bool) -> Workshop {
+    let canvas=paint.create(256,mesh.vertices.len,if land {3001001} else {2001001})
+    if canvas==null { panic("invalid paint surface") }
+    let w=Workshop { land:land,canvas:canvas,projection:if land {2} else {0} }
+    return w
+}
+up fn Workshop.destroy(w:*Workshop) {
+    let pool=w.pool
+    if pool!=null {
+        let t=w.ticket
+        if t!=null { t.release(pool) }
+        pool.destroy()
+    }
+    let preview=w.preview
+    if preview!=null { var owned=preview; owned.destroy() }
+    w.canvas.destroy()
+}
+fn Workshop.ensure(w:*Workshop,g:*vulkan.Gpu) -> bool {
+    if w.device==g.device_key && w.maps!=0 { return true }
+    var a=mem.Arena.pages(1048576)
+    defer a.destroy()
+    if w.pool==null { w.pool=jobs.Pool.new(&mem.heap,2) }
+    let pool=w.pool
+    let types=if w.land {[recipe.BASALT,recipe.SAND,recipe.DIRT,recipe.CONCRETE]}
+        else {[recipe.PAINT,recipe.STEEL,recipe.CARBON,recipe.RUBBER]}
+    let planes=mem.alloc_array[bake.Maps](&a,4)
+    loop i in 0..4 {
+        var p=recipe.Recipe { kind:types[i],seed:460+i as u64,light:if i==0 && !w.land {1.0} else {0.0} }
+        let maps=bake.cached(&p,256,256,"build/openpbr/cache",&a,pool)
+        if maps==null { return false }
+        planes[i]=maps
+    }
+    let set=g.stack_maps(planes[0..4],256)
+    if set==null { return false }
+    // Anti-aliased racing number 07. Plane 6 can equally take authored atlases.
+    let ink=mem.alloc_array[u8](&a,256*256*4)
+    loop y in 0..256 {
+        loop x in 0..256 {
+            let t=y as f64/256.0
+            let u=x as f64/256.0-0.11*(t-0.5)
+            let box=m.max_f64(m.abs_f64(u-0.26)-0.115,m.abs_f64(t-0.5)*0.58-0.16)
+            let zero=m.abs_f64(box-0.045)-0.052
+            let seven=m.min_f64(m.max_f64(m.abs_f64(u-0.74)-0.195,m.abs_f64(t-0.852)-0.069),
+                m.max_f64(m.abs_f64(u-0.59-0.34*t)-0.066,m.abs_f64(t-0.49)-0.407))
+            let i=4*(y*256+x)
+            ink[i]=255; ink[i+1]=255; ink[i+2]=255
+            ink[i+3]=(recipe.ramp(0.01,-0.01,m.min_f64(zero,seven))*255.0) as u8
+        }
+    }
+    if !g.paint_region(set,6,0,0,256,256,ink[0..262144],1024) { return false }
+    w.device=g.device_key; w.maps=set; w.canvas.invalidate()
+    return true
+}
+fn flush(c:*paint.Canvas,g:*vulkan.Gpu,maps:u32) -> bool {
+    loop i in 0..6 {
+        let d=c.dirty[i]
+        if d.right==0 { continue }
+        let start=c.offset(i)+4*(d.y*c.side+d.x)
+        if !g.paint_region(maps,i as u32,d.x,d.y,d.right-d.x,d.bottom-d.y,c.bytes[start..c.size],4*c.side) { return false }
+        c.dirty[i]=paint.Dirty {}
+    }
+    return true
+}
+fn Workshop.sync_paint(w:*Workshop,g:*vulkan.Gpu,high:*geometry.Mesh,low:*geometry.Mesh) -> bool {
+    if !w.land || !w.low {
+        if w.preview_active { w.canvas.invalidate(); w.preview_active=false }
+        return flush(&w.canvas,g,w.maps)
+    }
+    if w.preview==null { w.preview=paint.create(w.canvas.side,low.vertices.len,3001002) }
+    let saved=w.preview
+    if saved==null { return false }
+    var lod=saved
+    var changed=!w.preview_active
+    loop i in 3..6 { if w.canvas.dirty[i].right!=0 { changed=true } }
+    if changed {
+        if brush.reproject(high,&w.canvas,low,&lod,0.13,false)==0 { return false }
+        loop i in 0..3 { lod.dirty[i]=paint.Dirty {}; w.canvas.dirty[i+3]=paint.Dirty {} }
+        if !flush(&lod,g,w.maps) { return false }
+        w.preview=lod
+        w.preview_active=true
+    }
+    return flush(&w.canvas,g,w.maps)
+}
+up fn Workshop.submit(w:*Workshop,g:*vulkan.Gpu,mesh:i64,coat:bool,high:*geometry.Mesh,low:*geometry.Mesh) -> bool {
+    if !w.ensure(g) || !w.sync_paint(g,high,low) { return false }
+    if w.mask_device!=g.device_key || w.mask_lod!=w.low {
+        let geometry=if w.low {low} else {high}
+        let count=geometry.vertices.len
+        let rows=(count+255)/256
+        var scratch=mem.Arena.pages(65536)
+        defer scratch.destroy()
+        let data=mem.alloc_array[u8](&scratch,rows*1024)
+        loop j in (count*4)..(rows*1024) { data[j]=0 }
+        let field=mem.alloc_array[masks.Mask](&scratch,count)
+        if !masks.bake(geometry,0.4,0,field[0..count],w.pool) ||
+           !masks.encode(field[0..count],data[0..(rows*1024)]) ||
+           !g.paint_region(w.maps,7,0,0,256,rows,data[0..(rows*1024)],1024) { return false }
+        w.mask_device=g.device_key; w.mask_lod=w.low
+    }
+    let next=w.ticket; let pool=w.pool
+    if next!=null && pool!=null && next.ready() {
+        let result=next.wait(pool)
+        var done=false
+        if result!=null { let maps=result; done=g.stream_finish(w.maps,0,&maps) }
+        next.release(pool)
+        w.ticket=null
+        w.status=if done {"FINISH LOADED"} else {"BAKE FAILED"}
+        if !done { return false }
+    }
+    var s=op.Surface.default()
+    s.base_color=col.gray(1.0); s.base_metalness=1.0; s.specular_roughness=1.0
+    s.coat_weight=if coat {0.87} else {0.0}
+    s.emission_luminance=1.5
+    s.emission_color=col.gray(1.0)
+    var items=[adapter.Finish {surface:s};4]
+    loop i in 0..4 {
+        items[i].mapping=w.projection
+        if w.land { items[i].scale=1.25+i as f32*0.37; items[i].variation=0.48 }
+    }
+    items[0].amount=if w.land {0.36} else {1.0}
+    if w.land {
+        items[1].source=2; items[1].lo=0.03; items[1].hi=-0.12; items[1].amount=1.0
+        items[2].source=1; items[2].lo=0.89; items[2].hi=1.0; items[2].amount=0.32
+        items[3].source=3; items[3].lo=0.54; items[3].hi=0.79; items[3].amount=0.42
+    } else {
+        items[1].source=7; items[1].amount=1.0
+        items[3].source=8; items[3].amount=0.25
+        items[2].rotation=0.32
+    }
+    let bound=adapter.bind_stack(g,w.maps,items[0..4],3.8)
+    if bound==null { return false }
+    if !w.land && w.decals {
+        let number=material.Decal { center:[0.33,0.048,0.22,1.0],right:[-1.0,0.0,0.0,0.245],
+            up_axis:[0.0,1.0,0.0,0.20],facing:[0.0,0.0,1.0,0.34],color:[0.96,0.91,0.76,1.0],
+            animation:[2.0,0.0,0.0,12.0],response:[0.38,0.03,0.0,0.5] }
+        let stripe=material.Decal { center:[-0.41,0.24,0.20,1.0],right:[1.0,0.0,0.0,0.18],
+            up_axis:[0.0,1.0,0.0,0.030],facing:[0.0,0.0,1.0,0.30],color:[1.0,0.34,0.04,0.95],
+            animation:[1.0,0.0,0.0,12.0],response:[0.53,0.11,0.25,0.6] }
+        let marks=[number,stripe]
+        if !adapter.attach(g,bound.key,marks[0..2]) { return false }
+    }
+    return g.enqueue_bound(mesh,material.Instance {surface:bound.surface},bound.key)
+}
+
+fn Workshop.pointer(w:*Workshop,r:*render.Renderer,mesh:*geometry.Mesh,x:i64,y:i64) {
+    w.x=x; w.y=y; w.hovering=false
+    if x<0 || y<0 { return }
+    let height=r.color.pixels.height as f64
+    let ray=spatial.screen_ray(r.camera,r.color.pixels.width as f64,height,x as f64,y as f64)
+    let h=brush.hit(mesh,ray.origin,ray.dir)
+    if h==null { return }
+    w.hovering=true
+    w.pixel_radius=w.br.radius*r.camera.focal*height/h.distance
+    if !w.down { return }
+    if w.vertex { brush.stroke(&w.canvas,mesh,&w.br,h) } else {
+        var b=w.br
+        b.radius/=if w.land {2.0} else {1.5}
+        w.canvas.stamp(&b,h.u,h.v)
+    }
+}
+up fn Workshop.input(w:*Workshop,ev:run.Event,r:*render.Renderer,mesh:*geometry.Mesh,testing:bool) -> bool {
+    match ev.kind {
+        run.EventKind.Focused(focus) => { if !focus { w.down=false } }
+        run.EventKind.MouseDown(btn,x,y) => {
+            if btn==run.MouseButton.Left {
+                w.pointer(r,mesh,x,y)
+                if w.hovering { w.canvas.begin(); w.down=true; w.pointer(r,mesh,x,y) }
+                return true
+            }
+        }
+        run.EventKind.MouseUp(btn,x,y) => { w.down=false; return true }
+        run.EventKind.MouseMoved(x,y) => { w.pointer(r,mesh,x,y); return true }
+        run.EventKind.KeyDown(k,scan,repeat) => {
+            if repeat { return false }
+            if k==run.TAB { w.down=false; return false }
+            if k==run.X {
+                let pool=w.pool
+                if pool!=null && w.ticket==null {
+                    w.seed+=1
+                    let p=recipe.Recipe { kind:if w.land {recipe.BASALT} else {recipe.PAINT},seed:w.seed,
+                        wear:0.68,light:1.0 }
+                    w.ticket=stream.start(pool,p,256,256,"build/openpbr/cache",8388608)
+                    w.status=if w.ticket!=null {"BAKING"} else {"BAKE FAILED"}
+                }
+                return true
+            }
+            if k==run.O { w.low=!w.low; return true }
+            if k==run.D { w.decals=!w.decals; return true }
+            if k==run.V { w.vertex=!w.vertex; return true }
+            if k==run.M { w.br.mode=(w.br.mode+1)%5; return true }
+            if k==run.C { w.br.plane=(w.br.plane+1)%3; w.br.channel=0; return true }
+            if k==run.E || k==run.Q {
+                let n=if w.br.plane==2 {3} else {4}
+                w.br.channel=(w.br.channel+(if k==run.E {1} else {n-1}))%n
+                let colors=[[255 as u8,80,20,255],[30 as u8,184,255,255],[70 as u8,255,110,255],[225 as u8,225,225,255]]
+                w.br.color=colors[w.br.channel]
+                return true
+            }
+            if k==run.U { w.projection=(w.projection+1)%6; return true }
+            if k==run.J || k==run.K { w.br.radius=m.min_f64(0.65,m.max_f64(0.02,w.br.radius*(if k==run.J {0.8} else {1.25}))); w.pointer(r,mesh,w.x,w.y); return true }
+            if k==run.N { w.br.strength=if w.br.strength>=0.99 {0.1} else {w.br.strength+0.1}; return true }
+            if k==run.I { w.br.hardness=if w.br.hardness>=0.94 {0.05} else {w.br.hardness+0.1}; return true }
+            if k==run.Z || k==run.Y { let _=w.canvas.restore(k==run.Y); return true }
+            let file=if testing {"build/openpbr/test.spt"} else if w.land {"build/openpbr/land.spt"} else {"build/openpbr/body.spt"}
+            if k==run.S { w.status=if w.canvas.save(file) {"SAVED"} else {"SAVE FAILED"}; return true }
+            if k==run.L { w.status=if w.canvas.load(file) {"LOADED"} else {"LOAD FAILED"}; return true }
+        }
+        _ => {}
+    }
+    return false
+}
+
+up fn Workshop.overlay(w:*Workshop,r:*render.Renderer) {
+    let p=&r.canvas
+    let modes=["REPLACE","ADD","ERASE","SMOOTH","FLOOD"]
+    let labels=["MATERIAL","TINT","RESPONSE"]
+    let names=["UV","OBJECT TRI","WORLD TRI","BOX","CYLINDER","SPHERE"]
+    let channels=["1","2","3","4"]
+    let response=["ROUGH","WET","WEAR"]
+    hud.text(p,18,16,2,if w.land {"COASTAL STRATA"} else {"RACING SKIN"},0xeaf6ff)
+    hud.text(p,18,39,1,if w.vertex {"VERTEX"} else {"TEXEL"},0x5de6cb)
+    hud.text(p,72,39,1,modes[w.br.mode],0xffb47d)
+    hud.text(p,126,39,1,labels[w.br.plane],0xd3e8fa)
+    hud.text(p,184,39,1,if w.br.plane==2 {response[w.br.channel]} else {channels[w.br.channel]},0xffb47d)
+    hud.text(p,234,39,1,names[w.projection],0x5de6cb)
+    if w.land { hud.text(p,454,39,1,if w.low {"O LOW LOD"} else {"O HIGH LOD"},0xffffff) }
+    hud.text(p,325,39,1,w.status,0xffb47d)
+    hud.text(p,18,p.height-32,1,"LEFT PAINT  V VERTEX/TEXEL  C CHANNEL  Q/E SLOT  M MODE  U UV  Z/Y HISTORY  S/L SAVE/LOAD",0xeaf6ff)
+    hud.text(p,18,p.height-18,1,"J/K RADIUS   N STRENGTH   I HARDNESS   TAB NEXT   SPACE ORBIT   H HIDE   D MARKS   X REBAKE",0x9bcedc)
+    if w.hovering {
+        loop j in 0..96 {
+            let a=j as f64*0.06545
+            let x=w.x as i32+(m.cos(a)*w.pixel_radius) as i32
+            let y=w.y as i32+(m.sin(a)*w.pixel_radius) as i32
+            p.fill_rect(x,y,x+2,y+2,0xffffff)
+        }
+    }
+}

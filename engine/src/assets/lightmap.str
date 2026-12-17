@@ -1,0 +1,105 @@
+//! S3GI v1. Little-endian fixed-sized cell pages, independently verified.
+//! A partial delivery never changes the current probe or its neighbours.
+use kit.strata3d.core.irradiance as ir
+use kit.strata3d.assets.volume
+use kit.strata3d.assets.storage
+use std.mem
+use std.hash
+use std.math as m
+use std.fs
+
+up type Dependencies={geometry:u64,lighting:u64,materials:u64}
+up let HEADER:i64=128
+up let PAGE:i64=16+16*ir.ROWS
+fn header(g:volume.Grid,d:Dependencies) -> [16]u64 {
+    var h=[0 as u64;16]
+    h[0]=0x49473353;h[1]=1;h[2]=PAGE as u64
+    h[3]=d.geometry;h[4]=d.lighting;h[5]=d.materials
+    h[6]=g.nx as u64;h[7]=g.ny as u64;h[8]=g.nz as u64
+    h[9]=m.f64_to_bits(g.origin.x);h[10]=m.f64_to_bits(g.origin.y);h[11]=m.f64_to_bits(g.origin.z)
+    h[12]=m.f64_to_bits(g.pitch);h[13]=0x01020304
+    let raw=&h[0] as *u8
+    h[15]=hash.fnv1a_64_bytes(raw[0..120])
+    return h
+}
+fn valid(p:*ir.Probe,g:volume.Grid,i:i64) -> bool {
+    let values=p as *f32
+    loop j in 0..(4*ir.ROWS) {
+        if !(m.abs_f64(values[j] as f64)<1.0e12) {return false}
+    }
+    if p.position[3]!=1.0 && p.position[3]!= -1.0 {return false}
+    if ir.rgb(p.position).sub(g.point(i)).length()>g.pitch*0.43+0.001 {return false}
+    loop j in 0..48 {loop k in 0..4 {if p.moments[j][k]<0.0 {return false}}}
+    return true
+}
+up fn save(path:str,a:*volume.Volume,d:Dependencies) -> bool {
+    let g=a.grid
+    if !g.valid() || g.count()!=a.cells.len || sizeof(ir.Probe)!=PAGE-16 {return false}
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let size=HEADER+PAGE*g.count()
+    let raw=mem.try_alloc_bytes(&arena,size)
+    if raw==null {return false}
+    var top=header(g,d)
+    mem.copy_bytes(raw,&top[0] as *u8,HEADER)
+    loop i in 0..g.count() {
+        let cell=&a.cells.ptr[i]
+        if cell.dirty!=0 || !valid(&cell.probe,g,i) {return false}
+        let out=&raw[HEADER+i*PAGE]
+        let page=out as *u64
+        page[1]=i as u64
+        mem.copy_bytes(&out[16],&cell.probe as *u8,PAGE-16)
+        page[0]=hash.fnv1a_64_bytes(out[8..PAGE])^top[15]
+    }
+    let written=fs.write_file(path,raw[0..size]) catch {return false}
+    return written==size
+}
+up type Reader={file:storage.File,grid:volume.Grid,stamp:u64}
+up fn open(path:str,g:volume.Grid,d:Dependencies) -> ?Reader {
+    if !g.valid() || sizeof(ir.Probe)!=PAGE-16 {return null}
+    let size=HEADER+PAGE*g.count()
+    let handle=storage.open(path,size)
+    if handle==null {return null}
+    var file:storage.File=handle
+    var accepted=false
+    defer {if !accepted {file.close()}}
+    var h=[0 as u64;16]
+    let raw=&h[0] as *u8
+    if file.length!=size || !file.read(0,raw[0..HEADER]) {return null}
+    let expected=header(g,d)
+    loop i in 0..16 {if h[i]!=expected[i] {return null}}
+    accepted=true
+    return Reader {file:file,grid:g,stamp:h[15]}
+}
+up fn Reader.close(r:*Reader) {r.file.close()}
+up fn Reader.page(r:*Reader,a:*volume.Volume,i:i64,tick:i64) -> bool {
+    let g=a.grid
+    if i<0 || i>=a.cells.len || g.nx!=r.grid.nx || g.ny!=r.grid.ny || g.nz!=r.grid.nz ||
+        g.pitch!=r.grid.pitch || g.origin.sub(r.grid.origin).length()!=0.0 {return false}
+    var words=[0 as u64;120]
+    let raw=&words[0] as *u8
+    if 120*8!=PAGE || !r.file.read(HEADER+i*PAGE,raw[0..PAGE]) || words[1]!=i as u64 ||
+        (hash.fnv1a_64_bytes(raw[8..PAGE])^r.stamp)!=words[0] {return false}
+    let probe=&words[2] as *ir.Probe
+    if !valid(probe,g,i) {return false}
+    a.publish(i,probe,tick,0.0)
+    return true
+}
+
+// Tools can discover content from a file. Applications should use open
+// with independent dependencies so an old, internally valid bake fails.
+up type Info={grid:volume.Grid,deps:Dependencies}
+up fn inspect(path:str) -> ?Info {
+    let handle=storage.open(path,HEADER+PAGE*volume.MAX_CELLS)
+    if handle==null {return null}
+    var file:storage.File=handle;defer file.close()
+    var h=[0 as u64;16]
+    let raw=&h[0] as *u8
+    if !file.read(0,raw[0..HEADER]) {return null}
+    var grid=volume.Grid {nx:h[6] as i64,ny:h[7] as i64,nz:h[8] as i64,pitch:m.f64_from_bits(h[12])}
+    grid.origin.x=m.f64_from_bits(h[9]);grid.origin.y=m.f64_from_bits(h[10]);grid.origin.z=m.f64_from_bits(h[11])
+    if !grid.valid() || file.length!=HEADER+grid.count()*PAGE {return null}
+    let deps=Dependencies {geometry:h[3],lighting:h[4],materials:h[5]}
+    let expected=header(grid,deps)
+    loop i in 0..16 {if h[i]!=expected[i] {return null}}
+    return Info {grid:grid,deps:deps}
+}

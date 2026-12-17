@@ -12,6 +12,7 @@ use kit.strata3d.play.camera as vcam
 use kit.camera.pogo_adapter as pa
 use kit.strata3d.terrain.terrain_gen as tg
 use kit.strata3d.terrain.terrain_world as tw
+use kit.strata3d.terrain.ecology
 use kit.strata3d.terrain.terrain_sim as ts
 use kit.strata3d.gpu.vulkan
 use kit.strata3d.core.clock
@@ -66,6 +67,7 @@ up type TerrainSession = {
     collision: ts.CollisionNeighborhood,
     streamer: ts.ChunkStreamer,
     scatter: vec.Vec[tw.ScatterItem],
+    garden:ecology.Garden,
     // The walker and its view: a play character in a scene whose mesh is the collision
     // neighbourhood, a raw first-person camera, and the director that interpolates it.
     player: setup.FirstPerson = terrain_player(),
@@ -124,6 +126,7 @@ up fn TerrainSession.destroy(s: *TerrainSession) {
     s.world.destroy()
     if pool != null { pool.destroy() }
     s.scatter.free()
+    s.garden.destroy()
 }
 
 up fn TerrainSession.clear_inputs(s: *TerrainSession) {
@@ -194,9 +197,10 @@ up fn TerrainSession.init_with(alloc: mem.Allocator, inland: bool, mode: js.Exec
     }
     var w = ts.TerrainWorld.new(alloc, rec)
     var sc = vec.Vec.new[tw.ScatterItem](alloc)
-    tw.generate_scatter(&w.recipe, -48.0, 48.0, -48.0, 48.0, 4.5, &sc)
+    var garden=ecology.Garden.new(alloc,w.recipe.seed)
 
     let sp_xz = if inland { v.vec3(0.0, 12.0, 0.0) } else { v.vec3(-34.0, 4.5, -20.0) }
+    assert(garden.move(&w.recipe,sp_xz,3,&sc))
     var sess = TerrainSession {
         alloc: alloc,
         world: w,
@@ -207,7 +211,7 @@ up fn TerrainSession.init_with(alloc: mem.Allocator, inland: bool, mode: js.Exec
             max_builds_per_frame: 121, // preload entire horizon on startup before switching to 4ms budget
             max_frame_build_us: 0,
         },
-        scatter: sc,
+        scatter: sc,garden:garden,
         spawn_xz: sp_xz,
         inland_mode: inland,
     }
@@ -233,6 +237,11 @@ up fn TerrainSession.init(alloc: mem.Allocator, inland: bool) -> TerrainSession 
     return TerrainSession.init_with(alloc, inland, js.ExecMode.Async)
 }
 
+up fn TerrainSession.disturb(s:*TerrainSession,e:ts.TerrainEdit) {
+    let mid=if e.kind==ts.EditKind.SplineTunnel {e.p0.lerp(e.p1,0.5)} else {e.p0}
+    let extra=if e.kind==ts.EditKind.Flatten {3.5} else {0.25}
+    s.garden.invalidate(mid,e.radius+mid.sub(e.p0).length()+extra)
+}
 /// Performs a real view raycast against `collision.trimesh` and applies `kind` ONLY on hit!
 /// Aiming at empty space leaves world revision, chunks, and undo stack completely untouched.
 up fn TerrainSession.try_raycast_edit(s: *TerrainSession, kind: ts.EditKind, radius: f64, mat: i32, gpu: ?*vulkan.Gpu) -> ts.EditResult {
@@ -248,6 +257,7 @@ up fn TerrainSession.try_raycast_edit(s: *TerrainSession, kind: ts.EditKind, rad
     s.last_edit = res
     if res.applied {
         s.edit_count += 1
+        s.disturb(s.world.undo_stack.ptr[s.world.undo_stack.len-1])
         _ = s.collision.sync(&s.world, s.player.character.walk.center)
         if kind == ts.EditKind.AddSphere {
             let walk = &s.player.character.walk
@@ -316,11 +326,17 @@ up fn TerrainSession.on_key(s: *TerrainSession, key: i64, down: bool, repeat: bo
     if key == KEY_B { _ = s.try_raycast_edit(ts.EditKind.Flatten, 3.5, tg.MAT_PATH, gpu); return }
     if key == KEY_P { _ = s.try_raycast_edit(ts.EditKind.PaintMaterial, 3.0, tg.MAT_RUST_STEEL, gpu); return }
     if key == KEY_Z {
-        if s.world.undo(gpu) { _ = s.collision.sync(&s.world, s.player.character.walk.center) }
+        if s.world.undo(gpu) {
+            s.disturb(s.world.redo_stack.ptr[s.world.redo_stack.len-1])
+            _ = s.collision.sync(&s.world, s.player.character.walk.center)
+        }
         return
     }
     if key == KEY_Y {
-        if s.world.redo(gpu) { _ = s.collision.sync(&s.world, s.player.character.walk.center) }
+        if s.world.redo(gpu) {
+            s.disturb(s.world.undo_stack.ptr[s.world.undo_stack.len-1])
+            _ = s.collision.sync(&s.world, s.player.character.walk.center)
+        }
         return
     }
 }

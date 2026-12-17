@@ -1,0 +1,221 @@
+//! One view owns its cascade origins and update queue. Geometry can be
+//! shared. Retain complete cells until a replacement passes validation.
+use kit.strata3d.core.irradiance as ir
+use kit.strata3d.assets.transport as tr
+use kit.math.linalg as v
+use std.vec
+use std.mem
+use std.math as m
+
+up let MAX_CELLS:i64=8192
+up type Grid={
+    origin:v.Vec3=v.Vec3 {},pitch:f64=1.0,nx:i64=0,ny:i64=0,nz:i64=0,
+}
+up fn Grid.valid(g:Grid) -> bool {
+    return g.nx>=2 && g.nx<=128 && g.ny>=2 && g.ny<=128 && g.nz>=2 && g.nz<=128 &&
+        g.nx*g.ny*g.nz<=MAX_CELLS && g.pitch>=0.01 && g.pitch<=10000.0 &&
+        m.abs_f64(g.origin.x)<1e7 && m.abs_f64(g.origin.y)<1e7 && m.abs_f64(g.origin.z)<1e7
+}
+up fn Grid.count(g:Grid) -> i64 {return g.nx*g.ny*g.nz}
+up fn Grid.index(g:Grid,x:i64,y:i64,z:i64) -> i64 {
+    if x<0 || x>=g.nx || y<0 || y>=g.ny || z<0 || z>=g.nz {return -1}
+    return x+g.nx*(y+g.ny*z)
+}
+up fn Grid.point(g:Grid,i:i64) -> v.Vec3 {
+    return g.origin.add(v.vec3((i%g.nx) as f64,(i/g.nx%g.ny) as f64,(i/(g.nx*g.ny)) as f64).scale(g.pitch))
+}
+fn snap(p:f64,pitch:f64,n:i64) -> f64 {
+    return (m.floor(p/pitch+0.5)-(n/2) as f64)*pitch
+}
+up type Cell={
+    probe:ir.Probe=ir.Probe {},stamp:u64=0,dirty:i64=1,updated:i64= -1,
+}
+up type Volume={grid:Grid,cells:vec.Vec[Cell],buffer:vec.Vec[Cell],epoch:u64=1,
+    edits:u64=0,quota_tick:i64= -1,used:i64=0,scrolls:i64=0}
+up fn Volume.new(g:Grid) -> Volume {
+    assert(g.valid())
+    var a=Volume {grid:g,cells:vec.Vec.new[Cell](&mem.heap),buffer:vec.Vec.new[Cell](&mem.heap)}
+    a.cells.reserve(g.count());a.buffer.reserve(g.count())
+    loop i in 0..g.count() {a.cells.push(Cell {})}
+    return a
+}
+up fn Volume.destroy(a:*Volume) {a.cells.free();a.buffer.free()}
+up fn Volume.scroll(a:*Volume,eye:v.Vec3) -> i64 {
+    let g=a.grid
+    if !(m.abs_f64(eye.x)<9.0e6 && m.abs_f64(eye.y)<9.0e6 && m.abs_f64(eye.z)<9.0e6) {return 0}
+    // Preserve authored lattice phase, including half-cell floor offsets.
+    let q=eye.sub(g.origin)
+    let start=g.origin.add(v.vec3(snap(q.x,g.pitch,g.nx),snap(q.y,g.pitch,g.ny),snap(q.z,g.pitch,g.nz)))
+    let shift=start.sub(g.origin).scale(1.0/g.pitch)
+    let dx=m.floor(shift.x+0.5) as i64;let dy=m.floor(shift.y+0.5) as i64;let dz=m.floor(shift.z+0.5) as i64
+    if dx==0 && dy==0 && dz==0 {return 0}
+    a.buffer.len=0
+    var missing=0
+    loop z in 0..g.nz {loop y in 0..g.ny {loop x in 0..g.nx {
+        let prior=g.index(x+dx,y+dy,z+dz)
+        if prior>=0 {a.buffer.push(a.cells.ptr[prior])} else {a.buffer.push(Cell {});missing+=1}
+    }}}
+    let tmp=a.buffer;a.buffer=a.cells;a.cells=tmp
+    a.grid.origin=start;a.epoch+=1;a.scrolls+=1
+    return missing
+}
+up fn Volume.mark(a:*Volume,lo:v.Vec3,hi:v.Vec3) {
+    loop i in 0..a.cells.len {
+        let p=a.grid.point(i)
+        if p.x>=lo.x && p.y>=lo.y && p.z>=lo.z && p.x<=hi.x && p.y<=hi.y && p.z<=hi.z {a.cells.ptr[i].dirty=3}
+    }
+    a.epoch+=1
+}
+up fn Volume.relight(a:*Volume) {
+    loop i in 0..a.cells.len {a.cells.ptr[i].dirty=2}
+    a.epoch+=1
+}
+up fn Volume.next(a:*Volume,eye:v.Vec3,tick:i64,age:i64) -> i64 {
+    var best= -1;var score= -1e30
+    loop i in 0..a.cells.len {
+        let c=&a.cells.ptr[i]
+        if c.updated==tick && c.dirty==0 {continue}
+        if c.dirty==0 && (age<1 || tick-c.updated<age) {continue}
+        let dist=a.grid.point(i).sub(eye).length()/a.grid.pitch
+        // Age orders ordinary refresh. For marked regions, finish
+        // the neighbourhood of the receiver before distant old cells.
+        let elapsed=m.max_f64(0.0,(tick-c.updated) as f64)
+        let urgency=if c.dirty>0 {m.min_f64(elapsed,120.0)*0.001} else {m.min_f64(elapsed,400.0)*0.5}
+        let value=c.dirty as f64*512.0+urgency-dist
+        if value>score {score=value;best=i}
+    }
+    return best
+}
+// Smooth only periodic refreshes. A newly uncovered cell, changed lighting
+// or an explicit edit always publishes the complete replacement immediately.
+up fn Volume.publish(a:*Volume,i:i64,p:*ir.Probe,tick:i64,keep:f64) {
+    let c=&a.cells.ptr[i]
+    let q=&c.probe
+    let k=m.clamp_f64(keep,0.0,0.98) as f32
+    if c.dirty==0 && k>0.0 && q.position[3]>0.0 && p.position[3]>0.0 &&
+        ir.rgb(q.position).sub(ir.rgb(p.position)).length()<0.001 {
+        loop l in 0..9 {loop j in 0..3 {p.sh[l][j]=p.sh[l][j]*(1.0-k)+q.sh[l][j]*k}}
+    }
+    p.metadata[0]=tick as f32
+    a.edits+=1;c.stamp=a.edits;c.dirty=0;c.updated=tick;c.probe=p.*
+}
+up fn Volume.claim(a:*Volume,tick:i64,quota:i64) -> bool {
+    if tick<a.quota_tick || tick<0 {return false}
+    if a.quota_tick!=tick {a.used=0;a.quota_tick=tick}
+    if a.used>=quota {return false}
+    a.used+=1
+    return true
+}
+fn Volume.integrate(a:*Volume,scene:*tr.Scene,i:i64,tick:i64,side:i64,sdf:bool) {
+    let center=a.grid.point(i)
+    let p=scene.place(center,a.grid.pitch)
+    var probe=ir.Probe {position:ir.row(center,-1.0)}
+    if p!=null {
+        var f=scene.integrate(p,side,sdf)
+        probe=f.resolve(p,tick,p.sub(center).length())
+    }
+    a.publish(i,&probe,tick,0.8)
+}
+fn Volume.one(a:*Volume,scene:*tr.Scene,eye:v.Vec3,tick:i64,age:i64,side:i64,sdf:bool) -> bool {
+    let i=a.next(eye,tick,age)
+    if i<0 {return false}
+    a.integrate(scene,i,tick,side,sdf)
+    return true
+}
+up fn Volume.update(a:*Volume,scene:*tr.Scene,eye:v.Vec3,tick:i64,quota:i64,age:i64,side:i64,sdf:bool) -> i64 {
+    if side<4 || side>128 || side%4!=0 {return 0}
+    var done=0
+    loop {
+        let i=a.next(eye,tick,age)
+        if i<0 || !a.claim(tick,quota) {break}
+        a.integrate(scene,i,tick,side,sdf);done+=1
+    }
+    return done
+}
+up type Result={light:v.Vec3=v.Vec3 {},weight:f64=0.0,visibility:f64=0.0,age:f64=0.0,distance:f64=0.0}
+fn border(x:f64,n:i64) -> f64 {return m.min_f64(x,n as f64-1.0-x)}
+up fn Volume.query(a:*Volume,p:v.Vec3,n:v.Vec3,tick:i64) -> Result {
+    let g=a.grid
+    let pos=p.add(n.scale(0.075*g.pitch))
+    let f=pos.sub(g.origin).scale(1.0/g.pitch)
+    let edge=m.min_f64(border(f.x,g.nx),m.min_f64(border(f.y,g.ny),border(f.z,g.nz)))
+    var out=Result {}
+    if edge<=0.0 {return out}
+    let x=m.floor(f.x) as i64;let y=m.floor(f.y) as i64;let z=m.floor(f.z) as i64
+    let u=f.x-x as f64;let w=f.y-y as f64;let h=f.z-z as f64
+    var sum=0.0;var coverage=0.0;var total=0.0
+    loop j in 0..8 {
+        let b=j%2;let c=j/2%2;let d=j/4
+        let id=g.index(x+b,y+c,z+d)
+        if id<0 {continue}
+        let probe=&a.cells.ptr[id].probe
+        let k=(if b==1 {u} else {1.0-u})*(if c==1 {w} else {1.0-w})*(if d==1 {h} else {1.0-h})
+        if probe.position[3]==0.0 {continue}
+        coverage+=k
+        if probe.position[3]<0.0 {continue}
+        let delta=pos.sub(ir.rgb(probe.position))
+        let factor=1.0-m.clamp_f64(n.dot(delta)/m.max_f64(0.00001,delta.length()),-1.0,1.0)
+        // Only favour probes in front of a nearby wall. Applying the
+        // facing term across unobstructed space shifts the sample
+        // toward bright sources, even for a virtual receiver.
+        let free=m.clamp_f64(probe.clearance(delta)/g.pitch,0.0,1.0)
+        let tri=k*(free+(1.0-free)*(0.05+0.25*factor*factor))
+        let weight=tri*probe.visibility(delta)
+        total+=tri;sum+=weight
+        out.light=out.light.add(probe.sample(n).scale(weight))
+        out.age+=weight*m.max_f64(0.0,tick as f64-probe.metadata[0] as f64)
+        out.distance+=weight*probe.metadata[3] as f64
+    }
+    if sum>0.00001 {
+        out.light=out.light.scale(1.0/sum)
+        out.age/=sum;out.distance/=sum
+        out.visibility=sum/m.max_f64(total,0.00001)
+    }
+    out.weight=m.min_f64(1.0,edge*4.0)*m.min_f64(1.0,coverage)
+    return out
+}
+up fn query(fine:*Volume,coarse:?*Volume,p:v.Vec3,n:v.Vec3,sky:v.Vec3,tick:i64) -> v.Vec3 {
+    let local=fine.query(p,n,tick)
+    var fallback=sky
+    if local.weight<1.0 && coarse!=null {
+        let outer=coarse.query(p,n,tick)
+        fallback=sky.lerp(outer.light,outer.weight)
+    }
+    return fallback.lerp(local.light,local.weight)
+}
+
+// Per-view controller for camera-following CPU cascades. The two levels
+// share one hard quota. Every fourth opportunity goes to the outer grid
+// so repeated teleports cannot starve the fallback.
+up type Cascades={
+    near:Volume,outer:Volume,prior:tr.Sun=tr.Sun {},sky:v.Vec3=v.Vec3 {},
+    last:i64= -1,cursor:i64=0,spent:i64=0,changed:i64=0,
+}
+up fn Cascades.new(inner:Grid,far:Grid) -> Cascades {
+    assert(inner.valid() && far.valid() && far.pitch>inner.pitch)
+    return Cascades {near:Volume.new(inner),outer:Volume.new(far)}
+}
+up fn Cascades.destroy(c:*Cascades) {c.near.destroy();c.outer.destroy()}
+up fn Cascades.mark(c:*Cascades,lo:v.Vec3,hi:v.Vec3) {
+    c.near.mark(lo,hi);c.outer.mark(lo,hi)
+}
+up fn Cascades.follow(c:*Cascades,s:*tr.Scene,eye:v.Vec3,tick:i64,quota:i64,age:i64,side:i64,sdf:bool) -> i64 {
+    if tick<0 || tick<c.last || quota<0 || side<4 || side>128 || side%4!=0 {return 0}
+    if tick!=c.last {
+        c.near.scroll(eye);c.outer.scroll(eye)
+        if c.last<0 || c.prior.dir.dot(s.sun.dir)<0.985 || c.prior.energy.sub(s.sun.energy).length()>0.2 ||
+            c.sky.sub(s.sky).length()>0.06 {
+            if c.last>=0 {c.near.relight();c.outer.relight();c.changed+=1}
+            c.sky=s.sky;c.prior=s.sun
+        }
+        c.last=tick;c.spent=0
+    }
+    let before=c.spent
+    loop c.spent<quota {
+        let first=if c.cursor==3 {&c.outer} else {&c.near}
+        let second=if c.cursor==3 {&c.near} else {&c.outer}
+        if !first.one(s,eye,tick,age,side,sdf) && !second.one(s,eye,tick,age,side,sdf) {break}
+        c.spent+=1;c.cursor=(c.cursor+1)%4
+    }
+    return c.spent-before
+}

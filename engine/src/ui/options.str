@@ -1,0 +1,133 @@
+//! Transactional graphics preferences. Hosts own cursor and focus policy.
+use kit.strata3d.ui.diagnostics
+use kit.strata3d.ui.layer
+use kit.strata3d.core.settings
+use kit.strata3d.gpu.timing
+use kit.ui.draw as ui
+use kit.ui.controls as ctl
+use kit.text.font
+use std.mem
+use std.fmt
+
+up let SLOTS:i64=56
+up type Panel = {
+    inspector:diagnostics.Inspector=diagnostics.Inspector {},
+    original:settings.RenderSettings=settings.RenderSettings {},preview:bool=false,
+    preset:i64=2,pressed:i64= -1,tab:i64=0,
+    path:str="", active:bool=false, stats:bool=false, row:i64=0,
+    draft:settings.RenderSettings=settings.RenderSettings {},
+    message:str="", pending_save:bool=false, content:layer.Layer=layer.Layer.new(),
+}
+up fn Panel.step(p:*Panel,forward:bool) {
+    let s=&p.draft
+    let index=p.tab*9+p.row
+    if index==0 {
+        p.preset=(p.preset+(if forward {1} else {3}))%4
+        let levels=[settings.Quality.Economy,settings.Quality.Balanced,settings.Quality.High,settings.Quality.Ultra]
+        var next=settings.preset(levels[p.preset])
+        next.vsync=s.vsync;next.window_width=s.window_width;next.fullscreen=s.fullscreen
+        next.fps=s.fps;next.profile=s.profile
+        next.field_mb=s.field_mb;next.volume_mb=s.volume_mb;next.stream_mb=s.stream_mb
+        next.upload_mb=s.upload_mb;next.particle_kb=s.particle_kb;next.palette_mb=s.palette_mb
+        next.targets_mb=s.targets_mb;next.history_mb=s.history_mb;next.probe_mb=s.probe_mb
+        p.draft=next
+        return
+    }
+    p.preset=4
+    if index>=18 {
+        let bits=[settings.DIFFUSE,settings.VOLUME,settings.CLOUDS,settings.PROBE,settings.MIRROR,
+            settings.TRACE,settings.OCCLUSION,settings.ALPHA,settings.FINISH]
+        s.effects=s.effects^bits[index-18]
+        return
+    }
+    let mapping=[-1,0,13,2,1,6,14,15,16,3,12,4,5,7,8,10,17,18]
+    match mapping[index] {
+        0 => { s.samples=if forward { if s.samples>=4 {1} else {s.samples*2} } else { if s.samples<=1 {4} else {s.samples/2} } }
+        1 => { s.scale=if forward {if s.scale>=100 {50} else {s.scale+1}} else {if s.scale<=50 {100} else {s.scale-1}} }
+        2 => { s.vsync=!s.vsync }
+        3 => { s.shadows=!s.shadows }
+        4 => { s.ao=!s.ao }
+        5 => { s.gi=!s.gi }
+        6 => { s.taa=!s.taa }
+        7 => { s.half=!s.half }
+        8 => { s.hybrid=!s.hybrid }
+        9 => { s.sectors=!s.sectors }
+        10 => { s.denoise=!s.denoise }
+        11 => { s.adaptive=!s.adaptive }
+        12 => { s.cascades=if forward {s.cascades%4+1} else {(s.cascades+2)%4+1} }
+        14 => {
+            s.mode=(s.mode+(if forward {1 as u32} else {2 as u32}))%3
+            if s.mode!=settings.NATIVE {s.taa=true;s.scale=100}
+        }
+        15 => {s.percent=if forward {if s.percent>=96 {50} else {s.percent+5}} else {if s.percent<55 {100} else {s.percent-5}}}
+        16 => {
+            let targets=[4167 as u32,6944,8333,11111,16667]
+            var n=0
+            loop n<4 && targets[n]<s.target_us {n+=1}
+            s.target_us=targets[(n+(if forward {1} else {4}))%5]
+        }
+        17 => {s.compute_ao=!s.compute_ao}
+        18 => {s.multiscatter=!s.multiscatter}
+        _ => { s.anisotropy=if forward {s.anisotropy%16+1} else {(s.anisotropy+14)%16+1} }
+    }
+}
+fn label(l:*layer.Layer,id:i64,text:str,x:i32,y:i32,c:u32) -> bool {
+    return l.measure(id,text,font.Spec {family:"Consolas",size:13.0,weight:600})!=null && l.paint(id,x,y,c)
+}
+fn enabled(on:bool) -> str { return if on {"On"} else {"Off"} }
+up fn Panel.paint(p:*Panel,l:*layer.Layer,base:i64,e:settings.Effective,last:?timing.FrameStats,
+                  sw:u32,sh:u32,ow:u32,oh:u32,hw:i32,hh:i32) -> bool {
+    if !p.active && !p.stats { return true }
+    var a=mem.Arena.new(&mem.heap); defer a.destroy()
+    let x=(l.width-420)/2
+    let y=if p.active {(l.height-314)/2} else {8}
+    l.list.push_solid(ctl.rect(x,y,420,if p.active {314} else {66}),ui.color(0x111b28,248))
+    if !p.active {
+        if !label(l,base,"Render timings     F8 Options    F9 Close",x+15,y+10,0x70e2c6) {return false}
+        if last==null {return label(l,base+1,"Waiting for a completed frame",x+15,y+34,0xccddea)}
+        return label(l,base+1,fmt.format(&a,"GPU {} us    CPU {} us     {} draws",last.gpu_us,last.record_us,last.draws),x+15,y+34,0xccddea)
+    }
+    let tabs=["Display","Lighting","World"]
+    loop i in 0..3 {
+        let left=x+12+i as i32*132
+        if i==p.tab {diagnostics.fill(l,left,y+34,127,2,0x65edc3)}
+        if !diagnostics.text(l,base+i,left+24,y+10,tabs[i],if i==p.tab {0x65edc3} else {0xa3b5c9}) {return false}
+    }
+    let s=p.draft
+    let choices=["Economy","Balanced","High","Ultra","Custom"]
+    let modes=["Native","Reconstruct","Adaptive"]
+    let names=["Quality preset","Samples","Anisotropy","Vertical sync","Target size","Temporal AA","Display resolve","Input size","GPU target",
+        "Shadows","Sun cascades","Ambient occlusion","Screen bounce","Half resolution","Hybrid shading","Temporal filter","Compute gather","Multiple scattering",
+        "Diffuse field","Volumetric fog","Cloud volume","Reflection probes","Planar reflections","Screen traces","Occluder culling","Transparency","Post processing"]
+    let efx=s.effects
+    let values=[choices[p.preset],fmt.format(&a,"{}x",s.samples),fmt.format(&a,"{}x",s.anisotropy),enabled(s.vsync),
+        fmt.format(&a,"{}%",s.scale),enabled(s.taa),modes[s.mode],fmt.format(&a,"{}%",s.percent),fmt.format(&a,"{} us",s.target_us),
+        enabled(s.shadows),fmt.format(&a,"{}",s.cascades),enabled(s.ao),enabled(s.gi),enabled(s.half),enabled(s.hybrid),enabled(s.denoise),
+        enabled(s.compute_ao),enabled(s.multiscatter),enabled((efx&settings.DIFFUSE)!=0),enabled((efx&settings.VOLUME)!=0),
+        enabled((efx&settings.CLOUDS)!=0),enabled((efx&settings.PROBE)!=0),enabled((efx&settings.MIRROR)!=0),enabled((efx&settings.TRACE)!=0),
+        enabled((efx&settings.OCCLUSION)!=0),enabled((efx&settings.ALPHA)!=0),enabled((efx&settings.FINISH)!=0)]
+    loop i in 0..9 {
+        let j=i+9*p.tab
+        let ry=y+43+i as i32*23
+        if i==p.row {diagnostics.fill(l,x+10,ry,400,23,0x214c51)}
+        if !diagnostics.text(l,base+3+2*i,x+20,ry+3,names[j],if i==p.row {0xffffff} else {0xc7dae7}) ||
+            !diagnostics.text(l,base+4+2*i,x+278,ry+3,values[j],0x78e2c5) {return false}
+    }
+    let hint=if p.message.len>0 {p.message} else {fmt.format(&a,"{} x {}    Fallback flags {}    R reset",ow,oh,e.reasons)}
+    if !label(l,base+22,hint,x+16,y+255,0x91b3cb) {return false}
+    diagnostics.fill(l,x+10,y+279,188,26,0x26374a)
+    diagnostics.fill(l,x+210,y+279,200,26,0x215a56)
+    return label(l,base+23,"Esc   Revert",x+46,y+284,0xd7e4ee) && label(l,base+24,"Enter   Save",x+258,y+284,0xafffe0)
+}
+// The pointer is captured logically on down. Apply only on a matching
+// release, even when the host delivers events outside the panel.
+up fn Panel.hit(p:*Panel,w:i32,h:i32,x:i64,y:i64) -> i64 {
+    let k=p.inspector.scale(w,h)
+    let u=(x as f64/k) as i32-((w as f64/k) as i32-420)/2
+    let v=(y as f64/k) as i32-((h as f64/k) as i32-314)/2
+    if u<10 || u>=410 || v<0 {return -1}
+    if v<38 && u>=12 && u<408 {return 9+((u-12)/132) as i64}
+    if v>=43 && v<250 {return ((v-43)/23) as i64}
+    if v>=279 && v<305 {return if u<205 {12} else {13}}
+    return -1
+}

@@ -1,0 +1,58 @@
+//! Pose presentation independent of gameplay. One track per unique posed
+//! geometry, shared across instances. Call stage before capture or draw,
+//! commit once after successful primary submission. Never commit captures.
+use kit.strata3d.render.render
+use kit.strata3d.gpu.deformation as def
+use kit.math.linalg as v
+use std.mem
+use std.vec
+
+type History = {
+    view:u64, device:u64=0, slot:i64= -1, last:u64=0, visible:bool=false,
+    matrices:vec.Vec[v.Mat4], weights:vec.Vec[f64],
+}
+up type Track={views:vec.Vec[History],pending:i64= -1,device:u64=0,slot:i64= -1,frame:u64=0}
+up fn Track.new() -> Track {return Track {views:vec.Vec.new[History](&mem.heap)}}
+up fn Track.destroy(t:*Track) {
+    loop i in 0..t.views.len {
+        let h=&t.views.ptr[i];h.matrices.free();h.weights.free()
+    }
+    t.views.free()
+}
+up fn period(pixels:f64,contact:bool) -> u64 {
+    if contact || pixels>=96.0 {return 1}
+    if pixels>=32.0 {return 2}
+    if pixels>=8.0 {return 4}
+    return 8
+}
+up fn Track.stage(t:*Track,r:*render.Renderer,id:i64,frame:u64,cut:bool,s:def.Sample) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    t.pending= -1
+    var index=0
+    loop index<t.views.len && t.views.ptr[index].view!=g.active_view {index+=1}
+    if index==t.views.len {
+        t.views.push(History {view:g.active_view,matrices:vec.Vec.new[v.Mat4](&mem.heap),weights:vec.Vec.new[f64](&mem.heap)})
+    }
+    let h=&t.views.ptr[index]
+    var prior=s
+    if !cut && h.visible && h.last +% 1==frame && h.slot==id && h.device==g.device_key &&
+        h.matrices.len==s.palette.len && h.weights.len==s.weights.len {
+        prior=def.Sample {palette:h.matrices.ptr[0..h.matrices.len],weights:h.weights.ptr[0..h.weights.len]}
+    }
+    if !def.update(g,id,s,prior) {return false}
+    t.pending=index;t.frame=frame;t.slot=id;t.device=g.device_key
+    return true
+}
+up fn Track.commit(t:*Track,r:*render.Renderer,s:def.Sample,visible:bool) -> bool {
+    let g=r.gpu
+    if t.pending<0 || g==null || g.live.recording || r.failed_gpu || g.device_key!=t.device {return false}
+    let h=&t.views.ptr[t.pending]
+    if h.view!=g.active_view {return false}
+    h.visible=visible;h.last=t.frame;h.device=t.device;h.slot=t.slot
+    h.matrices.len=0;h.weights.len=0
+    loop i in 0..s.palette.len {h.matrices.push(s.palette[i])}
+    loop i in 0..s.weights.len {h.weights.push(s.weights[i])}
+    t.pending= -1
+    return true
+}

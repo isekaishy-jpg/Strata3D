@@ -1,0 +1,562 @@
+//! Device and render pass pipeline creation. No per-view state is retained.
+use kit.vk.api as vk
+use kit.vk.dispatch as load
+use kit.strata3d.gpu.shaders
+use kit.strata3d.core.geometry
+use kit.strata3d.gpu.visibility
+use kit.strata3d.gpu.display
+use kit.strata3d.gpu.variants
+use kit.strata3d.gpu.world
+use kit.strata3d.gpu.rendering
+use kit.strata3d.gpu.pipeline_queue as pq
+use kit.strata3d.gpu.pipeline_cache as disk
+use kit.strata3d.core.material
+use std.time
+use kit.strata3d.gpu.resources.PreviousRows
+use kit.strata3d.gpu.resources.Vertex
+
+// The scene colour (resolved from multisampled colour when MSAA is on) over depth, sampled by
+// fragment work afterwards.
+up fn render_pass[Device](g:*Device) -> bool {
+    let writes = (vk.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+        vk.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) as u64
+    let access = (vk.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) as u64
+    // Colour 1 is the diffuse bounce forward shading leaves for the next frame's GI gather (C4
+    // stage 2); renderings that do not keep it bind no image there.
+    // It needs per-attachment write masks and empty slots; without them the pass has one colour.
+    let bounce = g.independent_blend && g.caps.unused_attachments
+    g.pass = rendering.Layout { formats: [display.FORMAT,display.FORMAT,0,0,0], colors: if bounce {2} else {1}, depth: vk.VK_FORMAT_D32_SFLOAT,
+        resolve: g.samples > 1,
+        before_stage: writes | vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT as u64, before_access: access | vk.VK_ACCESS_SHADER_READ_BIT as u64,
+        after_stage: vk.VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT as u64, after_access: vk.VK_ACCESS_SHADER_READ_BIT as u64 }
+    g.pass.prepare()
+    return true
+}
+
+// Reject expensive hidden surfaces in the existing combined pass. Use
+// the very same vertex shader and raster state as the colour draw. The
+// tiny negative reverse-Z bias leaves the original strict GREATER test
+// and first-writer behaviour intact, even for exactly coplanar draws.
+// Forward counterparts of the fused hybrid programs, slot for slot (C4 stage 1), built PLAIN (no
+// contact shadows or screen-space reflections; frames with either keep the general programs). Optional: a
+// missing one leaves the run on the general forward program.
+fn forward_programs() -> [13]vk.VkShaderModuleCreateInfo {
+    let none=vk.VkShaderModuleCreateInfo {}
+    return [none,
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.studio_frag.len as u64*4,pCode:&shaders.studio_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.coated_frag.len as u64*4,pCode:&shaders.coated_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.advanced_frag.len as u64*4,pCode:&shaders.advanced_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.optical_stack_frag.len as u64*4,pCode:&shaders.optical_stack_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.plain_adaptive_frag.len as u64*4,pCode:&shaders.plain_adaptive_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.isotropic_frag.len as u64*4,pCode:&shaders.isotropic_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.standard_frag.len as u64*4,pCode:&shaders.standard_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.scalar_frag.len as u64*4,pCode:&shaders.scalar_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.optical_frag.len as u64*4,pCode:&shaders.optical_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.forward_material_frag.len as u64*4,pCode:&shaders.forward_material_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.plain_stack_frag.len as u64*4,pCode:&shaders.plain_stack_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.cutout_frag.len as u64*4,pCode:&shaders.cutout_frag[0]}]
+}
+fn forward_fused[Device](g:*Device,base:vk.VkGraphicsPipelineCreateInfo,stages:*vk.VkPipelineShaderStageCreateInfo) {
+    let programs=forward_programs()
+    var pair=[stages[0],stages[1]]
+    var info=base; info.pStages=&pair[0]
+    var cull_states:[4]vk.VkDynamicState=[0;4]; var cull_dynamic=vk.VkPipelineDynamicStateCreateInfo {}
+    pq.dynamic_cull(&info,&cull_states,&cull_dynamic)
+    let side=g.forward_fused.len/2
+    loop i in 1..programs.len {
+        var code=programs[i]; var module:vk.VkShaderModule=null
+        if g.pipes.make(&code,&module)!=0 {continue}
+        defer g.pipes.keep(module)
+        pair[1].module=module
+        _=g.pipes.graphics(&info,&g.forward_fused[i],false)
+        g.pipes.dynamic_slot(&g.forward_fused[i])
+        g.pipes.alias(&g.forward_fused[i],&g.forward_fused[i+side])
+    }
+}
+// The indexed twins (remap vertex stage) at the hybrid pair indices: studio 11, optical 13,
+// optical stack 15, cutout 17, exterior 19, exterior stack 21, exterior cutout 23.
+// Material pass for screen-space reflections (F3 A1): one colour (specular colour, roughness) over
+// its own depth, in the light pass layout; slot 0 the mesh vertex input, slot 1 the indexed one.
+fn material_pipeline[Device](g:*Device,base:vk.VkGraphicsPipelineCreateInfo,vertex:vk.VkPipelineShaderStageCreateInfo,slot:i64) {
+    var info=base
+    g.light.pass.pipeline(&info)
+    info.layout=g.light.layout
+    var one_sample=vk.VkPipelineMultisampleStateCreateInfo {rasterizationSamples:1}
+    var write=vk.VkPipelineColorBlendAttachmentState {colorWriteMask:15}
+    var blend=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:1,pAttachments:&write}
+    info.pMultisampleState=&one_sample;info.pColorBlendState=&blend
+    // Once per visible pixel: equal to the depth the hybrid colour pass left (same vertex paths).
+    var equal=vk.VkPipelineDepthStencilStateCreateInfo {depthTestEnable:1,depthWriteEnable:0,depthCompareOp:vk.VK_COMPARE_OP_EQUAL}
+    info.pDepthStencilState=&equal
+    var cull_states:[4]vk.VkDynamicState=[0;4]; var cull_dynamic=vk.VkPipelineDynamicStateCreateInfo {}
+    pq.dynamic_cull(&info,&cull_states,&cull_dynamic)
+    var code=vk.VkShaderModuleCreateInfo {codeSize:shaders.material_frag.len as u64*4,pCode:&shaders.material_frag[0]}
+    var module:vk.VkShaderModule=null
+    if g.pipes.make(&code,&module)!=0 {return}
+    defer g.pipes.keep(module)
+    var pair=[vertex,vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_FRAGMENT_BIT,module:module,pName:"main\0".ptr}]
+    info.stageCount=2;info.pStages=&pair[0]
+    _=g.pipes.graphics(&info,&g.material[slot],false)
+    g.pipes.dynamic_slot(&g.material[slot])
+}
+fn forward_remapped[Device](g:*Device,base:vk.VkGraphicsPipelineCreateInfo,stages:*vk.VkPipelineShaderStageCreateInfo) {
+    let programs=forward_programs()
+    let slots=[1,9,4,10,7,11,12]
+    var pair=[stages[0],stages[1]]
+    var info=base; info.pStages=&pair[0]
+    var cull_states:[4]vk.VkDynamicState=[0;4]; var cull_dynamic=vk.VkPipelineDynamicStateCreateInfo {}
+    pq.dynamic_cull(&info,&cull_states,&cull_dynamic)
+    loop k in 0..slots.len {
+        var code=programs[slots[k]]; var module:vk.VkShaderModule=null
+        if g.pipes.make(&code,&module)!=0 {continue}
+        defer g.pipes.keep(module)
+        pair[1].module=module
+        let at=11+2*k
+        _=g.pipes.graphics(&info,&g.forward_remapped[at],false)
+        g.pipes.dynamic_slot(&g.forward_remapped[at])
+        g.pipes.alias(&g.forward_remapped[at],&g.forward_remapped[at+1])
+    }
+}
+// Pairs 0 and 2 use only the vertex stage. Pairs 4 and 6 use the
+// alpha-only fragment shader with exactly the colour pass gradients.
+// These are optional. A missing seed changes only the amount of work.
+fn seed_pair[Device](g:*Device,base:vk.VkGraphicsPipelineCreateInfo,first:i64) {
+    var info=base
+    info.stageCount=if first<4 {1} else {2}
+    g.light.combined.pipeline(&info)
+    var samples=vk.VkPipelineMultisampleStateCreateInfo {rasterizationSamples:1}
+    var mask=[vk.VkPipelineColorBlendAttachmentState {};4]
+    var blend=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:4,pAttachments:&mask[0]}
+    var raster=vk.VkPipelineRasterizationStateCreateInfo {lineWidth:1.0,depthBiasEnable:1,depthBiasConstantFactor: -2.0}
+    info.pMultisampleState=&samples;info.pColorBlendState=&blend;info.pRasterizationState=&raster
+    // One pipeline for open and closed geometry: the draw sets the winding.
+    var cull_states:[4]vk.VkDynamicState=[0;4]; var cull_dynamic=vk.VkPipelineDynamicStateCreateInfo {}
+    pq.dynamic_cull(&info,&cull_states,&cull_dynamic)
+    _=g.pipes.graphics(&info,&g.depth_seed[first],false)
+    g.pipes.dynamic_slot(&g.depth_seed[first])
+    g.pipes.alias(&g.depth_seed[first],&g.depth_seed[first+1])
+    // The same seed for the forward scene pass (C1): one masked colour attachment at the view's
+    // sample count, so forward shading also runs once per pixel.
+    var forward=info
+    g.pass.pipeline(&forward)
+    var forward_samples=vk.VkPipelineMultisampleStateCreateInfo {rasterizationSamples:g.samples}
+    var forward_mask=[vk.VkPipelineColorBlendAttachmentState {};2]
+    var forward_blend=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:g.pass.colors,pAttachments:&forward_mask[0]}
+    forward.pMultisampleState=&forward_samples;forward.pColorBlendState=&forward_blend
+    _=g.pipes.graphics(&forward,&g.forward_seed[first],false)
+    g.pipes.dynamic_slot(&g.forward_seed[first])
+    g.pipes.alias(&g.forward_seed[first],&g.forward_seed[first+1])
+}
+
+// General indexed material fallback. Keep the fast unshadowed pair
+// for small direct-lit items. One pair per render-pass signature covers
+// painted, masked and layered runs without a material permutation matrix.
+fn indexed[Device](g:*Device,base:vk.VkGraphicsPipelineCreateInfo,
+        input:vk.VkPipelineVertexInputStateCreateInfo,attrs:*vk.VkVertexInputAttributeDescription,
+        closed:vk.VkPipelineRasterizationStateCreateInfo,can_gi:bool) -> bool {
+    var vertex=vk.VkShaderModuleCreateInfo {codeSize:shaders.remap_vert.len as u64*4,pCode:&shaders.remap_vert[0]}
+    var vs:vk.VkShaderModule=null
+    if g.pipes.make(&vertex,&vs)!=0 {return false}
+    defer g.pipes.keep(vs)
+    var attributes=[attrs[0],attrs[1],attrs[11],attrs[12]]
+    var src=input
+    src.pVertexAttributeDescriptions=&attributes[0];src.vertexAttributeDescriptionCount=4;src.vertexBindingDescriptionCount=1
+    var stages=[vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_VERTEX_BIT,module:vs,pName:"main\0".ptr},
+        vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_FRAGMENT_BIT,pName:"main\0".ptr}]
+    var single=vk.VkPipelineMultisampleStateCreateInfo {rasterizationSamples:1}
+    var masks=[vk.VkPipelineColorBlendAttachmentState {colorWriteMask:15};4]
+    var blend=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:4,pAttachments:&masks[0]}
+    // Forward source programs render one colour (radiance) over depth.
+    var one=vk.VkPipelineColorBlendAttachmentState {colorWriteMask:15}
+    var source_blend=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:1,pAttachments:&one}
+    if can_gi {
+        var depth=base
+        depth.pVertexInputState=&src;depth.pStages=&stages[0]
+        seed_pair(g,depth,2)
+    }
+    var forward=base
+    forward.pVertexInputState=&src
+    forward_remapped(g,forward,&stages[0])
+    if can_gi && g.light.pass.ready() {material_pipeline(g,forward,stages[0],1)}
+    let modules=[
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.mesh_frag.len as u64*4,pCode:&shaders.mesh_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_frag.len as u64*4,pCode:&shaders.hybrid_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.incident_frag.len as u64*4,pCode:&shaders.incident_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.depth_frag.len as u64*4,pCode:&shaders.depth_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_standard_frag.len as u64*4,pCode:&shaders.hybrid_standard_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_optical_frag.len as u64*4,pCode:&shaders.hybrid_optical_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_stack_frag.len as u64*4,pCode:&shaders.hybrid_stack_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_cutout_frag.len as u64*4,pCode:&shaders.hybrid_cutout_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.hybrid_exterior_frag.len as u64*4,pCode:&shaders.hybrid_exterior_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.exterior_stack_frag.len as u64*4,pCode:&shaders.exterior_stack_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.exterior_cutout_frag.len as u64*4,pCode:&shaders.exterior_cutout_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.forward_material_frag.len as u64*4,pCode:&shaders.forward_material_frag[0]}]
+    loop j in 0..modules.len {
+        if j>0 && !can_gi {break}
+        var info=base
+        info.pVertexInputState=&src;info.pStages=&stages[0]
+        if j>0 && j<11 {g.light.pass.pipeline(&info);info.pMultisampleState=&single;info.pColorBlendState=&source_blend}
+        if j==1 || (j>=4 && j<11) {g.light.combined.pipeline(&info);info.pColorBlendState=&blend}
+        var code=modules[j];var module:vk.VkShaderModule=null
+        if g.pipes.make(&code,&module)!=0 {if j>=5 {continue};return false}
+        defer g.pipes.keep(module)
+        stages[1].module=module
+        if j==3 {seed_pair(g,info,6)}
+        var cull_states:[4]vk.VkDynamicState=[0;4]; var cull_dynamic=vk.VkPipelineDynamicStateCreateInfo {}
+        var drawn=info
+        pq.dynamic_cull(&drawn,&cull_states,&cull_dynamic)
+        _=g.pipes.graphics(&drawn,&g.remapped[3+j*2],j<5)
+        g.pipes.dynamic_slot(&g.remapped[3+j*2])
+        if j<2 || j>=4 { g.pipes.alias(&g.remapped[3+j*2],&g.remapped[4+j*2]) }
+    }
+    return true
+}
+
+up fn make_pipeline[Device](g:*Device) -> bool {
+    let started=time.now_ns()
+    defer { g.profile.pipeline_us=((time.now_ns()-started)/1000) as i64 }
+    if g.f.cache==null { g.cache_read=disk.create(&g.device,g.d,g.cache_key,&g.f.cache) }
+    if !render_pass(g) { return false }
+    var constants = vk.VkPushConstantRange { stageFlags: vk.VK_SHADER_STAGE_VERTEX_BIT, size: 4 }
+    var layout = vk.VkPipelineLayoutCreateInfo { pushConstantRangeCount: 1, pPushConstantRanges: &constants }
+    if g.f.createPipelineLayout(g.d, &layout, null, &g.layout) != 0 { return false }
+    var vert: vk.VkShaderModule = null
+    var frag: vk.VkShaderModule = null
+    var vs = vk.VkShaderModuleCreateInfo { codeSize: shaders.vert.len as u64 * 4, pCode: &shaders.vert[0] }
+    var fs = vk.VkShaderModuleCreateInfo { codeSize: shaders.frag.len as u64 * 4, pCode: &shaders.frag[0] }
+    if g.pipes.make(&vs,&vert) != 0 { return false }
+    defer g.pipes.keep(vert)
+    if g.pipes.make(&fs,&frag) != 0 { return false }
+    defer g.pipes.keep(frag)
+    var stages: [2]vk.VkPipelineShaderStageCreateInfo = [
+        vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_VERTEX_BIT, module: vert, pName: "main\0".ptr },
+        vk.VkPipelineShaderStageCreateInfo { stage: vk.VK_SHADER_STAGE_FRAGMENT_BIT, module: frag, pName: "main\0".ptr },
+    ]
+    var binding = vk.VkVertexInputBindingDescription { stride: sizeof(Vertex) as u32 }
+    var attrs: [2]vk.VkVertexInputAttributeDescription = [
+        vk.VkVertexInputAttributeDescription { location: 0, format: vk.VK_FORMAT_R32G32B32A32_SFLOAT },
+        vk.VkVertexInputAttributeDescription { location: 1, format: vk.VK_FORMAT_R32_UINT, offset: offsetof(Vertex, ink) as u32 },
+    ]
+    var input = vk.VkPipelineVertexInputStateCreateInfo { vertexBindingDescriptionCount: 1,
+        pVertexBindingDescriptions: &binding, vertexAttributeDescriptionCount: 2, pVertexAttributeDescriptions: &attrs[0] }
+    var assembly = vk.VkPipelineInputAssemblyStateCreateInfo { topology: vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST }
+    var viewport = vk.VkPipelineViewportStateCreateInfo { viewportCount: 1, scissorCount: 1 }
+    var raster = vk.VkPipelineRasterizationStateCreateInfo { lineWidth: 1.0 }
+    var samples = vk.VkPipelineMultisampleStateCreateInfo { rasterizationSamples: g.samples }
+    var depth = vk.VkPipelineDepthStencilStateCreateInfo {
+        depthTestEnable: 1, depthWriteEnable: 1, depthCompareOp: vk.VK_COMPARE_OP_GREATER,
+    }
+    // Attachment 1 (bounce) is written only by forward mesh programs.
+    var masks = [vk.VkPipelineColorBlendAttachmentState { colorWriteMask: 15 },vk.VkPipelineColorBlendAttachmentState {}]
+    var blend = vk.VkPipelineColorBlendStateCreateInfo { attachmentCount: g.pass.colors, pAttachments: &masks[0] }
+    var states: [2]vk.VkDynamicState = [vk.VK_DYNAMIC_STATE_VIEWPORT, vk.VK_DYNAMIC_STATE_SCISSOR]
+    var dynamic = vk.VkPipelineDynamicStateCreateInfo { dynamicStateCount: 2, pDynamicStates: &states[0] }
+    var info = vk.VkGraphicsPipelineCreateInfo {
+        stageCount: 2, pStages: &stages[0], pVertexInputState: &input, pInputAssemblyState: &assembly,
+        pViewportState: &viewport, pRasterizationState: &raster, pMultisampleState: &samples,
+        pDepthStencilState: &depth, pColorBlendState: &blend, pDynamicState: &dynamic,
+        layout: g.layout,
+    }
+    g.pass.pipeline(&info)
+    if !g.pipes.graphics(&info,&g.pipeline,true) { return false }
+
+    if !g.compositor.init(g.d,&g.f,&g.pipes,g.format,g.surface_handle != null,info) { return false }
+
+    var mv: vk.VkShaderModule = null
+    var mf: vk.VkShaderModule = null
+    vs.codeSize = shaders.mesh_vert.len as u64 * 4
+    vs.pCode = &shaders.mesh_vert[0]
+    fs.codeSize = shaders.mesh_frag.len as u64 * 4
+    fs.pCode = &shaders.mesh_frag[0]
+    if g.pipes.make(&vs,&mv) != 0 { return false }
+    defer g.pipes.keep(mv)
+    if g.pipes.make(&fs,&mf) != 0 { return false }
+    defer g.pipes.keep(mf)
+    stages[0].module = mv
+    stages[1].module = mf
+    var bindings: [3]vk.VkVertexInputBindingDescription = [
+        vk.VkVertexInputBindingDescription { stride: sizeof(geometry.Vertex) as u32 },
+        vk.VkVertexInputBindingDescription { binding: 1, stride: sizeof(material.Instance) as u32, inputRate: vk.VK_VERTEX_INPUT_RATE_INSTANCE },
+        vk.VkVertexInputBindingDescription { binding: 2, stride: sizeof(world.Basis) as u32, inputRate: vk.VK_VERTEX_INPUT_RATE_INSTANCE },
+    ]
+    var attributes: [16]vk.VkVertexInputAttributeDescription = [vk.VkVertexInputAttributeDescription {}; 16]
+    attributes[0] = vk.VkVertexInputAttributeDescription { format: vk.VK_FORMAT_R32G32B32_SFLOAT }
+    attributes[1] = vk.VkVertexInputAttributeDescription { location: 1, format: vk.VK_FORMAT_R32G32B32_SFLOAT, offset: offsetof(geometry.Vertex, normal) as u32 }
+    loop i in 0..8 {
+        attributes[i+2] = vk.VkVertexInputAttributeDescription { location: (i+2) as u32, binding: 1,
+            format: vk.VK_FORMAT_R32G32B32A32_SFLOAT, offset: (i*16) as u32 }
+    }
+    input.vertexBindingDescriptionCount = 3
+    input.pVertexBindingDescriptions = &bindings[0]
+    attributes[9].format = vk.VK_FORMAT_R32G32_SFLOAT
+    attributes[10] = vk.VkVertexInputAttributeDescription { location: 10, binding: 1,
+        format: vk.VK_FORMAT_R32G32_UINT, offset: (offsetof(material.Instance,surface) + offsetof(material.Surface,flags)) as u32 }
+    attributes[11] = vk.VkVertexInputAttributeDescription { location: 11, format: vk.VK_FORMAT_R32G32B32A32_SFLOAT,
+        offset: offsetof(geometry.Vertex,tangent) as u32 }
+    attributes[12] = vk.VkVertexInputAttributeDescription { location: 12, format: vk.VK_FORMAT_R32G32_SFLOAT,
+        offset: offsetof(geometry.Vertex,uv) as u32 }
+    loop i in 0..3 {
+        attributes[13+i]=vk.VkVertexInputAttributeDescription {location:(13+i) as u32,binding:2,
+            format:vk.VK_FORMAT_R32G32B32A32_SFLOAT,offset:(16*i) as u32}
+    }
+    input.vertexAttributeDescriptionCount=16
+    input.pVertexAttributeDescriptions = &attributes[0]
+    let query = load.vkGetPhysicalDeviceImageFormatProperties(&g.instance)
+    var caps = vk.VkImageFormatProperties {}
+    let can_gi = query != null && query(g.physical,visibility.FORMAT,vk.VK_IMAGE_TYPE_2D,vk.VK_IMAGE_TILING_OPTIMAL,
+        vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT,0,&caps) == 0
+    // Every material set can hold a range, plus headroom for ranges retiring behind the GPU.
+    var ranges:u32=69632
+    if g.caps.max_bindless_images/5<ranges { ranges=g.caps.max_bindless_images/5 }
+    if !g.sampling_layout.init(g.d,&g.f,ranges) { return false }
+    let storage=query!=null && query(g.physical,visibility.FORMAT,vk.VK_IMAGE_TYPE_2D,vk.VK_IMAGE_TILING_OPTIMAL,
+        vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_STORAGE_BIT,0,&caps)==0
+    if query!=null && query(g.physical,vk.VK_FORMAT_R16G16_SFLOAT,vk.VK_IMAGE_TYPE_2D,vk.VK_IMAGE_TILING_OPTIMAL,
+        vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.VK_IMAGE_USAGE_SAMPLED_BIT,0,&caps)==0 {
+        g.light.shadow_format=vk.VK_FORMAT_R16G16_SFLOAT
+    }
+    if !g.light.init(g.d,&g.f,info,stages[0],can_gi,g.compute,storage,g.primitive_ids,g.sampling_layout.sets,&g.pipes) { return false }
+    if can_gi && g.light.pass.ready() {material_pipeline(g,info,stages[0],0)}
+    // Voxel scene (F2 stage C): the mesh vertex stage with a fragment stage that stores into a 3D
+    // image; no attachments, both faces, no depth. Sets 0 and 1 match the scene layout, so the
+    // scene's bindings stay valid; set 2 holds the image and its box.
+    if g.voxel_capable && can_gi {
+        var entries=[vk.VkDescriptorSetLayoutBinding {binding:0,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptorCount:1,stageFlags:vk.VK_SHADER_STAGE_FRAGMENT_BIT|vk.VK_SHADER_STAGE_COMPUTE_BIT},
+            vk.VkDescriptorSetLayoutBinding {binding:1,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount:1,stageFlags:vk.VK_SHADER_STAGE_FRAGMENT_BIT|vk.VK_SHADER_STAGE_COMPUTE_BIT}]
+        var set_info=vk.VkDescriptorSetLayoutCreateInfo {bindingCount:2,pBindings:&entries[0]}
+        if g.f.createDescriptorSetLayout(g.d,&set_info,null,&g.voxel_sets)!=0 {return false}
+        var constants=vk.VkPushConstantRange {stageFlags:visibility.STAGES,size:sizeof(material.Camera) as u32+16}
+        var three=[g.light.sets,g.sampling_layout.sets,g.voxel_sets]
+        var layout_info=vk.VkPipelineLayoutCreateInfo {pushConstantRangeCount:1,pPushConstantRanges:&constants,
+            setLayoutCount:3,pSetLayouts:&three[0]}
+        if g.f.createPipelineLayout(g.d,&layout_info,null,&g.voxel_layout)!=0 {return false}
+        var voxel=info
+        voxel.layout=g.voxel_layout
+        g.voxel_pass.prepare()
+        g.voxel_pass.pipeline(&voxel)
+        var open=vk.VkPipelineDepthStencilStateCreateInfo {}
+        voxel.pDepthStencilState=&open
+        var no_colour=vk.VkPipelineColorBlendStateCreateInfo {}
+        voxel.pColorBlendState=&no_colour
+        var single=vk.VkPipelineMultisampleStateCreateInfo {rasterizationSamples:1}
+        voxel.pMultisampleState=&single
+        var both=vk.VkPipelineRasterizationStateCreateInfo {lineWidth:1.0,cullMode:vk.VK_CULL_MODE_NONE}
+        voxel.pRasterizationState=&both
+        var vf=vk.VkShaderModuleCreateInfo {codeSize:shaders.voxel_frag.len as u64*4,pCode:&shaders.voxel_frag[0]}
+        var vfm:vk.VkShaderModule=null
+        if g.pipes.make(&vf,&vfm)==0 {
+            var pair=[stages[0],vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_FRAGMENT_BIT,module:vfm,pName:"main\0".ptr}]
+            voxel.stageCount=2;voxel.pStages=&pair[0]
+            _=g.pipes.graphics(&voxel,&g.voxel_pipeline,false)
+            g.pipes.keep(vfm)
+        }
+    }
+    // Probe tracing over the voxels (F2 stage C): voxels, their box and the field texture.
+    if g.voxel_capable && can_gi && g.compute {
+        var entries=[vk.VkDescriptorSetLayoutBinding {binding:0,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptorCount:1,stageFlags:vk.VK_SHADER_STAGE_COMPUTE_BIT},
+            vk.VkDescriptorSetLayoutBinding {binding:1,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount:1,stageFlags:vk.VK_SHADER_STAGE_COMPUTE_BIT},
+            vk.VkDescriptorSetLayoutBinding {binding:2,descriptorType:vk.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                descriptorCount:1,stageFlags:vk.VK_SHADER_STAGE_COMPUTE_BIT}]
+        var set_info=vk.VkDescriptorSetLayoutCreateInfo {bindingCount:3,pBindings:&entries[0]}
+        if g.f.createDescriptorSetLayout(g.d,&set_info,null,&g.trace_sets)!=0 {return false}
+        var constants=vk.VkPushConstantRange {stageFlags:vk.VK_SHADER_STAGE_COMPUTE_BIT,size:96}
+        var layout_info=vk.VkPipelineLayoutCreateInfo {pushConstantRangeCount:1,pPushConstantRanges:&constants,
+            setLayoutCount:1,pSetLayouts:&g.trace_sets}
+        if g.f.createPipelineLayout(g.d,&layout_info,null,&g.trace_layout)!=0 {return false}
+        var cs=vk.VkShaderModuleCreateInfo {codeSize:shaders.trace_comp.len as u64*4,pCode:&shaders.trace_comp[0]}
+        var module:vk.VkShaderModule=null
+        if g.pipes.make(&cs,&module)==0 {
+            var stage=vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_COMPUTE_BIT,module:module,pName:"main\0".ptr}
+            var compute=vk.VkComputePipelineCreateInfo {stage:stage,layout:g.trace_layout}
+            _=g.pipes.compute(&compute,&g.trace_pipeline,false)
+            g.pipes.keep(module)
+        }
+    }
+    // Static shadow cache restore (F1): a full-screen triangle into a shadow tile region that
+    // copies the cached static depth into the colour lanes and the depth buffer.
+    if g.light.tile_pass.ready() {
+        var restore=info
+        g.light.tile_pass.pipeline(&restore)
+        restore.layout=g.compositor.layout
+        var no_input=vk.VkPipelineVertexInputStateCreateInfo {}
+        restore.pVertexInputState=&no_input
+        var always=vk.VkPipelineDepthStencilStateCreateInfo {depthTestEnable:1,depthWriteEnable:1,depthCompareOp:vk.VK_COMPARE_OP_ALWAYS}
+        restore.pDepthStencilState=&always
+        var lanes=vk.VkPipelineColorBlendAttachmentState {colorWriteMask:15}
+        var copy=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:1,pAttachments:&lanes}
+        restore.pColorBlendState=&copy
+        var one_sample=vk.VkPipelineMultisampleStateCreateInfo {rasterizationSamples:1}
+        restore.pMultisampleState=&one_sample
+        var flat=vk.VkPipelineRasterizationStateCreateInfo {lineWidth:1.0}
+        restore.pRasterizationState=&flat
+        var rv=vk.VkShaderModuleCreateInfo {codeSize:shaders.display_vert.len as u64*4,pCode:&shaders.display_vert[0]}
+        var rf=vk.VkShaderModuleCreateInfo {codeSize:shaders.restore_frag.len as u64*4,pCode:&shaders.restore_frag[0]}
+        var rvm:vk.VkShaderModule=null; var rfm:vk.VkShaderModule=null
+        if g.pipes.make(&rv,&rvm)==0 && g.pipes.make(&rf,&rfm)==0 {
+            var pair=[vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_VERTEX_BIT,module:rvm,pName:"main\0".ptr},
+                vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_FRAGMENT_BIT,module:rfm,pName:"main\0".ptr}]
+            restore.stageCount=2; restore.pStages=&pair[0]
+            _=g.pipes.graphics(&restore,&g.shadow_restore,false)
+        }
+        if rvm!=null {g.pipes.keep(rvm)}
+        if rfm!=null {g.pipes.keep(rfm)}
+    }
+    // Screen-space reflections in hybrid frames (F3): a full-screen triangle in the scene pass after
+    // compose, adding its result (no depth test; the second colour, the bounce, untouched).
+    if can_gi && g.light.pass.ready() {
+        var reflect=info
+        reflect.layout=g.light.layout
+        var no_input=vk.VkPipelineVertexInputStateCreateInfo {}
+        reflect.pVertexInputState=&no_input
+        var open=vk.VkPipelineDepthStencilStateCreateInfo {}
+        reflect.pDepthStencilState=&open
+        var add=[vk.VkPipelineColorBlendAttachmentState {blendEnable:1,srcColorBlendFactor:vk.VK_BLEND_FACTOR_ONE,
+            dstColorBlendFactor:vk.VK_BLEND_FACTOR_ONE,colorBlendOp:vk.VK_BLEND_OP_ADD,srcAlphaBlendFactor:vk.VK_BLEND_FACTOR_ZERO,
+            dstAlphaBlendFactor:vk.VK_BLEND_FACTOR_ONE,alphaBlendOp:vk.VK_BLEND_OP_ADD,colorWriteMask:7},
+            vk.VkPipelineColorBlendAttachmentState {}]
+        var adding=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:g.pass.colors,pAttachments:&add[0]}
+        reflect.pColorBlendState=&adding
+        var flat=vk.VkPipelineRasterizationStateCreateInfo {lineWidth:1.0}
+        reflect.pRasterizationState=&flat
+        var rv=vk.VkShaderModuleCreateInfo {codeSize:shaders.display_vert.len as u64*4,pCode:&shaders.display_vert[0]}
+        var rf=vk.VkShaderModuleCreateInfo {codeSize:shaders.reflect_frag.len as u64*4,pCode:&shaders.reflect_frag[0]}
+        var rvm:vk.VkShaderModule=null; var rfm:vk.VkShaderModule=null
+        if g.pipes.make(&rv,&rvm)==0 && g.pipes.make(&rf,&rfm)==0 {
+            var pair=[vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_VERTEX_BIT,module:rvm,pName:"main\0".ptr},
+                vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_FRAGMENT_BIT,module:rfm,pName:"main\0".ptr}]
+            reflect.stageCount=2;reflect.pStages=&pair[0]
+            _=g.pipes.graphics(&reflect,&g.reflect_pipeline,false)
+        }
+        if rvm!=null {g.pipes.keep(rvm)}
+        if rfm!=null {g.pipes.keep(rfm)}
+        // The half-resolution trace it upsamples (A4), on the scene layout.
+        if g.compute {
+            var tc=vk.VkShaderModuleCreateInfo {codeSize:shaders.reflect_comp.len as u64*4,pCode:&shaders.reflect_comp[0]}
+            var tcm:vk.VkShaderModule=null
+            if g.pipes.make(&tc,&tcm)==0 {
+                var stage=vk.VkPipelineShaderStageCreateInfo {stage:vk.VK_SHADER_STAGE_COMPUTE_BIT,module:tcm,pName:"main\0".ptr}
+                var compute=vk.VkComputePipelineCreateInfo {stage:stage,layout:g.light.layout}
+                _=g.pipes.compute(&compute,&g.reflect_trace,false)
+                g.pipes.keep(tcm)
+            }
+        }
+    }
+    if can_gi {
+        // Previous transforms are a fence-protected instance stream. Only
+        // the motion pipeline fetches them. No storage-buffer or 64 KiB cap.
+        var motion_bindings=[bindings[0],bindings[1],bindings[2],bindings[0]]
+        motion_bindings[3].binding=3
+        motion_bindings[2].stride=sizeof(PreviousRows) as u32
+        var motion_attrs=[attributes[0],attributes[2],attributes[3],attributes[4],attributes[5],
+            attributes[6],attributes[7],attributes[9],attributes[10],attributes[12],attributes[0]]
+        motion_attrs[10].binding=3; motion_attrs[10].location=1
+        loop i in 0..3 {
+            motion_attrs[4+i].binding=2; motion_attrs[4+i].offset=(16*i) as u32
+        }
+        var motion_input=input
+        motion_input.pVertexBindingDescriptions=&motion_bindings[0]
+        motion_input.pVertexAttributeDescriptions=&motion_attrs[0]
+        motion_input.vertexAttributeDescriptionCount=11
+        motion_input.vertexBindingDescriptionCount=4
+        var motion_info=info
+        motion_info.layout=g.light.layout; g.light.pass.pipeline(&motion_info)
+        motion_info.pVertexInputState=&motion_input
+        var single=vk.VkPipelineMultisampleStateCreateInfo { rasterizationSamples:1 }
+        motion_info.pMultisampleState=&single
+        var velocity_mask=vk.VkPipelineColorBlendAttachmentState {colorWriteMask:15}
+        var velocity_blend=vk.VkPipelineColorBlendStateCreateInfo {attachmentCount:1,pAttachments:&velocity_mask}
+        motion_info.pColorBlendState=&velocity_blend
+        var pair=stages
+        motion_info.pStages=&pair[0]
+        var c=vk.VkShaderModuleCreateInfo { codeSize:shaders.motion_vert.len as u64*4,pCode:&shaders.motion_vert[0] }
+        var vert:vk.VkShaderModule=null
+        if g.pipes.make(&c,&vert)!=0 { return false }
+        defer g.pipes.keep(vert)
+        c.codeSize=shaders.motion_frag.len as u64*4; c.pCode=&shaders.motion_frag[0]
+        var frag:vk.VkShaderModule=null
+        if g.pipes.make(&c,&frag)!=0 { return false }
+        defer g.pipes.keep(frag)
+        pair[0].module=vert; pair[1].module=frag
+        if !g.pipes.graphics(&motion_info,&g.light.velocity,true) { return false }
+        var mc=vk.VkShaderModuleCreateInfo {codeSize:shaders.remap_motion_vert.len as u64*4,pCode:&shaders.remap_motion_vert[0]}
+        var mv:vk.VkShaderModule=null
+        if g.pipes.make(&mc,&mv)!=0 {return false}
+        defer g.pipes.keep(mv)
+        pair[0].module=mv
+        var ma=[motion_attrs[0],motion_attrs[9],motion_attrs[10]]
+        motion_input.pVertexAttributeDescriptions=&ma[0]; motion_input.vertexAttributeDescriptionCount=3
+        if !g.pipes.graphics(&motion_info,&g.remapped[2],true) { return false }
+    }
+    if can_gi && !g.compositor.history(g.d,&g.f,&g.pipes,&g.light.pass,info,g.light.sets) { return false }
+    info.layout = g.light.layout
+    masks[1].colorWriteMask=15
+    if !g.pipes.graphics(&info,&g.lit,true) { return false }
+    var early:vk.VkShaderModule=null
+    fs.codeSize=shaders.opaque_frag.len as u64*4
+    fs.pCode=&shaders.opaque_frag[0]
+    if g.pipes.make(&fs,&early)!=0 { return false }
+    defer g.pipes.keep(early)
+    stages[1].module=early
+    if !g.pipes.graphics(&info,&g.opaque,true) { return false }
+    var closed=raster
+    closed.frontFace=vk.VK_FRONT_FACE_CLOCKWISE
+    closed.cullMode=vk.VK_CULL_MODE_BACK_BIT
+    var compact:vk.VkShaderModule=null
+    var small=vk.VkShaderModuleCreateInfo { codeSize:shaders.compact_vert.len as u64*4,pCode:&shaders.compact_vert[0] }
+    if g.pipes.make(&small,&compact)!=0 { return false }
+    defer g.pipes.keep(compact)
+    var narrow=input
+    narrow.vertexBindingDescriptionCount=2; narrow.vertexAttributeDescriptionCount=13
+    var batch=variants.Batch {d:g.d,f:&g.f,variants:&g.variants[0],remapped:&g.remapped[0],
+        compact:compact,info:info,closed:closed,input:input,narrow:narrow,attributes:&attributes[0],stages:&stages[0],q:&g.pipes}
+    if !batch.build() {return false}
+    forward_fused(g,info,&stages[0])
+    if can_gi {
+        seed_pair(g,info,0)
+        var depth=vk.VkShaderModuleCreateInfo {codeSize:shaders.depth_frag.len as u64*4,pCode:&shaders.depth_frag[0]}
+        var alpha:vk.VkShaderModule=null
+        if g.pipes.make(&depth,&alpha)==0 {
+            stages[1].module=alpha
+            seed_pair(g,info,4)
+            stages[1].module=early
+            g.pipes.keep(alpha)
+        }
+    }
+    g.indexed_lighting=indexed(g,info,input,&attributes[0],closed,can_gi)
+    stages[0].module=mv; info.pVertexInputState=&input
+    let specialist=[
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.sky_frag.len as u64*4,pCode:&shaders.sky_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.ocean_frag.len as u64*4,pCode:&shaders.ocean_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.coast_frag.len as u64*4,pCode:&shaders.coast_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.coverage_frag.len as u64*4,pCode:&shaders.coverage_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.stack_frag.len as u64*4,pCode:&shaders.stack_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.forward_material_frag.len as u64*4,pCode:&shaders.forward_material_frag[0]}]
+    loop i in 0..specialist.len {
+        var code=specialist[i]
+        var module:vk.VkShaderModule=null
+        if g.pipes.make(&code,&module)!=0 { if i==5 {continue};return false }
+        defer g.pipes.keep(module)
+        stages[1].module=module
+        // Sky, ocean and the coverage diagnostic leave no bounce.
+        masks[1].colorWriteMask=if i==0 || i==1 || i==3 {0 as u32} else {15 as u32}
+        if i==4 { depth.depthTestEnable=1; depth.depthWriteEnable=1; masks[0].blendEnable=0 }
+        if i==3 {
+            depth.depthTestEnable=0; depth.depthWriteEnable=0
+            masks[0].blendEnable=1
+            masks[0].srcColorBlendFactor=vk.VK_BLEND_FACTOR_ONE
+            masks[0].dstColorBlendFactor=vk.VK_BLEND_FACTOR_ONE
+            masks[0].srcAlphaBlendFactor=vk.VK_BLEND_FACTOR_ONE
+            masks[0].dstAlphaBlendFactor=vk.VK_BLEND_FACTOR_ZERO
+        }
+        _=g.pipes.graphics(&info,&g.specialist[i],i!=5)
+    }
+    // Every pipeline above was queued; compile them all on worker threads.
+    if !g.pipes.run(g.scene_pool) { return false }
+    g.warmed=true
+    return true
+}
+

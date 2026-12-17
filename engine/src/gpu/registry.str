@@ -1,0 +1,130 @@
+//! Device-local, immutable packed rows. Frame keys expire on begin.
+//! Retained keys keep their rows pinned until the last user releases them.
+use kit.strata3d.core.material
+use std.mem
+use std.vec
+use std.windows.Win32.System.Memory as winmem
+
+type Block = {
+    stamp:u64=0, touched:u64=0, pins:i64=0, generation:u64=1,
+    count:i64=0, bucket:u32=0, next:u32=0,
+}
+up type Table = {
+    rows:vec.Vec[material.Layers], entries:vec.Vec[Block],
+    buckets:[1024]u32=[0;1024], version:u64=0, budget:i64=8192,
+    hits:u64=0, misses:u64=0, exhausted:u64=0, hand:i64=0,
+}
+up fn Table.new(a:mem.Allocator) -> Table {
+    return Table {rows:vec.Vec.new[material.Layers](a),entries:vec.Vec.new[Block](a)}
+}
+up fn Table.free(t:*Table) { t.rows.free(); t.entries.free() }
+
+fn bucket(rows:*material.Layers,count:i64) -> u32 {
+    let words=rows as *u64
+    var h=count as u64
+    loop i in 0..(count*32) { h=(h^words[i])*%1099511628211 }
+    h=h^(h>>32); h=h^(h>>16)
+    return ((h^(h>>10))&1023) as u32
+}
+
+// Keys are one-based. Compare the full GPU representation on hash hits.
+// A replacement cannot displace anything referenced in the current epoch.
+up fn Table.intern(t:*Table,rows:*material.Layers,count:i64,epoch:u64) -> u32 {
+    if count<1 || count>4 { return 0 }
+    let hash=bucket(rows,count)
+    let bytes=(count*sizeof(material.Layers)) as u64
+    var slot=t.buckets[hash]
+    loop slot!=0 {
+        let e=&t.entries.ptr[slot-1]
+        if e.count==count && winmem.RtlCompareMemory(rows as *u8,&t.rows.ptr[slot-1] as *u8,bytes)==bytes {
+            e.touched=epoch; t.hits+=1; return slot
+        }
+        slot=e.next
+    }
+    var start=t.rows.len
+    var generation:u64=1
+    if start+count<=t.budget && start+count<=material.MAX_LAYERS {
+        t.rows.reserve(count); t.rows.len+=count
+        loop i in 0..count { t.entries.push(Block {}) }
+    } else {
+        loop i in 0..t.entries.len {
+            let j=(t.hand+i)%t.entries.len
+            let old=&t.entries.ptr[j]
+            if old.count!=count || old.touched==epoch || old.pins!=0 { continue }
+            start=j; t.hand=j+1
+            var link=&t.buckets[old.bucket]
+            loop link.*!=j as u32+1 { link=&t.entries.ptr[link.*-1].next }
+            link.*=old.next; generation=old.generation+1
+            break
+        }
+        if start==t.rows.len { t.exhausted+=1; return 0 }
+    }
+    mem.copy_bytes(&t.rows.ptr[start] as *u8,rows as *u8,bytes as i64)
+    t.version+=1; t.misses+=1
+    t.entries.ptr[start]=Block {stamp:t.version,touched:epoch,count:count,bucket:hash,next:t.buckets[hash],generation:generation}
+    t.buckets[hash]=start as u32+1
+    return start as u32+1
+}
+
+up fn Table.pin(t:*Table,slot:u32,device:u64) -> material.LayerId {
+    let e=&t.entries.ptr[slot-1]
+    e.pins+=1
+    return material.LayerId {slot:slot,device:device,generation:e.generation}
+}
+up fn Table.valid(t:*Table,key:material.LayerId,device:u64) -> bool {
+    if key.device!=device || key.slot==0 || key.slot as i64>t.entries.len { return false }
+    let e=&t.entries.ptr[key.slot-1]
+    return e.pins>0 && e.generation==key.generation
+}
+up fn Table.release(t:*Table,key:material.LayerId,device:u64) -> bool {
+    if !t.valid(key,device) { return false }
+    let e=&t.entries.ptr[key.slot-1]
+    e.pins-=1
+    if e.pins==0 { e.generation+=1 }
+    return true
+}
+up fn Table.touch(t:*Table,key:material.LayerId,epoch:u64) { t.entries.ptr[key.slot-1].touched=epoch }
+
+// Coalesce consecutive dirty blocks, respecting Vulkan's 64 KiB command limit.
+up fn Table.range(t:*Table,since:u64,cursor:*i64) -> i64 {
+    loop cursor.*<t.entries.len && t.entries.ptr[cursor.*].stamp<=since { cursor.*+=1 }
+    var end=cursor.*
+    loop end<t.entries.len {
+        let e=&t.entries.ptr[end]
+        if e.stamp<=since || end+e.count-cursor.*>256 { break }
+        end+=e.count
+    }
+    return end
+}
+
+test "material ABI, split uploads, pinning and generation rejection" {
+    assert(sizeof(material.Layers)==256 && offsetof(material.Layers,projection)==144 && offsetof(material.Layers,emission)==240)
+    var t=Table.new(&mem.heap); defer t.free()
+    var r=material.Layers {}
+    t.budget=1024
+    loop i in 0..1024 {
+        r.params[0]=i as f32
+        assert(t.intern(&r,1,1)==i as u32+1)
+    }
+    let k=t.pin(1,77)
+    assert(t.valid(k,77) && !t.valid(k,76))
+    var cursor=0
+    loop i in 0..4 {
+        let end=t.range(0,&cursor)
+        assert(end-cursor==256)
+        cursor=end
+    }
+    r.params[0]=1024.0
+    assert(t.intern(&r,1,1)==0 && t.intern(&r,1,2)==2)
+    cursor=0
+    let end=t.range(1024,&cursor)
+    assert(cursor==1 && end==2)
+    assert(t.release(k,77) && !t.valid(k,77))
+    var rows=[material.Layers {};4]
+    t.budget=2048
+    loop i in 0..128 {
+        rows[2].params[1]=i as f32
+        assert(t.intern(&rows[0],4,2)!=0)
+    }
+    assert(t.rows.len==1536)
+}

@@ -1,0 +1,29 @@
+VIEW plan=4071 hybridExclusion= history=true flat=0 signs=0 canvas=6 ui=false
+IMPORT pass=0 mask=1
+PASS 0 clusters inputs=0 last=7 scratch=-1 0x0 fmt=0 samples=1 colors=0 storage->shader owner=grid
+IMPORT pass=1 mask=1
+PASS 1 atlas inputs=0 last=7 scratch=-1 2048x1024 fmt=83 samples=1 colors=1 color->sample owner=atlas
+IMPORT pass=2 mask=1
+PASS 2 motion inputs=0 last=8 scratch=0 1920x1080 fmt=97 samples=1 colors=1 color->sample owner=ping-pong
+IMPORT pass=3 mask=1
+PASS 3 hybrid inputs=3 last=7 scratch=0 1920x1080 fmt=97 samples=1 colors=4 color->sample owner=lighting
+PASS 4 half inputs=2048 last=6 scratch=0 960x540 fmt=97 samples=1 colors=1 color->sample owner=lighting
+PASS 5 quarter inputs=32 last=6 scratch=0 480x270 fmt=97 samples=1 colors=1 color->sample owner=lighting
+PASS 6 horizon inputs=2144 last=7 scratch=0 960x540 fmt=97 samples=1 colors=1 color->sample owner=lighting
+IMPORT pass=7 mask=1
+PASS 7 world inputs=2179 last=8 scratch=-1 1920x1080 fmt=97 samples=1 colors=1 color->sample owner=scene
+IMPORT pass=8 mask=6
+PASS 8 temporal inputs=260 last=9 scratch=0 1920x1080 fmt=97 samples=1 colors=1 color->sample owner=ping-pong
+PASS 9 display inputs=512 last=9 scratch=-1 1920x1080 fmt=44 samples=1 colors=1 color->present owner=swapchain
+COUNTERS vendor=4318 device=7041 driver=2437824512 textureLimit=536870912 anisotropy=8 lodPixels=0
+COUNTERS scene=3 submitted=17 rejected=0 lights=3 sunLights=1 assigned=7 dropped=1 shadowSize=512 cascades=1 scale=100 requestSamples=1 requestVsync=0 displayW=1920 displayH=1080
+COUNTERS effects=4191 reasons=0 actualFlags=803 materialRows=16 reduced=0
+COUNTERS presentMode=0 samples=1 width=1920 height=1080
+COUNTERS plan=4071 rebuilds=1 history=1 filter=2
+COUNTERS cacheRead=29455171
+COUNTERS cpuAllocations=0 cpuBytes=0 cpuPeak=367392 activeThreads=0 parallelNs=0 workNs=0
+COUNTERS workers=0 pipelineUs=82232 workGroups=2 masked=0 layered=0 standard=1 coat=1 advanced=0 unlit=0
+COUNTERS shadowPixels=1578440 partialTiles=1 evictions=0
+COUNTERS draws=17 switches=9 bindings=8 triangles=65920 shadowTriangles=132880 shadowViews=7
+COUNTERS resident=305048304 targets=258113536 textures=4 allocations=0 uploadBytes=343776 uploadUs=5421
+COUNTERS ia=264728 vs=294440 fs=13042438

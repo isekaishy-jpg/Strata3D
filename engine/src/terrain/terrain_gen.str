@@ -48,6 +48,16 @@ up type TrailPoint = {
     falloff: f64 = 3.2,
 }
 
+/// Pads and paint stamps by grid cell, each cell's list in recipe order, so a height sample
+/// applies only the stamps that can reach it, in the same order as a full scan. Built for the
+/// lengths and `stamp_serial` it records; `eval_height` scans everything when they differ.
+up type StampIndex = {
+    pads_len: i64 = 0, paints_len: i64 = 0, serial: u64 = 0,
+    ox: f64 = 0.0, oz: f64 = 0.0, cell: f64 = 16.0, nx: i64 = 0, nz: i64 = 0,
+    pad_start: vec.Vec[i32], pad_items: vec.Vec[i32],
+    paint_start: vec.Vec[i32], paint_items: vec.Vec[i32],
+}
+
 up type TerrainRecipe = {
     alloc: mem.Allocator,
     style: TerrainStyle = TerrainStyle.BreakwaterReach,
@@ -59,9 +69,111 @@ up type TerrainRecipe = {
     paint_stamps: vec.Vec[PaintStamp],
     trail: vec.Vec[TrailPoint],
     vol_ops: sf.FieldRecipe,   // 3D volumetric additions & cuts (arch, tunnel, cave, culvert, edits)
+    // Bumped whenever a stamp is added or removed (see `index_stamps`). A copy of a recipe must
+    // set `stamp_index` to null and index its own stamps.
+    stamp_serial: u64 = 0,
+    stamp_index: ?*StampIndex = null,
+}
+
+fn StampIndex.free(ix: *StampIndex) {
+    ix.pad_start.free(); ix.pad_items.free(); ix.paint_start.free(); ix.paint_items.free()
+}
+
+/// Drops the stamp index (a copy that shares the original's index calls this before its own).
+up fn TerrainRecipe.drop_stamp_index(r: *TerrainRecipe) {
+    let ix = r.stamp_index
+    if ix != null {
+        ix.free()
+        mem.free_array[StampIndex](&mem.heap, ix, 1)
+    }
+    r.stamp_index = null
+}
+
+fn stamp_index_current(r: *TerrainRecipe) -> ?*StampIndex {
+    let ix = r.stamp_index
+    if ix == null || ix.pads_len != r.pads.len || ix.paints_len != r.paint_stamps.len || ix.serial != r.stamp_serial { return null }
+    return ix
+}
+
+// Counting pass (`fill` false) or filling pass over cells `[x0..x1] x [z0..z1]` of item `k`.
+fn stamp_cells(ix: *StampIndex, x: f64, z: f64, reach: f64, k: i32, start: *vec.Vec[i32], items: *vec.Vec[i32], fill: bool, at: *vec.Vec[i32]) {
+    let x0 = math.floor((x - reach - ix.ox) / ix.cell) as i64
+    let x1 = math.floor((x + reach - ix.ox) / ix.cell) as i64
+    let z0 = math.floor((z - reach - ix.oz) / ix.cell) as i64
+    let z1 = math.floor((z + reach - ix.oz) / ix.cell) as i64
+    loop cz in math.max_i64(0, z0)..(math.min_i64(ix.nz - 1, z1) + 1) {
+        loop cx in math.max_i64(0, x0)..(math.min_i64(ix.nx - 1, x1) + 1) {
+            let c = cz * ix.nx + cx
+            if fill {
+                items.ptr[at.ptr[c] as i64] = k
+                at.ptr[c] += 1
+            } else {
+                start.ptr[c + 1] += 1
+            }
+        }
+    }
+}
+
+/// Indexes the pads and paint stamps for `eval_height`. Call on the thread that owns the recipe,
+/// before sampling work starts (a build reads the index from many threads, never writes it).
+/// Cheap when nothing changed.
+up fn TerrainRecipe.index_stamps(r: *TerrainRecipe) {
+    if stamp_index_current(r) != null { return }
+    r.drop_stamp_index()
+    let n_pads = r.pads.len
+    let n_paints = r.paint_stamps.len
+    if n_pads + n_paints < 8 { return }   // a scan is as cheap
+    // Bounds of every stamp's reach, inactive ones too (undo and redo only flip `active`).
+    // The margin keeps a sample on the very edge of a reach inside its cells.
+    let margin = 0.001
+    var lo_x = 1e300; var lo_z = 1e300; var hi_x = -1e300; var hi_z = -1e300
+    loop i in 0..n_pads {
+        let p = &r.pads.ptr[i]; let e = p.radius + p.falloff + margin
+        lo_x = math.min_f64(lo_x, p.x - e); hi_x = math.max_f64(hi_x, p.x + e)
+        lo_z = math.min_f64(lo_z, p.z - e); hi_z = math.max_f64(hi_z, p.z + e)
+    }
+    loop i in 0..n_paints {
+        let p = &r.paint_stamps.ptr[i]; let e = p.radius + margin
+        lo_x = math.min_f64(lo_x, p.x - e); hi_x = math.max_f64(hi_x, p.x + e)
+        lo_z = math.min_f64(lo_z, p.z - e); hi_z = math.max_f64(hi_z, p.z + e)
+    }
+    if !(hi_x - lo_x < 1e9 && hi_z - lo_z < 1e9) { return }   // non-finite or absurd: keep scanning
+    let ix = mem.alloc_array[StampIndex](&mem.heap, 1)
+    ix.* = StampIndex { pads_len: n_pads, paints_len: n_paints, serial: r.stamp_serial, ox: lo_x, oz: lo_z,
+        pad_start: vec.Vec.new[i32](&mem.heap), pad_items: vec.Vec.new[i32](&mem.heap),
+        paint_start: vec.Vec.new[i32](&mem.heap), paint_items: vec.Vec.new[i32](&mem.heap) }
+    loop {
+        ix.nx = ((hi_x - lo_x) / ix.cell) as i64 + 1
+        ix.nz = ((hi_z - lo_z) / ix.cell) as i64 + 1
+        if ix.nx * ix.nz <= 65536 { break }
+        ix.cell *= 2.0
+    }
+    let cells = ix.nx * ix.nz
+    var at = vec.Vec.new[i32](&mem.heap); defer at.free()
+    loop pass in 0..2 {
+        let start = if pass == 0 { &ix.pad_start } else { &ix.paint_start }
+        let items = if pass == 0 { &ix.pad_items } else { &ix.paint_items }
+        let n = if pass == 0 { n_pads } else { n_paints }
+        start.reserve(cells + 1); start.len = cells + 1
+        loop c in 0..(cells + 1) { start.ptr[c] = 0 }
+        loop i in 0..n {
+            if pass == 0 { let p = &r.pads.ptr[i]; stamp_cells(ix, p.x, p.z, p.radius + p.falloff + margin, i as i32, start, items, false, &at) } else { let p = &r.paint_stamps.ptr[i]; stamp_cells(ix, p.x, p.z, p.radius + margin, i as i32, start, items, false, &at) }
+        }
+        loop c in 0..cells { start.ptr[c + 1] += start.ptr[c] }
+        let total = start.ptr[cells] as i64
+        items.reserve(total); items.len = total
+        at.len = 0; at.reserve(cells); at.len = cells
+        loop c in 0..cells { at.ptr[c] = start.ptr[c] }
+        // Ascending `i` keeps every cell's list in recipe order.
+        loop i in 0..n {
+            if pass == 0 { let p = &r.pads.ptr[i]; stamp_cells(ix, p.x, p.z, p.radius + p.falloff + margin, i as i32, start, items, true, &at) } else { let p = &r.paint_stamps.ptr[i]; stamp_cells(ix, p.x, p.z, p.radius + margin, i as i32, start, items, true, &at) }
+        }
+    }
+    r.stamp_index = ix
 }
 
 up fn TerrainRecipe.destroy(r: *TerrainRecipe) {
+    r.drop_stamp_index()
     r.pads.free()
     r.paint_stamps.free()
     r.trail.free()
@@ -195,8 +307,25 @@ up fn TerrainRecipe.eval_height(r: *TerrainRecipe, x: f64, z: f64, out_mat: *i32
         }
     }
 
+    // The stamps that can reach (x, z): one cell of the index, or all of them.
+    let ix = stamp_index_current(r)
+    var pad_from: i64 = 0; var pad_to: i64 = r.pads.len
+    var paint_from: i64 = 0; var paint_to: i64 = r.paint_stamps.len
+    if ix != null {
+        let cx = math.floor((x - ix.ox) / ix.cell) as i64
+        let cz = math.floor((z - ix.oz) / ix.cell) as i64
+        if cx < 0 || cz < 0 || cx >= ix.nx || cz >= ix.nz {
+            pad_to = 0; paint_to = 0
+        } else {
+            let c = cz * ix.nx + cx
+            pad_from = ix.pad_start.ptr[c] as i64; pad_to = ix.pad_start.ptr[c + 1] as i64
+            paint_from = ix.paint_start.ptr[c] as i64; paint_to = ix.paint_start.ptr[c + 1] as i64
+        }
+    }
+
     // 2. Apply ordered FlattenPad stamps (pads override trail at pinned junctions/entrances)
-    loop i in 0..r.pads.len {
+    loop k in pad_from..pad_to {
+        let i = if ix != null { ix.pad_items.ptr[k] as i64 } else { k }
         let p = r.pads.ptr[i]
         if !p.active { continue }
         let dx = x - p.x; let dz = z - p.z
@@ -210,7 +339,8 @@ up fn TerrainRecipe.eval_height(r: *TerrainRecipe, x: f64, z: f64, out_mat: *i32
     }
 
     // 3. Apply ordered PaintMaterial stamps (override surface material without changing elevation)
-    loop i in 0..r.paint_stamps.len {
+    loop k in paint_from..paint_to {
+        let i = if ix != null { ix.paint_items.ptr[k] as i64 } else { k }
         let ps = r.paint_stamps.ptr[i]
         if !ps.active { continue }
         let dx = x - ps.x; let dz = z - ps.z

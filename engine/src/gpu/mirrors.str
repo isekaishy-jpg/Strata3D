@@ -1,0 +1,208 @@
+//! Single-queue cube and planar recording. Capture state stays separate from view history.
+use kit.strata3d.core.reflections as refs
+use kit.vk.api as vk
+use kit.strata3d.gpu.rendering
+use kit.strata3d.gpu.barriers
+use kit.strata3d.gpu.display
+use kit.strata3d.gpu.sampling
+use kit.strata3d.gpu.resources.History
+
+use kit.strata3d.core.environment
+use kit.strata3d.core.material
+use kit.strata3d.gpu.resources.Lighting
+
+// Scratch has no readers outside its own submission. Growing it after
+// the capture fence does not invalidate any published cube or plane.
+up fn drop_target[Device](g:*Device) {
+    let c=&g.live
+    c.target=rendering.Target {}
+    loop i in 0..8 {
+        let s=&c.slots[i]
+        if s.pool!=null {g.f.destroyDescriptorPool(g.d,s.pool,null);s.pool=null;s.set=null}
+    }
+    g.release_image(&c.hdr);g.release_image(&c.depth);g.release_image(&c.ms)
+    c.capacity=0
+}
+fn scratch[Device](g:*Device,n:u32) -> bool {
+    let c=&g.live
+    if c.capacity>=n {return true}
+    drop_target(g)
+    defer {if c.capacity==0 {drop_target(g)}}
+    if !g.image_samples(&c.hdr,display.FORMAT,vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT|vk.VK_IMAGE_USAGE_SAMPLED_BIT,
+        vk.VK_IMAGE_ASPECT_COLOR_BIT,1,n,n) {return false}
+    if !g.image_samples(&c.depth,vk.VK_FORMAT_D32_SFLOAT,vk.VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        vk.VK_IMAGE_ASPECT_DEPTH_BIT,g.samples,n,n) {return false}
+    c.target=rendering.Target {depth:c.depth.view,depth_image:c.depth.handle}
+    c.target.colors[0]=c.hdr.view; c.target.images[0]=c.hdr.handle
+    if g.samples>1 {
+        if !g.image_samples(&c.ms,display.FORMAT,vk.VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,vk.VK_IMAGE_ASPECT_COLOR_BIT,g.samples,n,n) {return false}
+        c.target.colors[0]=c.ms.view; c.target.images[0]=c.ms.handle
+        c.target.resolve=c.hdr.view; c.target.resolve_image=c.hdr.handle
+    }
+    c.capacity=n
+    return true
+}
+up fn capture_target[Device](g:*Device,plane:bool) -> bool {
+    let c=&g.live; let frame=&c.frame
+    if !refs.valid(c.slot) || !refs.supported(c.side,plane) {return false}
+    let s=&c.slots[c.slot]
+    if s.side!=0 && (s.diffuse!=c.diffuse || s.side!=c.side || s.owner!=c.owner || s.plane!=plane) {return false}
+    if frame.pool==null {
+        var pool=vk.VkCommandPoolCreateInfo {queueFamilyIndex:g.family}
+        if g.f.createCommandPool(g.d,&pool,null,&frame.pool)!=0 {return false}
+    }
+    if frame.cmd==null {
+        var alloc=vk.VkCommandBufferAllocateInfo {commandPool:frame.pool,commandBufferCount:1}
+        if g.f.allocateCommandBuffers(g.d,&alloc,&frame.cmd)!=0 {return false}
+    }
+    if !scratch(g,c.side) {return false}
+    if s.storage.handle==null {
+        if c.diffuse {
+            if !g.buffer(&s.storage,6*refs.pixels(c.side),vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
+                g.release_buffer(&s.storage);return false
+            }
+        } else if !g.local_buffer(&s.storage,refs.bytes(c.side,plane),vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
+            g.release_buffer(&s.storage);return false
+        }
+        s.diffuse=c.diffuse
+        s.side=c.side;s.owner=c.owner;s.plane=plane
+    }
+    if !plane && !c.diffuse && s.pool==null && !g.light.bind_image(g.d,&g.f,c.hdr.view,c.hdr.view,[c.hdr.view;3],s.storage.handle,s.storage.size,
+        s.storage.handle,s.storage.size,&s.pool,&s.set) {
+        if s.pool!=null {g.f.destroyDescriptorPool(g.d,s.pool,null);s.pool=null}
+        return false
+    }
+    return true
+}
+
+// Place variable payloads between light tables and the packet area. The
+// fixed tail is 256 DFG rows, camera, offsets and 164 climate rows.
+up fn publish[Device](g:*Device,t:*Lighting,cmd:vk.VkCommandBuffer,mask:u64,probe:u64,first:bool,second:bool,plane:bool) {
+    let tail=t.grid.size-refs.TAIL
+    var pos=tail-t.grid.row_base-t.capture_bytes
+    var info=[0 as u32;4]
+    if first {
+        loop k in 0..(if second {2} else {1}) {
+            let s=&g.live.slots[if k==0 {g.reflections.first} else {g.reflections.second}]
+            let offset=if k==0 {probe} else {probe+(sizeof(environment.Probe)+80+sizeof(material.Decal)*256) as u64}
+            let bytes=refs.sharp(s.side)
+            var areas=[vk.VkBufferCopy {dstOffset:offset,size:32864},
+                vk.VkBufferCopy {srcOffset:refs.HEADER+6*refs.pixels(s.side),dstOffset:pos,size:bytes},
+                vk.VkBufferCopy {srcOffset:32864,dstOffset:tail,size:4096}]
+            if bytes==0 {areas[1]=areas[2]}
+            let count=1+(if k==0 {1} else {0})+(if bytes>0 {1} else {0})
+            g.f.cmdCopyBuffer(cmd,s.storage.handle,t.grid.handle,count as u32,&areas[0])
+            info[k]=((pos-mask)/16) as u32
+            pos+=bytes
+        }
+    }
+    if plane {
+        let s=&g.live.slots[g.reflections.plane]
+        var regions=[vk.VkBufferCopy {dstOffset:tail+4096,size:64},
+            vk.VkBufferCopy {srcOffset:64,dstOffset:pos,size:refs.pixels(s.side)}]
+        g.f.cmdCopyBuffer(cmd,s.storage.handle,t.grid.handle,2,&regions[0])
+        info[2]=((pos-mask)/16) as u32;info[3]=s.side
+    }
+    g.update(cmd,t.grid.handle,tail+4160,16,&info[0] as *u8)
+}
+up fn capture_barrier[Device](g:*Device,cmd:vk.VkCommandBuffer) {
+    let stages=vk.VK_PIPELINE_STAGE_TRANSFER_BIT|vk.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    let access=vk.VK_ACCESS_TRANSFER_READ_BIT|vk.VK_ACCESS_TRANSFER_WRITE_BIT|vk.VK_ACCESS_SHADER_READ_BIT|vk.VK_ACCESS_SHADER_WRITE_BIT
+    var barrier=vk.VkMemoryBarrier {srcAccessMask:access,dstAccessMask:access}
+    barriers.global(&g.f,cmd,stages,stages,&barrier)
+}
+// One direct-lit face per submission. No presentation, CPU readback,
+// global wait or use of the primary view's temporal and shadow targets.
+up fn capture_submit[Device](g:*Device,plane:bool) -> bool {
+    let c=&g.live
+    if !c.recording || c.pending || g.light.filter_probe==null || g.translucent.items.len!=0 || g.visibility_trial ||
+        g.upload_depth>0 || !capture_target(g,plane) {return false}
+    let frame=&c.frame
+    let cmd=frame.cmd
+    let side=c.side;let slot=&c.slots[c.slot]
+    let w=g.width; let h=g.height; let plan=g.plan; let history=g.history
+    let taa=g.taa; let shadows=g.shadows; let indirect=g.indirect; let profile=g.profile.enabled
+    let trim=g.trim_limit; let finish=g.finish; let heat=g.heatmap; let coverage=g.coverage
+    let quiet=g.quiet_frames; let cluster=g.clustered
+    defer {
+        g.width=w; g.height=h; g.plan=plan; g.history=history
+        g.taa=taa; g.shadows=shadows; g.indirect=indirect; g.profile.enabled=profile
+        g.trim_limit=trim; g.finish=finish; g.heatmap=heat; g.coverage=coverage
+        g.quiet_frames=quiet; g.clustered=cluster
+    }
+    g.width=c.capacity; g.height=c.capacity; g.history=History {}; g.taa=false; g.indirect=false; g.shadows=false
+    g.trim_limit=0; g.profile.enabled=false; g.finish.enabled=false; g.heatmap=false; g.coverage=false; g.clustered=false
+    let needed=g.stream_size(0)
+    if frame.stream.size<needed {
+        g.release_buffer(&frame.stream)
+        if !g.buffer(&frame.stream,needed*2,vk.VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {return false}
+    }
+    if g.f.resetCommandPool(g.d,frame.pool,0)!=0 {return false}
+    var begin=vk.VkCommandBufferBeginInfo {flags:vk.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}
+    if g.f.beginCommandBuffer(cmd,&begin)!=0 {return false}
+    g.open_ring(&frame.ring)
+    defer g.close_ring()
+    var accepted=false
+    defer {if !accepted {g.drop_light(&c.lighting); frame.stream.retained=0}}
+    var screen=vk.VkViewport {width:side as f32,height:side as f32,maxDepth:1.0}
+    var rect=vk.VkRect2D {extent:vk.VkExtent2D {width:side,height:side}}
+    g.f.cmdSetViewport(cmd,0,1,&screen); g.f.cmdSetScissor(cmd,0,1,&rect)
+    // Profile is suppressed for the shared main-view helpers below.
+    g.profile.enabled=profile
+    c.clock.begin(g.d,&g.f,cmd,&g.profile,if plane {7} else {slot.face+1})
+    g.profile.enabled=false
+    g.record_edits(cmd,&frame.stream,0)
+    // A mirror reverses winding. The source is a transient capture list.
+    if plane {loop i in 0..g.draws.len {g.draws.ptr[i].cull=false}}
+    frame.queries.labelled=false
+    if !g.prepare_meshes(cmd,&frame.stream,0,&c.lighting,0,0,side,side,&frame.queries) {return false}
+    var clears=[vk.VkClearValue {};3]
+    g.begin_rendering(cmd,&g.pass,&c.target,rect,&clears[0])
+    g.mesh_pass(cmd,&frame.stream,0,&c.lighting,false,false)
+    g.end_rendering(cmd)
+    let read=vk.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    let transfer=vk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+    capture_barrier(g,cmd)
+    sampling.transition(&g.f,cmd,c.hdr.handle,0,1,read,transfer)
+    var region=vk.VkBufferImageCopy {bufferOffset:if plane {64 as u64} else {(if slot.diffuse {0 as u64} else {refs.HEADER})+slot.face as u64*refs.pixels(side)},
+        imageSubresource:vk.VkImageSubresourceLayers {aspectMask:vk.VK_IMAGE_ASPECT_COLOR_BIT,layerCount:1},
+        imageExtent:vk.VkExtent3D {width:side,height:side,depth:1}}
+    g.f.cmdCopyImageToBuffer(cmd,c.hdr.handle,transfer,slot.storage.handle,1,&region)
+    sampling.transition(&g.f,cmd,c.hdr.handle,0,1,transfer,read)
+    if plane {
+        g.update(cmd,slot.storage.handle,0,64,&g.camera as *u8)
+    } else if slot.diffuse {
+        var barrier=vk.VkMemoryBarrier {srcAccessMask:vk.VK_ACCESS_TRANSFER_WRITE_BIT,dstAccessMask:vk.VK_ACCESS_HOST_READ_BIT}
+        barriers.global(&g.f,cmd,vk.VK_PIPELINE_STAGE_TRANSFER_BIT,vk.VK_PIPELINE_STAGE_HOST_BIT,&barrier)
+    } else if slot.face==5 {
+        let p=slot.origin; let b=slot.extent
+        var bounds=[[p.x as f32,p.y as f32,p.z as f32,1.0],[b.x as f32,b.y as f32,b.z as f32,side as f32]]
+        g.update(cmd,slot.storage.handle,0,32,&bounds[0] as *u8)
+        capture_barrier(g,cmd)
+        g.f.cmdBindPipeline(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.filter_probe)
+        g.f.cmdBindDescriptorSets(cmd,vk.VK_PIPELINE_BIND_POINT_COMPUTE,g.light.layout,0,1,&slot.set,0,null)
+        g.f.cmdDispatch(cmd,9,1,1)
+    }
+    capture_barrier(g,cmd)
+    c.clock.end(&g.f,cmd)
+    frame.queries.close_labels(&g.f,cmd)
+    if g.f.endCommandBuffer(cmd)!=0 {return false}
+    let value=g.gfx.submit(&g.f,g.queue,frame.cmd,null,0,&g.xfer,g.xfer.submitted,null)
+    if value==0 {return false}
+    frame.value=value
+    g.skins.submitted()
+    c.lighting.fresh_atlas=false
+    g.edits.len=0; g.edit_bytes.len=0; g.range_writes.len=0
+    if c.lighting.profile_pending!=0 {c.lighting.profile_stamp=c.lighting.profile_pending;c.lighting.profile_pending=0}
+    if c.lighting.optics_recorded {c.lighting.optics_ready=true;c.lighting.optics_recorded=false}
+    if g.visible.len>0 {c.lighting.uploaded=g.catalog.version}
+    c.lighting.grid.retained=0; c.lighting.grid.row_count=0
+    g.timeline.submission+=1;c.clock.submission=g.timeline.submission
+    accepted=true; c.pending=true; c.submitted+=1; g.latest_reader=2
+    if !plane {slot.face=(slot.face+1)%6}
+    if slot.face==0 {slot.complete=true;slot.generation+=1}
+    if c.slot==0 && !plane && !slot.diffuse {c.cube=slot.complete;c.face=slot.face}
+    if c.slot==1 && plane {c.plane=true}
+    return true
+}
+

@@ -1,0 +1,103 @@
+//! Known mirror, thin obstacles, a disappearing emitter and a moving camera.
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.render.render
+use kit.strata3d.gpu.framegraph as graph
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.openpbr.surface as op
+use std.math as m
+use kit.math.linalg as v
+use std.fmt
+
+fn wall() -> geometry.Mesh {
+    var mesh=geometry.Mesh.new()
+    loop j in 0..4 {
+        let x=if j%2==0 { -1.0 } else {1.0}
+        let y=if j<2 { -1.0 } else {1.0}
+        _=mesh.add(v.vec3(x,y,0.0),v.vec3(0.0,0.0,-1.0),v.vec3(1.0,0.0,0.0),x,y)
+    }
+    mesh.face(0,2,1);mesh.face(1,2,3)
+    return mesh
+}
+
+fn radiance(x: u16) -> f64 {
+    let b = x as u32
+    let e = b >> 10
+    if e >= 31 { return 1.0e12 }
+    if e == 0 { return b as f64 / 16777216.0 }
+    return m.f32_from_bits(((e+112)<<23) | ((b&1023)<<13)) as f64
+}
+
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(321,181) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    var mesh=wall();defer mesh.destroy()
+    let id=g.upload(&mesh)
+    if id==null {return 3}
+    g.taa=false;g.indirect=false;g.ssgi=false;g.occlusion=false;g.shadows=false
+    g.capture_hdr=true;g.profile.enabled=true
+    fmt.println("mode,tick,red_above_threshold,peak_red,green,red,passes,horizon_us,hierarchy_us,gpu_us,prior")
+    loop mode in 0..6 {
+        g.trace=mode!=0;g.trace_debug=mode==1 || mode==3
+        g.taa=mode>=4;g.stable_history=true
+        g.indirect=mode==5;g.ssgi=mode==5;g.occlusion=mode==5
+        g.cut_history()
+        var previous=0.0
+        loop tick in 0..22 {
+            let x=if tick<4 {0.0} else {0.45*m.sin(0.27*tick as f64)}
+            let cam=render.look_at(v.vec3(x,1.6,-3.0),v.vec3(0.0,0.4,2.0),0.87)
+            if tick==16 {g.cut_history()}
+            r.begin(cam,0)
+            g.scene.clear();g.scene.ambient=1.0
+            var part=material.Instance {}
+            part.x[0]=6.0;part.y=[0.0,0.0,-1.0,0.0];part.z=[0.0,6.0,0.0,2.0]
+            let rough=if tick==2 {0.8 as f32} else {0.12 as f32}
+            if mode==3 {
+                var coat=op.Surface {coat_weight:1.0,coat_roughness:0.08,specular_roughness:0.9}
+                let bound=adapter.bind_opaque(g,&coat,false)
+                if bound==null {return 4}
+                part.surface=bound.surface
+                if !g.enqueue_bound(id,part,bound.key) {return 5}
+            } else {
+                part.surface.base_metalness=1.0;part.surface.specular_roughness=rough
+                let row=[part]
+                if !g.enqueue(id,row[0..1]) {return 6}
+            }
+            var emit=[material.Instance {};3]
+            loop i in 0..3 {
+                let e=&emit[i]
+                e.surface.flags=material.UNLIT;e.surface.base_color=[4.0,0.08,0.02]
+                e.z[3]=3.4;e.y[3]=1.0;e.y[1]=0.96
+                e.x[0]=if i==0 {0.44} else {0.045}
+                e.x[3]=if tick==3 || (tick>=10 && tick<13) {16.0} else {i as f32*1.55}
+            }
+            if !g.enqueue(id,emit[0..3]) {return 7}
+            r.finish()
+            let data=g.linear_pixels()
+            if data==null || r.failed_gpu {return 8}
+            if g.trace && (!g.plan.has(graph.QUARTER) || !g.plan.has(graph.RADIANCE) || g.plan.has(graph.HYBRID)) {return 9}
+            if (mode==5)!=g.plan.has(graph.HORIZON) || (mode>0 && mode<5 && g.plan.screens!=2) {return 10}
+            if mode==4 && (tick==0 || tick==16) && g.plan.prior_valid {return 11}
+            var sum=0.0;var peak=0.0;var hits=0;var red=0.0
+            loop j in 110..181 {loop i in 0..321 {
+                let k=4*(j*321+i)
+                let value=radiance(data[k])
+                let signal=radiance(data[k+1])
+                if value>65504.0 || signal>65504.0 || radiance(data[k+3])>1.0 {return 12}
+                if value>0.10 {hits+=1}
+                red+=value;sum+=signal;peak=m.max_f64(peak,value)
+            }}
+            let f=g.timeline.recent(0)
+            if f==null {return 13}
+            fmt.println("{},{},{},{},{},{},{},{},{},{},{}",mode,tick,hits,peak,sum,red,g.plan.screens,f.horizon_us,f.hierarchy_us,f.gpu_us,g.plan.prior_valid)
+            if g.trace_debug && tick==0 && (hits<20 || peak<0.5) {return 14}
+            if g.trace_debug && tick==3 && hits>0 {return 15}
+            if mode==1 && tick==2 && hits>0 {return 16}
+            if mode==4 && tick==11 && red>previous*1.02 {return 17}
+            previous=red
+        }
+    }
+    return 0
+}

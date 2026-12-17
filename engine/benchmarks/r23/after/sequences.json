@@ -1,0 +1,344 @@
+[
+  {
+    "trial": "reference",
+    "frame": "one.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    }
+  },
+  {
+    "trial": "reference",
+    "frame": "two.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3611408,
+      "mean": 10.2662075617284
+    }
+  },
+  {
+    "trial": "reference",
+    "frame": "three.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3647656,
+      "mean": 10.3782717255015
+    }
+  },
+  {
+    "trial": "study",
+    "frame": "one.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 13,
+      "changed": 845437,
+      "mean": 0.146762273341049
+    }
+  },
+  {
+    "trial": "study",
+    "frame": "two.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 23,
+      "changed": 841390,
+      "mean": 0.147244164737654
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3613887,
+      "mean": 10.263927107446
+    }
+  },
+  {
+    "trial": "study",
+    "frame": "three.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 22,
+      "changed": 866175,
+      "mean": 0.15696216724537
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3644864,
+      "mean": 10.3728004436728
+    }
+  },
+  {
+    "trial": "denoise",
+    "frame": "one.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 13,
+      "changed": 986220,
+      "mean": 0.171726104359568
+    }
+  },
+  {
+    "trial": "denoise",
+    "frame": "two.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 21,
+      "changed": 1020281,
+      "mean": 0.183794246720679
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3612352,
+      "mean": 10.2313240258488
+    }
+  },
+  {
+    "trial": "denoise",
+    "frame": "three.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 39,
+      "changed": 1025658,
+      "mean": 0.191830271026235
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3643961,
+      "mean": 10.3470588589892
+    }
+  },
+  {
+    "trial": "interleaved",
+    "frame": "one.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 14,
+      "changed": 841005,
+      "mean": 0.137476249035494
+    }
+  },
+  {
+    "trial": "interleaved",
+    "frame": "two.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 19,
+      "changed": 851648,
+      "mean": 0.14509765625
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3610894,
+      "mean": 10.2477590904707
+    }
+  },
+  {
+    "trial": "interleaved",
+    "frame": "three.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 29,
+      "changed": 889561,
+      "mean": 0.161371889467593
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3643934,
+      "mean": 10.3674597318673
+    }
+  },
+  {
+    "trial": "stable",
+    "frame": "one.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 27,
+      "changed": 912836,
+      "mean": 0.159854359567901
+    },
+    "standard": {
+      "peak": 26,
+      "changed": 223639,
+      "mean": 0.0303468605324074
+    }
+  },
+  {
+    "trial": "stable",
+    "frame": "two.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 29,
+      "changed": 913979,
+      "mean": 0.161147882908951
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3613795,
+      "mean": 10.2745795958719
+    },
+    "standard": {
+      "peak": 27,
+      "changed": 272176,
+      "mean": 0.0367873505015432
+    }
+  },
+  {
+    "trial": "stable",
+    "frame": "three.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 29,
+      "changed": 944069,
+      "mean": 0.173543475115741
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3645141,
+      "mean": 10.382735701196
+    },
+    "standard": {
+      "peak": 29,
+      "changed": 286714,
+      "mean": 0.041015625
+    }
+  },
+  {
+    "trial": "filtered",
+    "frame": "one.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 119,
+      "changed": 917717,
+      "mean": 0.167031491126543
+    },
+    "standard": {
+      "peak": 119,
+      "changed": 272667,
+      "mean": 0.045293571566358
+    }
+  },
+  {
+    "trial": "filtered",
+    "frame": "two.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 120,
+      "changed": 920362,
+      "mean": 0.168606047453704
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3613372,
+      "mean": 10.2797846739969
+    },
+    "standard": {
+      "peak": 120,
+      "changed": 319989,
+      "mean": 0.0515895061728395
+    }
+  },
+  {
+    "trial": "filtered",
+    "frame": "three.raw",
+    "replay": {
+      "peak": 0,
+      "changed": 0,
+      "mean": 0.0
+    },
+    "highSample": {
+      "peak": 117,
+      "changed": 951443,
+      "mean": 0.181284963348765
+    },
+    "motion": {
+      "peak": 234,
+      "changed": 3645143,
+      "mean": 10.3876481722608
+    },
+    "standard": {
+      "peak": 117,
+      "changed": 327348,
+      "mean": 0.0549827594521605
+    }
+  }
+]

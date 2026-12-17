@@ -1,0 +1,20 @@
+[
+{"trial":"study","build":"base","pairs":3,"GPU total":[3891,4152,4215],"Queued frame":[5167,5522,5685],"Draw preparation":[20,29,52],"CPU record":[110,143,190],"Surface source":[1843,1991,2013],"Horizon AO + GI":[1241,1444,1482]},
+{"trial":"study","build":"candidate","pairs":3,"GPU total":[3893,4150,4257],"Queued frame":[5142,5527,5750],"Draw preparation":[18,23,38],"CPU record":[101,138,212],"Surface source":[1845,1980,2078],"Horizon AO + GI":[1239,1436,1491]},
+{"trial":"texture1","build":"base","pairs":3,"GPU total":[4065,4404,4457],"Queued frame":[5322,5765,6010],"Draw preparation":[20,27,40],"CPU record":[110,156,191],"Surface source":[1950,2091,2145],"Horizon AO + GI":[1243,1384,1468]},
+{"trial":"texture1","build":"candidate","pairs":3,"GPU total":[4061,4300,4435],"Queued frame":[5320,5649,5767],"Draw preparation":[22,27,36],"CPU record":[127,154,167],"Surface source":[1948,2084,2122],"Horizon AO + GI":[1244,1372,1432]},
+{"trial":"texture4","build":"base","pairs":3,"GPU total":[4579,4953,5059],"Queued frame":[5873,6421,6567],"Draw preparation":[20,24,36],"CPU record":[114,143,152],"Surface source":[2279,2547,2663],"Horizon AO + GI":[1362,1519,1562]},
+{"trial":"texture4","build":"candidate","pairs":3,"GPU total":[4574,4831,4964],"Queued frame":[5856,6203,6344],"Draw preparation":[19,25,49],"CPU record":[112,143,157],"Surface source":[2273,2492,2563],"Horizon AO + GI":[1362,1471,1499]},
+{"trial":"full","build":"base","pairs":3,"GPU total":[7394,7757,7864],"Queued frame":[8700,9194,9264],"Draw preparation":[21,26,35],"CPU record":[118,155,173],"Surface source":[1866,2014,2081],"Horizon AO + GI":[4542,4804,4972]},
+{"trial":"full","build":"candidate","pairs":3,"GPU total":[7407,7781,7876],"Queued frame":[8719,9164,9525],"Draw preparation":[22,37,66],"CPU record":[127,159,215],"Surface source":[1869,2020,2057],"Horizon AO + GI":[4551,4797,4993]},
+{"trial":"far-sky","build":"base","pairs":3,"GPU total":[3932,4187,4226],"Queued frame":[5128,5489,5868],"Draw preparation":[19,26,39],"CPU record":[104,146,198],"Surface source":[1867,2004,2028],"Horizon AO + GI":[1252,1381,1453]},
+{"trial":"far-sky","build":"candidate","pairs":3,"GPU total":[3935,4178,4203],"Queued frame":[5115,5462,5497],"Draw preparation":[18,24,51],"CPU record":[100,137,159],"Surface source":[1865,2005,2032],"Horizon AO + GI":[1252,1383,1465]},
+{"trial":"far-water","build":"base","pairs":3,"GPU total":[3936,4219,4290],"Queued frame":[5148,5660,5804],"Draw preparation":[20,25,32],"CPU record":[111,142,151],"Surface source":[1867,2012,2063],"Horizon AO + GI":[1253,1444,1502]},
+{"trial":"far-water","build":"candidate","pairs":3,"GPU total":[3901,4172,4190],"Queued frame":[5088,5475,5614],"Draw preparation":[19,24,40],"CPU record":[105,142,225],"Surface source":[1849,1993,2025],"Horizon AO + GI":[1241,1408,1498]},
+{"trial":"simple","build":"base","pairs":3,"GPU total":[606,714,749],"Queued frame":[1679,1879,1956],"Draw preparation":[16,18,26],"CPU record":[31,46,60],"Surface source":[0,1,1],"Horizon AO + GI":[1,1,2]},
+{"trial":"simple","build":"candidate","pairs":3,"GPU total":[633,641,772],"Queued frame":[1708,1911,1966],"Draw preparation":[16,19,22],"CPU record":[30,43,59],"Surface source":[0,1,1],"Horizon AO + GI":[1,1,1]},
+{"trial":"instances-edit","build":"base","pairs":3,"GPU total":[366,369,473],"Queued frame":[1803,1960,2140],"Draw preparation":[141,194,214],"CPU record":[247,300,350],"Surface source":[0,1,1],"Horizon AO + GI":[1,1,2]},
+{"trial":"instances-edit","build":"candidate","pairs":3,"GPU total":[386,390,522],"Queued frame":[1829,2110,2270],"Draw preparation":[148,214,252],"CPU record":[263,330,352],"Surface source":[1,1,1],"Horizon AO + GI":[1,1,1]},
+{"trial":"instances100k","build":"base","pairs":3,"GPU total":[1343,1515,1567],"Queued frame":[4952,5417,5803],"Draw preparation":[1287,1544,1695],"CPU record":[1179,1278,1411],"Surface source":[1,1,1],"Horizon AO + GI":[1,1,2]},
+{"trial":"instances100k","build":"candidate","pairs":3,"GPU total":[1422,1579,1636],"Queued frame":[5157,5685,5799],"Draw preparation":[1300,1672,1912],"CPU record":[1189,1360,1533],"Surface source":[0,1,1],"Horizon AO + GI":[1,1,1]}
+]

@@ -1,0 +1,129 @@
+#version 450
+// Headless one-emitter trial. Two device barriers separate the scans
+// from compact + birth. All sorting and vertex expansion stay on device.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Constants {
+    uint phase, capacity, requested, reset;
+    float radius;
+    uint run, src, counter;
+} pc;
+layout(std430,set=0,binding=1) buffer Pool {
+    uvec4 draw;     // VkDrawIndirectCommand
+    uvec4 counts;   // survivors, RNG before births, RNG after births, dropped
+    uvec4 events;   // collisions, births, deaths, reserved
+    uvec4 groups[64];
+    vec4 position[8192],velocity[8192],nextP[8192],nextV[8192];
+    uint localRank[8192];
+    uvec2 keys[16384];
+    vec4 quad[8192*7];
+} s;
+shared uvec2 prefix[128];
+shared uvec2 order[128];
+uint advance(uint state,uint n) {
+    uint a=1664525u,b=1013904223u;
+    while(n!=0u) {
+        if((n&1u)!=0u) state=a*state+b;
+        b+=a*b; a*=a; n>>=1;
+    }
+    return state;
+}
+float noise(inout uint state) {
+    state=state*1664525u+1013904223u;
+    return float(state>>8u)/8388608.-1.;
+}
+bool beforeKey(uvec2 a,uvec2 b) {return a.x>b.x || (a.x==b.x && a.y<b.y);}
+void main() {
+    uint i=gl_GlobalInvocationID.x, lane=gl_LocalInvocationID.x, block=gl_WorkGroupID.x;
+    if(pc.phase==0u) {
+        bool live=pc.reset==0u && i<s.draw.y;
+        bool hit=false;
+        if(live) {
+            vec4 p=s.position[i],v=s.velocity[i];
+            p.w+=1.;
+            live=p.w<73.;
+            if(live) {
+                const float dt=1./60.;
+                vec3 wind=vec3(1.2,0,.6);
+                v.xyz=wind+(v.xyz-wind)*exp(-dt*.2)+vec3(0,-9.81,0)*dt;
+                p.xyz+=v.xyz*dt;
+                if(p.y<0.) {
+                    p.y=0.;
+                    if(v.y<0.) {v.y*=-.32; hit=true;}
+                }
+                s.nextP[i]=p; s.nextV[i]=v;
+            }
+        }
+        prefix[lane]=uvec2(live,hit);
+        barrier();
+        for(uint stride=1u;stride<128u;stride*=2u) {
+            uvec2 a=lane<stride?uvec2(0):prefix[lane-stride];
+            barrier(); prefix[lane]+=a; barrier();
+        }
+        s.localRank[i]=live?prefix[lane].x:0u;
+        if(lane==127u) s.groups[block]=uvec4(prefix[127],0,0);
+    } else if(pc.phase==1u) {
+        if(i!=0u) return;
+        uint survivors=0u,bounce=0u;
+        for(uint j=0u;j<pc.capacity/128u;j++) {
+            uvec2 n=s.groups[j].xy;
+            s.groups[j].z=survivors;
+            survivors+=n.x; bounce+=n.y;
+        }
+        uint birth=min(pc.requested,pc.capacity-survivors);
+        uint rng=pc.reset!=0u?7471u:s.counts.z;
+        uint dropped=pc.reset!=0u?0u:s.counts.w;
+        uint prev=pc.reset!=0u?0u:s.draw.y;
+        s.events=(pc.reset!=0u?uvec4(0):s.events)+uvec4(bounce,birth,prev-survivors,0);
+        s.counts=uvec4(survivors,rng,advance(rng,3u*birth),dropped+pc.requested-birth);
+        s.draw=uvec4(6,survivors+birth,0,0);
+    } else if(pc.phase==2u) {
+        if(s.localRank[i]!=0u) {
+            uint k=s.groups[block].z+s.localRank[i]-1u;
+            s.position[k]=s.nextP[i]; s.velocity[k]=s.nextV[i];
+        }
+        if(i>=s.counts.x && i<s.draw.y) {
+            uint rng=advance(s.counts.y,3u*(i-s.counts.x));
+            float a=noise(rng);float b=noise(rng);float c=noise(rng);
+            s.position[i]=vec4(0,1,0,0);
+            s.velocity[i]=vec4(vec3(0,1,0)+vec3(a,b,c)*2.1,0);
+        }
+    } else if(pc.phase==3u) {
+        // Positive camera depths. Descending, original index breaks ties.
+        order[lane]=uvec2(i<s.draw.y?floatBitsToUint(6.+s.position[i].z):0u,i);
+        barrier();
+        for(uint size=2u;size<=128u;size*=2u) {
+            for(uint gap=size/2u;gap>0u;gap/=2u) {
+                uvec2 a=order[lane],b=order[lane^gap];
+                bool earlier=((lane&gap)==0u)==((lane&size)==0u);
+                barrier();
+                order[lane]=beforeKey(a,b)==earlier?a:b;
+                barrier();
+            }
+        }
+        s.keys[i]=order[lane];
+    } else if(pc.phase==4u) {
+        // Each input finds its unique rank within the opposing sorted run.
+        uvec2 key=s.keys[pc.src+i];
+        uint base=i&~(2u*pc.run-1u);
+        uint other=(i&pc.run)==0u?base+pc.run:base;
+        uint lo=0,hi=pc.run;
+        while(lo<hi) {
+            uint mid=(lo+hi)/2u;
+            if(beforeKey(s.keys[pc.src+other+mid],key)) lo=mid+1u; else hi=mid;
+        }
+        s.keys[8192u-pc.src+base+(i&(pc.run-1u))+lo]=key;
+    } else if(i<s.draw.y) {
+        vec4 p=s.position[s.keys[pc.src+i].y];
+        float u=2.*p.w/(60.*1.201);
+        float r=pc.radius*(u<1.?mix(1.,1.4,u):mix(1.4,.5,u-1.));
+        float opacity=u<1.?mix(.7,.4,u):mix(.4,.01,u-1.);
+        uint k=7u*i;
+        s.quad[k]=vec4(p.xyz+vec3(-r,r,0),0);
+        s.quad[k+1]=vec4(p.xyz+vec3(r,r,0),0);
+        s.quad[k+2]=vec4(p.xyz+vec3(r,-r,0),1);
+        s.quad[k+3]=vec4(p.xyz+vec3(-r,-r,0),0);
+        s.quad[k+4]=vec4(.28,.47,.79,opacity);
+        s.quad[k+5]=vec4(1.5,.12,.08,1);
+        s.quad[k+6]=vec4(0,0,1,1);
+    }
+}

@@ -1,0 +1,172 @@
+//! Headless comparison against an independently inverted world-space query.
+//! Probe the optical axis at fractional times on either side of grid shifts.
+use kit.strata3d.render.outdoors
+use kit.strata3d.effects.particles
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.model
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use std.math as m
+use std.mem
+use std.fmt
+use std.hash
+fn radiance(x: u16) -> f64 {
+    let b = x as u32
+    let e = b >> 10
+    if e >= 31 { return 1.0e12 }
+    if e == 0 { return b as f64 / 16777216.0 }
+    return m.f32_from_bits(((e+112)<<23) | ((b&1023)<<13)) as f64
+}
+
+
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(161,121) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.profile.enabled=true;g.indirect=false;g.taa=false;g.capture_hdr=true;g.shadows=false
+    var air=outdoors.System {level:2.25,inspect_sea:true}
+    fmt.println("quality,point,height_delta,normal_delta,crossing_delta,gpu_us")
+    loop mode in 0..2 {
+        air.high=mode==1
+        var last=0.0
+        loop j in 0..48 {
+            let i=j/2
+            let x=(i-12) as f64+0.315
+            let z=m.sin(i as f64*1.4)*5.0
+            air.time=0.315+0.27*i as f64
+            let sample=air.sea.sample(x,z,air.time)
+            let p=sample.point.add(v.vec3(0.0,air.level,0.0))
+            let cam=render.look_at(v.vec3((i-12) as f64+if j%2==0 { -0.0001} else {0.0001},5.0,z-2.0),p,0.8)
+            r.begin(cam,0)
+            if !air.apply_layers(&r,false,true) {return 3}
+            r.finish()
+            let data=g.linear_pixels()
+            if data==null || r.failed_gpu {return 4}
+            let k=4*(60*161+80)
+            let a=radiance(data[k])*2.0-1.0;let b=radiance(data[k+1])*2.0-1.0
+            let n=v.vec3(a,m.sqrt(m.max_f64(0.0,1.0-a*a-b*b)),b)
+            let height=radiance(data[k+2])-2.0
+            let dh=m.abs_f64(sample.point.y-height)
+            let dn=n.sub(sample.normal).length()
+            let shift=if j%2==0 {0.0} else {m.abs_f64(height-last)}
+            last=height
+            let f=g.timeline.recent(0)
+            if f==null {return 5}
+            fmt.println("{},{},{},{},{},{}",mode,j,dh,dn,shift,f.gpu_us)
+            if dh>(if air.high {0.004} else {0.012}) || dn>0.015 || shift>0.002 {return 6}
+        }
+    }
+    air.inspect_sea=false
+    var pool=particles.Pool.new(&mem.heap,123,256);defer pool.destroy()
+    let source=pool.add(particles.Emitter {lifetime:0.6})
+    let eye=v.vec3(0.0,4.0,-1.0)
+    let cam=render.look_at(eye,v.vec3(0.1,2.25,0.0),0.7)
+    var ids=[0 as u64;3]
+    loop i in 0..3 {
+        air.time=7.0
+        if i>0 {
+            loop j in 0..8 {
+                let x=0.4*m.sin(j as f64)
+                air.time=if i==1 {6.85} else {1.9}
+                if air.splash(&pool,source,v.vec3(x,0.0,0.0),0.5)!=12 {return 7}
+            }
+            air.time=7.0
+        }
+        r.begin(cam,0)
+        if !air.apply(&r,true) {return 8}
+        loop row in 0..16 {loop col in 0..4 {
+            if m.f32_to_bits(g.climate[56+row][col])!=air.shadows.packed[row][col] {return 9}
+        }}
+        r.finish()
+        let pixels=g.linear_pixels()
+        if pixels==null || r.failed_gpu {return 10}
+        let ptr=pixels as *u8
+        ids[i]=hash.fnv1a_64_bytes(ptr[0..155848])
+        fmt.println("wake={} hash={} dt={}",i,ids[i],g.climate[37][2])
+    }
+    if ids[0]==ids[1] || ids[0]!=ids[2] || pool.items.len!=192 {return 11}
+    loop i in 0..48 {pool.tick(1.0/60.0)}
+    if pool.items.len!=0 {return 12}
+    // An invisible waterline obstacle must seed the field without any
+    // screen-depth or wake contribution. Check the last climate row,
+    // field (green), shaded coverage (red), and reset after a camera cut.
+    air.inspection=1
+    air.screen_reflections=true
+    air.piles[15].x=0.1
+    air.piles[15].strength=2.0
+    loop i in 0..3 {
+        air.piles[15].radius=if i==1 {0.24} else {0.0}
+        g.cut_history()
+        r.begin(cam,0)
+        if !air.apply(&r,true) || g.climate[43][1]!=2.0 {return 17}
+        r.finish()
+        let image=g.linear_pixels()
+        if image==null || r.failed_gpu {return 18}
+        let centre=4*(60*161+80)
+        let field=radiance(image[centre+1])
+        let foam=radiance(image[centre])
+        fmt.println("pile={} coverage={} foam={}",i,field,foam)
+        if i==1 && (field<0.65 || foam<0.3) {return 19}
+        if i!=1 && field>0.5 {return 20}
+    }
+    // Isolate the medium in linear HDR. Lower a neutral matte receiver
+    // under flat water, then change only the wind over an empty column.
+    var plate=geometry.Mesh.new();defer plate.destroy()
+    model.block(&plate,v.Vec3 {},v.vec3(1.0,1.0,1.0),0.0)
+    let plate_id=g.upload(&plate)
+    if plate_id==null {return 21}
+    var slab=[material.Instance {}]
+    slab[0].surface.base_color=[0.72,0.72,0.72]
+    slab[0].x[0]=18.0;slab[0].y[1]=0.05;slab[0].z[2]=18.0
+    var tank=outdoors.System {time:1.5,inspection:4}
+    tank.sky.wind=v.Vec3 {}
+    loop i in 0..4 {tank.sea.waves[i].a=0.0;tank.sea.waves[i].q=0.0}
+    let down=render.look_at(v.vec3(0.0,2.0,-0.2),v.Vec3 {},0.7)
+    var green=1.0e9
+    let depths=[0.25,2.0,7.0,18.0]
+    loop i in 0..4 {
+        g.cut_history()
+        r.begin(down,0)
+        slab[0].y[3]= -(depths[i]+0.05) as f32
+        if !tank.apply(&r,true) || !g.enqueue(plate_id,slab[0..1]) {return 22}
+        r.finish()
+        let pixels=g.linear_pixels()
+        if pixels==null || r.failed_gpu {return 23}
+        let k=4*(60*161+80)
+        let value=radiance(pixels[k+1])
+        fmt.println("depth={} red={} green={} blue={}",depths[i],radiance(pixels[k]),value,radiance(pixels[k+2]))
+        if !(value>0.0 && value<green) {return 24}
+        green=value
+    }
+    var sky_ids=[0 as u64;3]
+    tank.inspection=5
+    loop i in 0..3 {
+        tank.sky.wind=if i==1 {v.vec3(10.0,0.0,4.0)} else {v.Vec3 {}}
+        g.cut_history()
+        r.begin(cam,0)
+        if !tank.apply(&r,true) {return 25}
+        r.finish()
+        let pixels=g.linear_pixels()
+        if pixels==null || r.failed_gpu {return 26}
+        let ptr=pixels as *u8
+        sky_ids[i]=hash.fnv1a_64_bytes(ptr[0..155848])
+    }
+    if sky_ids[0]!=sky_ids[2] || sky_ids[0]==sky_ids[1] {return 27}
+    air.inspection=0
+    g.taa=true;g.capture_motion=true
+    loop i in 0..16 {
+        air.time=8.0+i as f64/60.0
+        let height=air.sea.sample(0.0,-1.0,air.time).point.y+air.level
+        let p=v.vec3(0.0,height+0.12*(7-i) as f64,-1.0)
+        r.begin(render.look_at(p,v.vec3(0.0,p.y-0.1,0.0),0.8),0)
+        if !air.apply(&r,true) {return 13}
+        r.finish()
+        let pixels=g.linear_pixels()
+        if pixels==null || g.motion_pixels()==null || r.failed_gpu {return 14}
+        loop j in 0..77924 {if (pixels[j]&31744)==31744 {return 15}}
+        if i>0 && g.climate[52][2]!=1.0 {return 16}
+    }
+    return 0
+}

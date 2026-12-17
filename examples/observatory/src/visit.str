@@ -1,0 +1,161 @@
+//! Native host for the very same scene used by the route and benchmark.
+use pilot
+use tour
+use station
+use logbook
+use kit.window.run
+use kit.strata3d.render.render
+use std.fmt
+use std.time
+
+up type Host={
+    win:run.WindowId=0,smoke:bool=false,captured:bool=false,focused:bool=false,minimized:bool=false,
+    done:bool=false,device:u64=0,p:pilot.Pilot=pilot.Pilot {},ticks:f64=0.0,restored:bool=false,checked:bool=false,changed:bool=false,suspended:bool=false,resumed:bool=false,
+}
+up fn Host.open(h:*Host,app:*run.App,r:*render.Renderer) -> bool {
+    h.win=app.create_window(run.WindowConfig {title:"Coastal Observatory    1-6 routes   F fly   G walk   Space pause   T weather   F8 graphics   F9 metrics   Alt release",
+        width:1280,height:720}) catch {return false}
+    h.focused=app.is_focused(h.win)
+    let size=app.window_size(h.win)
+    r.client_width=size.w as i32;r.client_height=size.h as i32
+    r.canvas.native=true;r.canvas.width=r.client_width;r.canvas.height=r.client_height
+    r.hwnd=app.native_handle(h.win)
+    r.panel.inspector.dpi=app.scale_factor(h.win)
+    if h.smoke {r.panel.path="smoke.graphics"} else {r.preferences("observatory.graphics",r.requested)}
+    return r.hwnd!=null
+}
+fn Host.grab(h:*Host,app:*run.App,want:bool) {
+    if !want {h.p.held=[false;256]}
+    let active=want && h.focused && !h.minimized && !h.smoke
+    if active==h.captured {return}
+    h.captured=active
+    _=app.set_raw_mouse(h.win,active)
+    app.set_cursor_confined(h.win,active);app.set_cursor_visible(!active)
+}
+fn Host.event(h:*Host,app:*run.App,r:*render.Renderer,a:*station.Station,ev:run.Event) -> bool {
+    if r.graphics_input(ev) {
+        if r.panel.active {h.grab(app,false)}
+        return true
+    }
+    match ev.kind {
+        run.EventKind.Resized(w,hgt) => {
+            if w>0 && hgt>0 {
+                r.client_width=w as i32;r.client_height=hgt as i32
+                r.canvas.width=r.client_width;r.canvas.height=r.client_height
+                let g=r.gpu
+                if g!=null {g.stale=true}
+                a.cut=true
+                if !r.resize(w as i32,hgt as i32) {return false}
+            }
+        }
+        run.EventKind.Minimized(m) => {
+            h.minimized=m
+            if m {h.grab(app,false);h.suspended=true} else {a.cut=true;h.resumed=h.suspended}
+        }
+        run.EventKind.Focused(f) => {h.focused=f;if !f {h.grab(app,false)}}
+        run.EventKind.MouseCaptureLost => {h.grab(app,false)}
+        run.EventKind.RawMouseMotion(x,y) => {if h.captured {h.p.look(x as f64,y as f64)}}
+        run.EventKind.MouseDown(b,x,y) => {if h.p.mode!=0 {h.grab(app,true)}}
+        run.EventKind.KeyDown(code,s,repeat) => {
+            let key=code as i64
+            if key<256 {h.p.held[key]=true}
+            if repeat {return true}
+            if key==27 {h.done=true;return true}
+            if key==164 || key==18 {h.grab(app,false);return true}
+            let path=if h.smoke {"smoke.bookmark"} else {"observatory.bookmark"}
+            if key==116 {
+                let saved=logbook.save(path,&h.p,a,r)
+                fmt.println("Bookmark written={}",saved)
+                return saved || !h.smoke
+            }
+            if key==118 {
+                h.restored=logbook.restore(path,&h.p,a,r)
+                fmt.println("Bookmark restored={}",h.restored)
+                return h.restored || !h.smoke
+            }
+            if h.p.command(key) {
+                a.cut=true;h.ticks=0.0
+                if key==70 || key==71 {h.grab(app,true)} else if h.p.mode==0 {h.grab(app,false)}
+            }
+        }
+        run.EventKind.KeyUp(code,s) => {if code as i64<256 {h.p.held[code as i64]=false}}
+        run.EventKind.CloseRequested => {h.done=true}
+        _ => {}
+    }
+    return true
+}
+fn Host.exercise(h:*Host,app:*run.App,r:*render.Renderer,a:*station.Station,i:i64) -> bool {
+    if i==6 {app.set_size(h.win,960,540)}
+    if i==13 {
+        var other=r.requested;other.anisotropy=2
+        if !r.apply(other) {return false}
+    }
+    if i==17 {h.p.tick=3240}
+    if i==18 {h.p.tick=3312}
+    if i==19 {h.p.tick=3480}
+    if i==15 {app.minimize(h.win)}
+    if i==22 {return h.checked && h.changed && h.suspended && h.resumed && !r.panel.active && h.device!=0 && r.client_width==960}
+    let key=match i {
+        1 => 71, 2 => 87, 3 => 32, 4 => 190, 5 => 116, 7 => 70, 8 => 118,
+        9 => 119, 10 => 119, 11 => 120, 12 => 51, 14 => 84, 15 => 76, 16 => 54,
+        20 => 49, 21 => 82, _ => 0,
+    }
+    if key==0 {return true}
+    let ev=run.Event {window:h.win,mods:0,kind:run.EventKind.KeyDown(key as run.Key,0,false)}
+    return h.event(app,r,a,ev)
+}
+up fn Host.play(h:*Host,app:*run.App,r:*render.Renderer,a:*station.Station) -> i64 {
+    let first=r.gpu
+    if first==null {return 71}
+    h.device=first.device_key
+    var ev=run.Event {window:0,mods:0,kind:run.EventKind.RedrawRequested}
+    var before=time.now_ns();var i=0
+    defer h.grab(app,false)
+    loop !h.done {
+        if h.minimized {
+            if h.smoke {
+                if time.now_ns()-before>5000000000 {return 79}
+                app.restore(h.win)
+            }
+            if app.wait(&ev,200) && !h.event(app,r,a,ev) {return 72}
+            if !h.smoke {before=time.now_ns()}
+            continue
+        }
+        loop app.poll(&ev) {if !h.event(app,r,a,ev) {return 73}}
+        if h.done || h.minimized {continue}
+        if h.smoke {
+            if !h.exercise(app,r,a,i) {fmt.println("Smoke event failed {}",i);return 74}
+            if i==22 {break}
+            if i==15 {i+=1;continue}
+        }
+        let g=r.gpu
+        if g==null {return 75}
+        if h.device!=g.device_key {
+            if !a.bot.install(r,a.w,a.data,false) || !a.ropes.build(r,a.w,a.data,a.high) {return 76}
+            a.cut=true;h.device=g.device_key;h.changed=true
+            g.batch_opaque=true;g.indexed_packets=true;g.compute_packets=true;g.occlude=true;g.shadow_radius=40.0
+        }
+        let now=time.now_ns()
+        let elapsed=(now-before) as f64*0.000000001;before=now
+        let dt=if h.smoke {1.0/60.0} else if elapsed<0.10 {elapsed} else {0.10}
+        let c=&h.p
+        if !r.panel.active && !h.restored {
+            if !c.paused {
+                h.ticks+=60.0*dt
+                loop h.ticks>=1.0 {
+                    c.tick=(c.tick+1)%tour.END;h.ticks-=1.0
+                    if c.tick==0 {a.cut=true}
+                }
+            }
+            _=c.advance(dt)
+        }
+        let climate=[-1,0,600,3168,3599]
+        a.shade=climate[c.weather];a.lock_door=c.door-1;a.lock_light=c.lamp-1
+        if !a.draw_frame(r,c.frame()) {fmt.println("Window frame failed {}",i);return 77}
+        if h.smoke && i==8 && (!h.restored || c.mode!=2 || !c.paused || c.count<4) {return 78}
+        if h.restored {h.checked=true;h.restored=false}
+        i+=1
+    }
+    fmt.println("iterations={} rebind={} minimize={} restore={} device={} flags={} uploads={}",i,h.changed,h.suspended,h.resumed,h.device,a.occurrences,a.uploads)
+    return 0
+}

@@ -1,0 +1,83 @@
+use kit.window.run
+use kit.strata3d.render.settings
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.math.linalg as v
+use std.fmt
+use kit.strata3d.render.render
+use kit.media.png
+use std.fs
+use std.mem
+
+up fn save_renderer_png(r: *render.Renderer, path: str) -> bool {
+    var arena = mem.Arena.pages(16777216); defer arena.destroy()
+    let w = r.color.pixels.width as i64
+    let h = r.color.pixels.height as i64
+    let count = w * h
+    let rgb = mem.alloc_array[u8](&arena, count * 3)
+    let pixels = r.color.pixels.data_of()
+    loop i in 0..count {
+        rgb[3 * i] = (pixels[i] >> 16) as u8
+        rgb[3 * i + 1] = (pixels[i] >> 8) as u8
+        rgb[3 * i + 2] = pixels[i] as u8
+    }
+    let bytes = png.encode_rgb(w, h, rgb[0..(count * 3)], &arena) catch { return false }
+    fs.write_file(path, bytes) catch { return false }
+    return true
+}
+
+fn event(r:*render.Renderer,e:run.EventKind) -> bool {
+    return r.graphics_input(run.Event {window:1,mods:0,kind:e})
+}
+fn key(r:*render.Renderer,k:run.Key) -> bool {return event(r,run.EventKind.KeyDown(k,0,false))}
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1};defer r.destroy()
+    r.panel.path="inspector-test.graphics"
+    let input=settings.RenderSettings {profile:true}
+    r.defaults=input
+    if !r.resize(720,504) || !r.apply(input) || !r.select(render.Backend.Vulkan) {return 1}
+    r.client_width=720;r.client_height=504
+    let g=r.gpu
+    if g==null {return 2}
+    var sphere=geometry.sphere(20,32);defer sphere.destroy()
+    let id=g.upload(&sphere)
+    if id==null {return 3}
+    let p=&r.panel
+    _=event(&r,run.EventKind.ScaleFactorChanged(1.5))
+    if !key(&r,run.F8) || !key(&r,run.TAB) || !key(&r,run.ARROW_RIGHT) || r.requested.shadows {return 4}
+    // Press, lose capture and release the same row. No change is allowed.
+    if !event(&r,run.EventKind.MouseDown(run.MouseButton.Left,540,100)) || p.pressed!=0 {return 5}
+    _=event(&r,run.EventKind.MouseCaptureLost)
+    if !event(&r,run.EventKind.MouseUp(run.MouseButton.Left,540,100)) || r.requested.shadows {return 6}
+    if !key(&r,run.ESCAPE) || !r.requested.shadows || p.active || p.pending_save {return 7}
+    if !key(&r,run.F8) || !event(&r,run.EventKind.MouseDown(run.MouseButton.Left,540,100)) ||
+        !event(&r,run.EventKind.MouseUp(run.MouseButton.Left,540,100)) || r.requested.shadows {return 8}
+    if !key(&r,run.ENTER) || !p.pending_save || p.active {return 9}
+    p.pending_save=false
+    if !key(&r,run.F8) || !key(&r,run.TAB) || !key(&r,run.TAB) || !key(&r,run.ARROW_RIGHT) ||
+        p.preset!=1 || !key(&r,run.ESCAPE) || r.requested.shadows {return 10}
+    let paths=["settings","timing","passes","usage","draws","clusters","motion","trust","restored"]
+    loop i in 0..72 {
+        if i==45 && !key(&r,run.F8) {return 11}
+        if i==48 && !key(&r,run.ESCAPE) {return 12}
+        if i==48 || i==51 || i==54 || i==57 || i==60 {if !key(&r,run.F9) {return 13}}
+        if i==52 && !key(&r,run.ARROW_DOWN) {return 14}
+        if i==60 || i==63 || i==66 || i==69 {if !key(&r,run.F6) {return 15}}
+        r.begin(render.Camera {eye:v.vec3((i as f64-36.0)*0.014,0.0,-4.0)},0x182332)
+        var obj=[material.Instance {}]
+        if !g.enqueue(id,obj[0..1]) || !r.draw_options(g) {return 16}
+        r.finish()
+        if r.failed_gpu {return 17}
+        if i>=47 && i%3==2 {
+            let j=(i-47)/3
+            var a=mem.Arena.new(&mem.heap);defer a.destroy()
+            if !save_renderer_png(&r,fmt.format(&a,"inspector-{}.png",paths[j])) {return 18}
+            let s=r.latest()
+            if s==null || (j>=6 && j<=7 && !g.raster.active) {return 19}
+            fmt.println("page,{},{},{},{},{}",paths[j],s.gpu_us,s.overlay_us,s.ui_upload_us,s.hud_w)
+        }
+    }
+    if !r.recover() || r.panel.active || !r.panel.stats {return 20}
+    fmt.println("INSPECTOR_OK")
+    return 0
+}

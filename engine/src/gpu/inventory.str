@@ -1,0 +1,74 @@
+//! Resource inventory: every live buffer and image the renderer allocated, with its name, size,
+//! memory pool and tracked synchronisation state (layout, last stage and access).
+//!
+//! Entries never move: a resource keeps its `slot` for life and a released slot is reused, so
+//! registration and release are O(1). Names are static NUL-terminated strings (the same ones given
+//! to `VK_EXT_debug_utils`).
+use std.mem
+use std.vec
+
+up let BUFFER: u8 = 1
+up let IMAGE: u8 = 2
+
+up type Entry = {
+    kind: u8 = 0,                  // 0 for a free slot
+    handle: u64 = 0,
+    bytes: u64 = 0,
+    pool: i64 = 0,
+    name: str = "",
+    // Synchronisation state: the layout (images), and the stages and accesses of the last use.
+    layout: i32 = 0,
+    stage: u64 = 0,
+    access: u64 = 0,
+}
+
+up type Inventory = {
+    entries: vec.Vec[Entry],
+    vacant: vec.Vec[i32],
+    live: i64 = 0,
+    bytes: [2]u64 = [0; 2],        // buffers, images
+}
+
+up fn Inventory.new(a: mem.Allocator) -> Inventory {
+    return Inventory { entries: vec.Vec.new[Entry](a), vacant: vec.Vec.new[i32](a) }
+}
+
+up fn Inventory.free(v: *Inventory) { v.entries.free(); v.vacant.free() }
+
+/// Records a resource and returns its slot.
+up fn Inventory.add(v: *Inventory, kind: u8, handle: u64, bytes: u64, pool: i64) -> i32 {
+    var slot: i32 = 0
+    if v.vacant.len > 0 {
+        slot = v.vacant.ptr[v.vacant.len - 1]
+        v.vacant.len -= 1
+    } else {
+        slot = v.entries.len as i32
+        v.entries.push(Entry {})
+    }
+    v.entries.ptr[slot as i64] = Entry { kind: kind, handle: handle, bytes: bytes, pool: pool }
+    v.live += 1
+    v.bytes[(kind - 1) as i64] += bytes
+    return slot
+}
+
+up fn Inventory.remove(v: *Inventory, slot: i32) {
+    if slot < 0 || slot as i64 >= v.entries.len { return }
+    let e = &v.entries.ptr[slot as i64]
+    if e.kind == 0 { return }
+    v.bytes[(e.kind - 1) as i64] -= e.bytes
+    v.live -= 1
+    e.* = Entry {}
+    v.vacant.push(slot)
+}
+
+/// The slot holding `handle`, or -1.
+up fn Inventory.find(v: *Inventory, handle: u64) -> i32 {
+    if handle == 0 { return -1 }
+    loop i in 0..v.entries.len { if v.entries.ptr[i].kind != 0 && v.entries.ptr[i].handle == handle { return i as i32 } }
+    return -1
+}
+
+up fn Inventory.entry(v: *Inventory, slot: i32) -> ?*Entry {
+    if slot < 0 || slot as i64 >= v.entries.len || v.entries.ptr[slot as i64].kind == 0 { return null }
+    return &v.entries.ptr[slot as i64]
+}

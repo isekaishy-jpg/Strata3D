@@ -1,0 +1,160 @@
+//! S3PK v1 directory. Keep native .s3d, STP1 and .sanim encodings intact.
+//! Keys are source identities, independent of filenames or device handles.
+//! All views borrow the caller's storage and are bounded by its read limit.
+use std.mem
+use std.bin
+use kit.strata3d.assets.asset
+use kit.strata3d.assets.cache
+use kit.texture.bake
+
+up let GEOMETRY:u32=1
+up let MAPS:u32=2
+up let CLIP:u32=3
+up let RIG:u32=4
+up let GROUP:u32=5
+let MAGIC:u32=0x4b503353
+let VERSION:u32=1
+up let HEADER=40
+up let ENTRY=48
+
+up type Source={id:u64,kind:u32,generator:u32,dependency:u64,data:str}
+up type Page={id:u64,kind:u32,generator:u32,dependency:u64,offset:i64,size:i64,hash:u64}
+up type Directory={table:str,total:i64,count:i64,source:u64}
+
+// Order by stable ID, never worker completion order. Include the recipe,
+// texture source, bind data and animation fingerprints in the aggregate.
+up fn fingerprint(sources:[]Source) -> ?u64 {
+    if sources.len<1 || sources.len>65536 {return null}
+    var h=cache.DepHasher.new()
+    h.add_u64(VERSION as u64)
+    var last:u64=0
+    loop i in 0..sources.len {
+        let s=&sources[i]
+        if s.id<=last || s.kind<GEOMETRY || s.kind>GROUP || s.generator==0 || s.data.len==0 {return null}
+        last=s.id
+        h.add_u64(s.id);h.add_u64(s.kind as u64);h.add_u64(s.generator as u64);h.add_u64(s.dependency)
+    }
+    return h.finish()
+}
+up fn cook(sources:[]Source,limit:i64,a:mem.Allocator) -> ?[]u8 {
+    let source=fingerprint(sources)
+    if source==null {return null}
+    let first=HEADER+ENTRY*sources.len
+    if first>limit {return null}
+    var total=first
+    loop i in 0..sources.len {
+        if sources[i].data.len>limit-total {return null}
+        total+=sources[i].data.len
+    }
+    let out=mem.try_alloc_bytes(a,total)
+    if out==null {return null}
+    var w=bin.Writer.new(&mem.heap,first)
+    defer w.free()
+    w.write_u64_le(0);w.write_u32_le(MAGIC);w.write_u32_le(VERSION)
+    w.write_u64_le(source);w.write_u64_le(total as u64);w.write_u64_le(sources.len as u64)
+    var pos=first
+    loop i in 0..sources.len {
+        let s=&sources[i]
+        w.write_u64_le(s.id);w.write_u32_le(s.kind);w.write_u32_le(s.generator)
+        w.write_u64_le(s.dependency);w.write_u64_le(pos as u64);w.write_u64_le(s.data.len as u64)
+        w.write_u64_le(bake.digest(s.data))
+        mem.copy_bytes(&out[pos],s.data.ptr,s.data.len)
+        pos+=s.data.len
+    }
+    let bytes=w.bytes()
+    assert(first==bytes.len && pos==total)
+    mem.copy_bytes(out,bytes.ptr,first)
+    let hash=bake.digest(out[8..first])
+    loop j in 0..8 {out[j]=(hash>>(j*8) as u64) as u8}
+    return out[0..total]
+}
+fn Directory.at(d:*Directory,index:i64) -> ?Page {
+    if index<0 || index>=d.count {return null}
+    let pos=HEADER+index*ENTRY
+    var r=bin.Reader.from_str(d.table[pos..(pos+ENTRY)])
+    let id=r.read_u64_le() catch {return null}
+    let kind=r.read_u32_le() catch {return null}
+    let generator=r.read_u32_le() catch {return null}
+    let dep=r.read_u64_le() catch {return null}
+    let start=r.read_u64_le() catch {return null}
+    let n=r.read_u64_le() catch {return null}
+    let digest=r.read_u64_le() catch {return null}
+    if kind<GEOMETRY || kind>GROUP || generator==0 || start>d.total as u64 || n==0 || n>d.total as u64-start {return null}
+    return Page {id:id,kind:kind,generator:generator,dependency:dep,offset:start as i64,size:n as i64,hash:digest}
+}
+up fn inspect(prefix:str,total:i64,expected:u64,limit:i64) -> ?Directory {
+    if prefix.len<HEADER || prefix.len>total || total>limit {return null}
+    var r=bin.Reader.from_str(prefix)
+    let hash=r.read_u64_le() catch {return null}
+    let magic=r.read_u32_le() catch {return null}
+    let version=r.read_u32_le() catch {return null}
+    let source=r.read_u64_le() catch {return null}
+    let size=r.read_u64_le() catch {return null}
+    let n=r.read_u64_le() catch {return null}
+    if magic!=MAGIC || version!=VERSION || size!=total as u64 || expected!=source || n<1 || n>65536 {return null}
+    var pos=HEADER+n as i64*ENTRY
+    if pos>prefix.len || hash!=bake.digest(prefix[8..pos]) {return null}
+    var d=Directory {table:prefix[0..pos],total:total,count:n as i64,source:source}
+    var last:u64=0
+    var h=cache.DepHasher.new();h.add_u64(VERSION as u64)
+    loop i in 0..d.count {
+        let p=d.at(i)
+        if p==null || p.id<=last || p.offset!=pos {return null}
+        h.add_u64(p.id);h.add_u64(p.kind as u64);h.add_u64(p.generator as u64);h.add_u64(p.dependency)
+        last=p.id;pos+=p.size
+    }
+    if pos!=total || h.finish()!=source {return null}
+    return d
+}
+up fn Directory.find(d:*Directory,id:u64,kind:u32) -> ?Page {
+    var a=0;var b=d.count
+    loop a<b {
+        let i=a+(b-a)/2
+        let p=d.at(i)
+        if p==null {return null}
+        if p.id==id {
+            if p.kind==kind {return p}
+            return null
+        }
+        if p.id<id {a=i+1} else {b=i}
+    }
+    return null
+}
+up fn Page.verify(p:*Page,data:str) -> bool {return data.len==p.size && bake.digest(data)==p.hash}
+up fn Page.read(p:*Page,data:[]u8) -> ?[]u8 {
+    if p.offset<0 || p.offset>data.len || p.size<1 || p.size>data.len-p.offset {return null}
+    let bytes=data[p.offset..(p.offset+p.size)]
+    if !p.verify(bytes) {return null}
+    return bytes
+}
+up fn Directory.geometry(d:*Directory,id:u64,data:[]u8) -> ?asset.Asset {
+    let page=d.find(id,GEOMETRY)
+    if page==null {return null}
+    let bytes=page.read(data)
+    if bytes==null {return null}
+    let head=asset.peek_header(bytes) catch {return null}
+    if head.content_hash!=page.dependency {return null}
+    return asset.decode(bytes) catch {return null}
+}
+test "cache invalidation, independent payloads, truncation and regeneration" {
+    var arena=mem.Arena.pages(4096);defer arena.destroy()
+    var items=[Source {id:2,kind:MAPS,generator:1,dependency:3,data:"mips"},
+        Source {id:6,kind:CLIP,generator:2,dependency:5,data:"clip"}]
+    let key=fingerprint(items[0..2])
+    assert(key!=null && cook(items[0..2],143,&arena)==null)
+    let data=cook(items[0..2],144,&arena)
+    assert(data!=null && data.len==144)
+    let bytes:[]u8=data
+    assert(inspect(bytes[0..135],144,key,144)==null)
+    let d=inspect(bytes[0..136],144,key,144)
+    assert(d!=null)
+    let a=d.find(2,MAPS);let b=d.find(6,CLIP)
+    assert(a!=null && b!=null && d.find(2,CLIP)==null)
+    bytes[138]=0
+    assert(a.read(bytes)==null && b.read(bytes)!=null)
+    items[1].generator+=1
+    let updated=fingerprint(items[0..2])
+    assert(updated!=null && inspect(bytes,144,updated,144)==null)
+    items[1].id=2
+    assert(fingerprint(items[0..2])==null)
+}

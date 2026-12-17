@@ -1,0 +1,126 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WRITE_MASKS
+#include "lights.glsl"
+// Stable per-run compaction. Workgroups own disjoint input and output
+// spans. No atomics, no count readback, no reordering of equal depths.
+layout(local_size_x=128) in;
+shared uint scan[128];
+// Store the farthest covered positive view depth. A zero at any
+// descendant is a hole. The first level covers 2x2 pixels. Bounds are
+// expanded by a pixel for jitter and by FP16 quantization in depth.
+bool hidden(vec3 p,vec3 r,uint start) {
+    float z=dot(camera.forward.xyz,p), radius=dot(abs(camera.forward.xyz),r);
+    float nearZ=z-radius,farZ=z+radius;
+    if(nearZ<=camera.forward.w || farZ>=65000.) return false;
+    vec2 v=vec2(dot(camera.right.xyz,p),dot(camera.vertical.xyz,p))*vec2(camera.right.w,camera.vertical.w);
+    vec2 h=vec2(dot(abs(camera.right.xyz),r),dot(abs(camera.vertical.xyz),r))*abs(vec2(camera.right.w,camera.vertical.w));
+    vec2 lower=min((v-h)/nearZ,(v-h)/farZ);
+    vec2 upper=max((v+h)/nearZ,(v+h)/farZ);
+    if(any(isnan(lower)) || any(isnan(upper))) return false;
+    vec2 size=vec2(grid.viewport.zw);
+    vec2 lo=(lower*.5+.5)*size-1.5;
+    vec2 hi=(upper*.5+.5)*size+1.5;
+    if(any(lessThan(lo,vec2(0.))) || any(greaterThanEqual(hi,size))) return false;
+    uvec2 a=uvec2(lo)/2u,b=uvec2(hi)/2u;
+    uvec2 extent=(grid.viewport.zw+1u)/2u;
+    while(any(greaterThan(b-a,uvec2(3u)))) {
+        start+=(extent.x*extent.y+3u)/4u;
+        extent=(extent+1u)/2u;a/=2u;b/=2u;
+    }
+    float limit=nearZ*.998-.002;
+    for(uint y=a.y;y<=b.y;y++) for(uint x=a.x;x<=b.x;x++) {
+        uint id=y*extent.x+x;
+        float farthest=uintBitsToFloat(grid.masks[start+id/4u][id%4u]);
+        if(!(farthest>0. && farthest<limit)) return false;
+    }
+    return true;
+}
+bool inside(uint index,uint base,vec3 center,vec3 halfSize,uint pyramid) {
+    uint k=base+8u*index;
+    vec4 x=uintBitsToFloat(grid.masks[k]),y=uintBitsToFloat(grid.masks[k+1u]),z=uintBitsToFloat(grid.masks[k+2u]);
+    vec4 c=vec4(center,1.);
+    vec3 p=vec3(dot(x,c),dot(y,c),dot(z,c))-camera.eye.xyz;
+    vec3 r=vec3(dot(abs(x.xyz),halfSize),dot(abs(y.xyz),halfSize),dot(abs(z.xyz),halfSize));
+    vec3 forward=camera.forward.xyz;
+    vec3 right=camera.right.xyz*camera.right.w*.99;
+    vec3 vertical=camera.vertical.xyz*camera.vertical.w*.99;
+    vec3 planes[5]=vec3[5](forward,forward+right,forward-right,forward+vertical,forward-vertical);
+    for(int j=0;j<5;j++) {
+        float d=dot(p,planes[j])-(j==0?camera.forward.w:0.);
+        float error=.0002+1e-5*dot(abs(planes[j]),abs(p)+abs(camera.eye.xyz)+r);
+        if(d < -dot(abs(planes[j]),r)-error) return false;
+    }
+    return pyramid==0u || !hidden(p,r,pyramid);
+}
+// end-1 = command base, block base, block count, run count.
+// Each block owns a 512-item span within a single run. The count pass
+// packs survivors into its own input span after every lane has read it.
+// A prefix group per run assigns disjoint destinations without atomics.
+// The scatter pass never reads the buffer being written by other groups.
+void main() {
+    uint lane=gl_LocalInvocationID.x;
+    uint end=uint(grid.masks.length())-uint(REFLECTION_ROWS)-1u;
+    uvec4 meta=grid.masks[end-1u],base=grid.masks[end];
+    uint group=gl_WorkGroupID.x;
+    if(camera.eye.w==1.) {
+        if(group>=meta.w) return;
+        uint command=meta.x+4u*group;
+        uint begin=meta.y+grid.masks[command+2u].w;
+        uint count=grid.masks[command+3u].w;
+        uint written=0u;
+        for(uint k=0u;k<count;k+=128u) {
+            uint i=begin+k+lane;
+            uint n=k+lane<count?grid.masks[i].z:0u;
+            scan[lane]=n;
+            barrier();
+            for(uint step=1u;step<128u;step*=2u) {
+                uint addend=lane>=step?scan[lane-step]:0u;
+                barrier();
+                scan[lane]+=addend;
+                barrier();
+            }
+            if(k+lane<count) grid.masks[i].w=written+scan[lane]-n;
+            written+=scan[127];
+            barrier();
+        }
+        if(lane==0u) grid.masks[command].y=written;
+        return;
+    }
+    if(group>=meta.z) return;
+    uint block=meta.y+group;
+    uvec4 range=grid.masks[block];
+    uint command=meta.x+4u*range.x;
+    uvec4 info=grid.masks[command+1u];
+    uint first=info.x+range.y;
+    if(camera.eye.w==2.) {
+        for(uint j=lane;j<range.z;j+=128u) {
+            uint dst=info.x+range.w+j;
+            uint src=first+j;
+            grid.masks[base.w+dst/4u][dst%4u]=grid.masks[info.z+src/4u][src%4u];
+        }
+        return;
+    }
+    vec3 center=uintBitsToFloat(grid.masks[command+2u].xyz);
+    vec3 halfSize=uintBitsToFloat(grid.masks[command+3u].xyz);
+    uvec4 indices;
+    uint n=0u;
+    for(uint j=0u;j<4u;j++) {
+        uint i=lane*4u+j;
+        if(range.y+i>=info.y) break;
+        uint id=grid.masks[info.z+(first+i)/4u][(first+i)%4u];
+        if(info.w==1u || inside(id,base.x,center,halfSize,info.w)) indices[n++]=id;
+    }
+    scan[lane]=n;
+    memoryBarrierBuffer();
+    barrier();
+    for(uint step=1u;step<128u;step*=2u) {
+        uint addend=lane>=step?scan[lane-step]:0u;
+        barrier();
+        scan[lane]+=addend;
+        barrier();
+    }
+    uint dst=first+scan[lane]-n;
+    for(uint j=0u;j<n;j++) grid.masks[info.z+(dst+j)/4u][(dst+j)%4u]=indices[j];
+    if(lane==0u) grid.masks[block].z=scan[127];
+}

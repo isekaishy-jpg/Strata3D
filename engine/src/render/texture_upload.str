@@ -3,15 +3,18 @@
 use kit.strata3d.assets.texasset
 use kit.strata3d.core.texture
 use kit.strata3d.gpu.vulkan
+use kit.strata3d.gpu.sampling
+use kit.texture.bake
 use std.mem
 use std.vec
+use std.map
 
 // ===========================================================================
 // Runtime GPU Upload Bridge (Strictly Separate from CPU texasset.TextureAsset)
 // ===========================================================================
 
 type GpuTexEntry = {
-    asset_id: u64,
+    asset_id: u64, device:u64, root:u64, fallback:texasset.FallbackKind,
     gpu_handle: u32,
 }
 
@@ -19,18 +22,31 @@ type GpuTexEntry = {
 /// Destroyed or cleared whenever the Vulkan device is recreated.
 up type GpuTextureCache = {
     entries: vec.Vec[GpuTexEntry],
+    // Each entry's position by its key (asset, root, device, fallback): one lookup per upload.
+    index: map.StrMap[i64],
 }
 
 up fn GpuTextureCache.new() -> GpuTextureCache {
-    return GpuTextureCache { entries: vec.Vec.new[GpuTexEntry](&mem.heap) }
+    return GpuTextureCache { entries: vec.Vec.new[GpuTexEntry](&mem.heap), index: map.StrMap.new[i64](&mem.heap, 16) }
 }
 
 up fn GpuTextureCache.destroy(c: *GpuTextureCache) {
     c.entries.free()
+    c.index.free()
 }
 
 up fn GpuTextureCache.clear(c: *GpuTextureCache) {
     c.entries.len = 0
+    c.index.clear()
+}
+
+type CacheKey = { asset: u64, root: u64, device: u64, fallback: u64 }
+
+// The entry for a key, or -1.
+fn GpuTextureCache.find(c: *GpuTextureCache, k: *CacheKey) -> i64 {
+    let bytes = k as *u8
+    let at = c.index.get(bytes[0..32])
+    return if at == null { -1 } else { at }
 }
 
 up fn GpuTextureCache.upload_asset(
@@ -40,18 +56,29 @@ up fn GpuTextureCache.upload_asset(
     base_dir: str,
     fallback: texasset.FallbackKind,
 ) -> u32 {
-    loop i in 0..c.entries.len {
-        if c.entries.ptr[i].asset_id == tex.id {
-            return c.entries.ptr[i].gpu_handle
-        }
-    }
+    let root=if tex.storage==texasset.StorageKind.External {bake.digest(base_dir)} else {0 as u64}
+    var key=CacheKey {asset:tex.id,root:root,device:g.device_key,fallback:(fallback as u8) as u64}
+    let found=c.find(&key)
+    if found>=0 && g.touch_texture(c.entries.ptr[found].gpu_handle) { return c.entries.ptr[found].gpu_handle }
     var arena = mem.Arena.new(&mem.heap)
     defer arena.destroy()
     var res = texasset.resolve_pixels(tex, base_dir, fallback, &arena)
     let srgb = tex.color_space == texasset.ColorSpace.Srgb
-    let handle = g.upload_texture(&res.pixels, srgb)
+    let s=tex.sampler
+    let sampler=sampling.Sampler { wrap_u:s.wrap_u as i32,wrap_v:s.wrap_v as i32,
+        linear_min:s.min_filter==texasset.FilterMode.Linear,linear_mag:s.mag_filter==texasset.FilterMode.Linear,
+        mip:s.mipmaps,anisotropy:s.anisotropy }
+    let handle=if fallback==texasset.FallbackKind.Normal && !srgb { g.upload_normal(&res.pixels,sampler) } else { g.upload_sampled(&res.pixels,srgb,sampler) }
     if handle == null { return 0 as u32 }
-    c.entries.push(GpuTexEntry { asset_id: tex.id, gpu_handle: handle })
+    _=g.reloadable(handle,1)
+    let digest=if tex.storage==texasset.StorageKind.External || res.missing {
+        texasset.compute_id(texasset.StorageKind.EmbeddedRgba,tex.color_space,s,"",res.pixels.width,res.pixels.height,res.pixels.rgba)
+    } else {tex.id}
+    g.textures.ptr[sampling.slot(handle)].identity=(digest*%1099511628211)^((fallback as u8) as u64)
+    if found>=0 { c.entries.ptr[found].gpu_handle=handle; return handle }
+    let bytes=(&key) as *u8
+    _=c.index.insert(bytes[0..32],c.entries.len)
+    c.entries.push(GpuTexEntry { asset_id: tex.id,device:g.device_key,root:root,fallback:fallback, gpu_handle: handle })
     return handle
 }
 
@@ -76,6 +103,9 @@ up fn GpuTextureCache.bind_material(
     if mt.emission >= 0 && (mt.emission as i64) < textures.len {
         maps.emission = c.upload_asset(g, &textures[mt.emission as i64], base_dir, texasset.FallbackKind.Emission)
     }
+    // Never turn a partially refused upload into a successful material.
+    if (mt.base_color>=0 && maps.base==0) || (mt.normal>=0 && maps.normal==0) ||
+        (mt.orm>=0 && maps.orm==0) || (mt.emission>=0 && maps.emission==0) {return 0}
     if maps.flags() == 0 { return 0 as u32 }
     let set_id = g.texture_set(maps)
     return if set_id == null { 0 as u32 } else { set_id }

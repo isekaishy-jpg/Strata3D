@@ -1,0 +1,62 @@
+{
+  "control": {
+    "observatory.str": "243e67e5267325c36b61ff4cc9dbf97cd8ae2f6999c6fca77812585fae61af5d",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "visit.str": "ab013ebfb2a5761cdf2aa749e567b71ee7edbb094c2350a8074c1830647d5311",
+    "shaders.str": "f03c8783551ac6b4becb226e20b6c338a1a127387e93c921f13669c3df4a4b91",
+    "strata.exe": "97e951a0558556abc35de9e04e24a12cbe8cefa8576e20f17ae697e4b6b4a7d9",
+    "bench.exe": "254303019adcf0d7bf26179c0859faeac3d1a5dc6a086d78e8f47cdd183f854a"
+  },
+  "candidate": {
+    "observatory.str": "9d4560b2f16c431da7e07b941d9a32b13e6260aa4aa993bfeb38985eaba79610",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "visit.str": "ab013ebfb2a5761cdf2aa749e567b71ee7edbb094c2350a8074c1830647d5311",
+    "shaders.str": "664fc48803803bb9df22bbc4898621296e4de96c886d7a50d0af45019f6857e1",
+    "strata.exe": "97e951a0558556abc35de9e04e24a12cbe8cefa8576e20f17ae697e4b6b4a7d9",
+    "bench.exe": "27bd18166e90ac8d9fa0ae14410b57a534cb60761f2167b2de58ac745ee617ef"
+  },
+  "paired": {
+    "observatory.str": "df78b155696e2c83c4144ee6024e7072a532e9f87f44b0ba8a49cd4a1012092b",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "visit.str": "ab013ebfb2a5761cdf2aa749e567b71ee7edbb094c2350a8074c1830647d5311",
+    "shaders.str": "e4f6a7e9bd9fb73116bc587b0b9c77fc48a1bc84646e6eea99833b654bf3bde2",
+    "strata.exe": "1787f9e0d3dd0019356fa794e81c4045120b5ece7c9e194198646a926c6d1c91",
+    "bench.exe": "1e804379051bb6652d2f7f8e6c6e0363f6a7b735e8f92a14094a9f5b677b805d"
+  },
+  "before": {
+    "observatory.str": "243e67e5267325c36b61ff4cc9dbf97cd8ae2f6999c6fca77812585fae61af5d",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "shaders.str": "f03c8783551ac6b4becb226e20b6c338a1a127387e93c921f13669c3df4a4b91",
+    "strata.exe": "d614adfc7daaca7590bb733ed8dea20dcf632ecef831754aef4a0d64b93fbf6b",
+    "bench.exe": "254303019adcf0d7bf26179c0859faeac3d1a5dc6a086d78e8f47cdd183f854a"
+  },
+  "seed": {
+    "observatory.str": "243e67e5267325c36b61ff4cc9dbf97cd8ae2f6999c6fca77812585fae61af5d",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "shaders.str": "f03c8783551ac6b4becb226e20b6c338a1a127387e93c921f13669c3df4a4b91",
+    "strata.exe": "d614adfc7daaca7590bb733ed8dea20dcf632ecef831754aef4a0d64b93fbf6b",
+    "bench.exe": "c5e926f3534404dd7901e4afeb04ab502d36e8c490e8d796f8000c727017e3e5"
+  },
+  "ltc": {
+    "observatory.str": "243e67e5267325c36b61ff4cc9dbf97cd8ae2f6999c6fca77812585fae61af5d",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "shaders.str": "7907539a540cfd9525fa87e317fc9a98300a31f070bda9120b9225170fedd390",
+    "strata.exe": "d614adfc7daaca7590bb733ed8dea20dcf632ecef831754aef4a0d64b93fbf6b",
+    "bench.exe": "db41fd0d9d9b94acdda666c658a0c398e69a8c5e930d9e5ec0a7ccec7b28b305"
+  },
+  "families2": {
+    "observatory.str": "243e67e5267325c36b61ff4cc9dbf97cd8ae2f6999c6fca77812585fae61af5d",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "shaders.str": "fbaa8d1560f6f5dae323600ccf907adf60e8677d2252a9ef804da1dc316af1d9",
+    "strata.exe": "d614adfc7daaca7590bb733ed8dea20dcf632ecef831754aef4a0d64b93fbf6b",
+    "bench.exe": "62539d5fb9ff05984165c46346c7d8ce47365dfe436c5788d501a81c0214136d"
+  },
+  "final": {
+    "observatory.str": "9d4560b2f16c431da7e07b941d9a32b13e6260aa4aa993bfeb38985eaba79610",
+    "expedition.str": "39f8f3bc9c5b2a76c0b40abe7419d69c73b55dfe2c323e64cc3228d7d86f5a85",
+    "visit.str": "ab013ebfb2a5761cdf2aa749e567b71ee7edbb094c2350a8074c1830647d5311",
+    "shaders.str": "e4f6a7e9bd9fb73116bc587b0b9c77fc48a1bc84646e6eea99833b654bf3bde2",
+    "strata.exe": "1787f9e0d3dd0019356fa794e81c4045120b5ece7c9e194198646a926c6d1c91",
+    "bench.exe": "ad097025b70a26d4f8babf66343c634e983e5b557cd021fdedc8f60104224179"
+  }
+}

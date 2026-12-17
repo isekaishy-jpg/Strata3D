@@ -1,0 +1,90 @@
+//! Portable little-endian bookmark. Store fields, never a native struct
+//! containing pointers or opaque device handles. Validate before applying.
+use pilot
+use tour
+use route
+use works.p
+use station
+use kit.strata3d.core.settings
+use kit.strata3d.render.render
+use kit.strata3d.render.capture
+use std.mem
+use std.fs
+use std.math as m
+use std.fmt
+
+let WORDS=112
+fn sum(data:*u64) -> u64 {
+    var h:u64=14695981039346656037
+    loop i in 0..(WORDS-1) {h=(h^data[i])*%1099511628211}
+    return h
+}
+up fn save(path:str,c:*pilot.Pilot,a:*station.Station,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    var w=[0 as u64;WORDS]
+    let k=c.frame()
+    let d=k.aim.sub(k.eye).normalize()
+    w[0]=0x31434f53;w[1]=route.SEED as u64;w[2]=c.tick as u64;w[3]=c.mode as u64
+    w[4]=if c.paused {1} else {0}
+    w[5]=m.f64_to_bits(k.eye.x);w[6]=m.f64_to_bits(k.eye.y);w[7]=m.f64_to_bits(k.eye.z)
+    w[8]=m.f64_to_bits(d.x);w[9]=m.f64_to_bits(d.y);w[10]=m.f64_to_bits(d.z)
+    w[11]=c.weather as u64;w[12]=c.door as u64;w[13]=c.lamp as u64
+    w[14]=if a.high {1} else {0}
+    if g.history.adapted {
+        let meter=g.meter_half()
+        if meter==null {return false}
+        w[15]=meter as u64
+    }
+    let f=&g.raster.feedback
+    w[16]=f.scale as u64;w[17]=f.elapsed as u64;w[18]=(8+f.pressure) as u64
+    w[19]=m.f64_to_bits(f.average);w[20]=k.view;w[21]=c.count as u64
+    loop i in 0..c.count {w[22+i]=c.events[i]}
+    let quality=settings.encode(r.requested)
+    // Words 86..106: render settings (version five, 168 bytes; older bookmarks hold 164).
+    mem.copy_bytes(&w[86] as *u8,&quality[0] as *u8,168)
+    w[WORDS-1]=sum(&w[0])
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let tmp=fmt.format(&arena,"{}.tmp",path)
+    defer {_=fs.delete_file(tmp)}
+    let written=fs.write_file(tmp,(&w[0] as *u8)[0..WORDS*8]) catch {return false}
+    if written!=WORDS*8 {return false}
+    fs.rename_file(tmp,path) catch {return false}
+    return true
+}
+up fn restore(path:str,c:*pilot.Pilot,a:*station.Station,r:*render.Renderer) -> bool {
+    let n=fs.file_size(path) catch {return false}
+    if n!=WORDS*8 {return false}
+    var arena=mem.Arena.new(&mem.heap);defer arena.destroy()
+    let raw=fs.read_file(path,&arena) catch {return false}
+    if raw.len!=n {return false}
+    var w=[0 as u64;WORDS]
+    mem.copy_bytes(&w[0] as *u8,raw.ptr,n)
+    if w[0]!=0x31434f53 || w[1]!=route.SEED as u64 || w[WORDS-1]!=sum(&w[0]) ||
+        w[2]>=tour.END as u64 || w[3]>2 || w[4]>1 || w[11]>4 || w[12]>2 || w[13]>2 ||
+        w[14]!=(if a.high {1 as u64} else {0 as u64}) || w[15]>65535 || w[16]<50 || w[16]>100 ||
+        w[17]>3600 || w[18]>16 || w[20]>2 || w[21]>64 {return false}
+    let meter=capture.signed_half(w[15] as u16) as f64
+    let avg=m.f64_from_bits(w[19])
+    if (w[15]!=0 && !(meter>=station.EXPOSURE_LOW-0.001 && meter<=station.EXPOSURE_HIGH+0.001)) || !(avg>=0.0 && avg<100000000.0) {return false}
+    var b=pilot.Pilot {tick:w[2] as i64,mode:w[3] as i64,paused:w[4]>0,weather:w[11] as i64,
+        door:w[12] as i64,lamp:w[13] as i64,count:w[21] as i64,
+        eye:p(m.f64_from_bits(w[5]),m.f64_from_bits(w[6]),m.f64_from_bits(w[7])),
+        forward:p(m.f64_from_bits(w[8]),m.f64_from_bits(w[9]),m.f64_from_bits(w[10]))}
+    if !(b.eye.length()<1000000.0 && m.abs_f64(b.forward.length()-1.0)<0.00001) || b.frame().view!=w[20] {return false}
+    loop i in 0..b.count {
+        if w[22+i]>=tour.END as u64*256 {return false}
+        b.events[i]=w[22+i]
+    }
+    var q=settings.decode((&w[86] as *u8)[0..168])
+    if q==null {q=settings.decode((&w[86] as *u8)[0..164])}
+    if q==null || !r.apply(q) || !r.select_view(w[20],r.color.pixels.width,r.color.pixels.height) ||
+        !r.view_quality(settings.Override {}) {return false}
+    let g=r.gpu
+    if g==null {return false}
+    let f=&g.raster.feedback
+    f.scale=w[16] as i64;f.elapsed=w[17] as i64;f.pressure=w[18] as i64-8;f.average=avg
+    f.view=w[20];f.device=g.device_key;f.started=true;f.width=g.width;f.height=g.height;f.last=g.timeline.serial
+    a.restore_meter=meter;a.cut=true;c.*=b
+    return true
+}

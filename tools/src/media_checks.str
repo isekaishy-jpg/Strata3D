@@ -1,0 +1,45 @@
+use kit.strata3d.core.media
+use kit.math.linalg as v
+use kit.openpbr.bsdf
+use kit.openpbr.color as col
+use std.math as m
+test "homogeneous transport, segmentation and compatible OpenPBR single scattering" {
+    let source=v.vec3(1.0,0.5,0.25)
+    let vacuum=media.slab(media.Medium {},500.0,0.0,source)
+    assert(vacuum.apply(source).sub(source).length()==0.0)
+    let pure=media.slab(media.Medium {emission:source},2.0,0.0,source)
+    assert(pure.inscatter.sub(source.scale(2.0)).length()==0.0)
+    loop j in 0..3 {
+        let g=(j-1) as f64*0.8
+        let fog=media.Medium {scattering:v.vec3(0.52,0.1,0.0),absorption:v.vec3(0.12,0.08,0.0),g:g}
+        var ref=bsdf.MediumContract {active:true,sigma_a:col.rgb(0.12,0.08,0.0),sigma_s:col.rgb(0.52,0.1,0.0),anisotropy_g:g}
+        var prior=1.0
+        loop k in 0..51 {
+            let d=k as f64*0.2
+            let mu=(k-25) as f64*0.04
+            let a=media.slab(fog,d,mu,source)
+            let b=media.slab(fog,d*0.33,mu,source).then(media.slab(fog,d*0.67,mu,source))
+            assert(a.transmission.x<=prior && a.transmission.z==1.0)
+            assert(a.inscatter.sub(b.inscatter).length()<1e-9 && a.transmission.sub(b.transmission).length()<1e-9)
+            let expected=bsdf.single_scatter(&ref,d,mu,col.rgb(1.0,0.5,0.25))
+            assert(a.inscatter.sub(v.vec3(expected.r,expected.g,expected.b)).length()<1e-9)
+            prior=a.transmission.x
+        }
+    }
+    assert(media.phase(0.8,1.0)>media.phase(0.8,-1.0))
+}
+test "media boundaries and validation" {
+    var settings=media.Settings {}
+    assert(settings.valid() && settings.depth(0)==settings.near)
+    assert(m.abs_f64(settings.depth(48)-settings.far)<1e-6)
+    loop i in 0..48 {assert(settings.depth(i+1)>settings.depth(i))}
+    assert(!settings.add(media.Local {half:v.Vec3 {}}))
+    loop i in 0..8 {assert(settings.add(media.Local {}))}
+    assert(!settings.add(media.Local {}))
+    settings.local[7].half.z=0.0
+    assert(!settings.valid())
+    settings.local[7]=media.Local {}
+    assert(settings.valid())
+    settings.far=settings.near
+    assert(!settings.valid())
+}

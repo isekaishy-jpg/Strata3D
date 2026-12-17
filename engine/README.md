@@ -2,6 +2,8 @@
 
 The engine is the kit `strata3d` (this folder). A game imports its modules as `use kit.strata3d.<module>` and uses this folder as a dev dependency, or an installed version for a release (see the [repository README](../README.md)).
 
+See the [2.3 rendering worklist](benchmarks/WORKLIST_23.md) and [preflight findings](benchmarks/PREFLIGHT_23.md) for planned development. The [2.2 implementation report](benchmarks/R22_RESULTS.md) and [client guide](benchmarks/ENGINE_22_GUIDE.md) describe the current renderer.
+
 ## Layout
 
 The kit is organized by layer. A module imports only from its own layer or the layers below it; `tools/src/layer_checks.str` enforces this in the test suite.

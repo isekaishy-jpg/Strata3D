@@ -1,0 +1,378 @@
+use finishes as skins
+use actuator
+use visit
+use kit.window.run
+use station
+use expedition
+use kit.strata3d.render.settings
+use kit.strata3d.effects.particles
+use dockyard
+use kit.strata3d.assets.storage
+use kit.strata3d.assets.transfer
+//! Coastal Observatory. Offscreen route and reference capture client.
+use crossing
+use coast
+use works
+use kit.strata3d.water.waves
+use hall
+use windbreak
+use heath
+use hoist
+use inspector
+use machine
+use kit.physics.world as phys
+use route
+use kit.strata3d.render.diffuse
+use kit.strata3d.assets.volume as field
+use kit.strata3d.assets.transport as transport
+use kit.strata3d.core.emitters
+use kit.strata3d.render.capture
+use kit.strata3d.assets.residency
+use kit.strata3d.render.palette
+use kit.strata3d.materials.openpbr_adapter as adapter
+use kit.jobs.runtime as jobs
+use kit.openpbr.surface as op
+use kit.strata3d.mesh.model
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.assets.world
+use kit.strata3d.assets.retained
+use kit.strata3d.render.scene
+use kit.strata3d.render.outdoors
+use kit.strata3d.render.features
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use std.mem
+use std.fmt
+use std.math as m
+use std.fs
+use std.env
+use std.str as strings
+
+use snapshot.save_renderer_png
+
+type Mirror={data:*scene.Library,s:*retained.Scene,air:*outdoors.System}
+fn Mirror.submit(m:*Mirror,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g!=null && g.live.recording && g.live.diffuse {
+        g.scene.clear()
+        g.scene.seconds=m.air.time as f32
+        let sky=&m.air.sky
+        g.wind.weather(sky.wind.x,sky.wind.z,m.air.time)
+        return emitters.sun(&g.scene,sky.sun(),emitters.Power {rgb:sky.energy()}) && m.data.submit(m.s,r,0)
+    }
+    return m.air.apply_layers(r,true,false) && m.data.submit(m.s,r,0)
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let media_mode=args.len>1 && strings.eq(args.ptr[1],"--media")
+    let world_gi=args.len>1 && strings.eq(args.ptr[1],"--diffuse")
+    let mode=if args.len>1 {args.ptr[1]} else {""}
+    let interactive=strings.eq(mode,"--visit") || strings.eq(mode,"--visit-high") || strings.eq(mode,"--visit-smoke")
+    let motion=strings.eq(mode,"--motion") || strings.eq(mode,"--motion-direct")
+    let short=strings.eq(mode,"--queue-smoke")
+    let queued=short || strings.eq(mode,"--queue-general") || strings.eq(mode,"--queue") || strings.eq(mode,"--queue-high")
+    let tails=queued || strings.eq(mode,"--tails") || strings.eq(mode,"--tails-high")
+    let matrix=strings.eq(mode,"--shader-matrix")
+    let families=strings.eq(mode,"--shader-families")
+    let benchmark=strings.eq(mode,"--shader-bench") || matrix || families
+    let inspect=strings.eq(mode,"--shader-inspect") || strings.eq(mode,"--no-ssr")
+    let journey=inspect || benchmark || strings.eq(mode,"--tour-general") || interactive || motion || tails || args.len>1 && (strings.eq(args.ptr[1],"--tour") || strings.eq(args.ptr[1],"--tour-direct") ||
+        strings.eq(args.ptr[1],"--tour-high") || strings.eq(args.ptr[1],"--tour-buffers"))
+    let high=strings.eq(mode,"--queue-high") || strings.eq(mode,"--tails-high") || strings.eq(mode,"--visit-high") || args.len>1 && (strings.eq(args.ptr[1],"--high") || strings.eq(args.ptr[1],"--tour-high"))
+    let shadows= !strings.eq(mode,"--no-shadows")
+    let ocean= !strings.eq(mode,"--no-water")
+    let planar=ocean && strings.eq(mode,"--planar")
+    let taa= !strings.eq(mode,"--no-taa")
+    let indirect= !strings.eq(mode,"--no-indirect")
+    let layers= !strings.eq(mode,"--no-layers")
+    let streaming=(journey && !high) || strings.eq(mode,"--stream") || strings.eq(mode,"--tight") || strings.eq(mode,"--medium")
+    let cap=if strings.eq(mode,"--tight") {60000} else if strings.eq(mode,"--medium") {230000} else {4000000}
+    var plan=residency.Plan.new();defer plan.destroy()
+    var site=model.Model.new();defer site.destroy()
+    crossing.build_bank(&site,high,if journey || strings.eq(mode,"--campus") {if high {164} else {120}} else {0})
+    if journey {actuator.anchors(&site,if high {20} else {8})}
+    var links=actuator.Pair.new();defer links.destroy()
+    var arena=mem.Arena.pages(33554432);defer arena.destroy()
+    let runtime=jobs.Runtime.create(&mem.heap,jobs.Config {budget:4,alias_low_to_mid:true}) catch {return 15}
+    defer {assert(runtime.destroy())}
+    var paint=op.Surface.default()
+    paint.coat_weight=0.26;paint.coat_roughness=0.42
+    var finishes=[adapter.Finish {surface:paint,mapping:1,scale:0.48};2]
+    finishes[0].amount=1.0
+    finishes[1].source=3;finishes[1].amount=0.42;finishes[1].lo=0.76;finishes[1].hi=0.97
+    if strings.eq(mode,"--cook") {return if dockyard.recook(runtime) {0} else {31}}
+    let prepared=dockyard.build(runtime,high,streaming,&arena)
+    if prepared==null {return 23}
+    var sources:dockyard.Sources=prepared;defer sources.geometry.destroy()
+    let chain=&sources.geometry.components.ptr[0].lods
+    let finish=crossing.paint(crossing.GALVANIZED)
+    var stack=palette.Stack {first_mip:if streaming {5} else {0},planes:sources.planes,finishes:finishes[0..2],contrast:2.1}
+    var budget=transfer.Budget {runtime:runtime,limit:8388608}
+    let channel=mem.alloc_array[transfer.Stream](&arena,1)
+    if streaming {
+        let index=sources.index
+        if index==null {return 24}
+        let src=mem.alloc_array[storage.Index](&arena,1)
+        src.*=index
+        channel.*=transfer.Stream {index:src,budget:&budget}
+        stack.stream=channel
+    }
+    defer {if streaming {assert(channel.destroy() && budget.used==0)}}
+    var tiles=skins.Set.new(&arena);defer tiles.destroy()
+    var data=scene.Library.new();defer data.destroy()
+    data.spatial_bounds= !strings.eq(mode,"--all-bounds")
+    if journey && !tiles.attach(&data.palette,&arena) {return 78}
+    var rock=coast.ramp(&arena)
+    if journey && !tiles.cliff(&data.palette,&arena,&rock,coast.paint(coast.CLIFF)) {return 56}
+    if strings.eq(mode,"--campus") && !data.palette.add(palette.Definition {id:7303,base:coast.paint(coast.CLIFF),textures:803,cutout:&rock}) {return 56}
+    if layers && !data.palette.add(palette.Definition {id:7301,textures:801,stack:&stack}) {return 11}
+    if streaming && data.palette.watch(&plan,7301,5)!=0 {return 18}
+    var w=world.World.new();defer w.destroy()
+    var s=retained.Scene.new();defer s.destroy()
+    if streaming {
+        if data.watch(&plan,7302,crossing.JOINTS,crossing.GALVANIZED as i32,chain,finish)!=1 {return 28}
+    } else if !data.add(crossing.JOINTS,crossing.GALVANIZED as i32,&chain.levels.ptr[0].mesh,finish) {return 28}
+    let joints=w.spawn("Gussets")
+    if !w.set_mesh(joints,world.MeshComponent {refs:world.References {instance:7302,region:1},
+        asset_id:crossing.JOINTS,part_index:crossing.GALVANIZED as i32,local_bounds:chain.bounds}) {return 29}
+    let lift=w.spawn("Freight platform")
+    let dish=w.spawn("Azimuth turntable")
+    let gate=w.spawn("Sliding gate")
+    if !w.set_position(gate,v.vec3(hall.door_x(1.0),0.0,0.0)) {return 57}
+    var bulb=world.INVALID_ENTITY
+    loop i in 0..site.parts.len {
+        let part=&site.parts.ptr[i]
+        let id=part.layer as u32
+        let slot=part.slot as i32
+        let actor=w.spawn(crossing.cell(part.layer))
+        if part.layer==works.SHUTTER && !w.set_parent(actor,gate) {return 57}
+        if part.layer==hall.BULB {bulb=actor}
+        if !data.add(id,slot,&part.mesh,crossing.paint(part.slot)) {return 1}
+        if (part.layer==crossing.BLUFF || part.layer==crossing.SPAN || part.layer==works.PORTAL || part.layer==works.MOUNT || part.layer==works.HALL) && !data.occluder(id,slot) {return 45}
+        let tile=if !journey {0} else if part.slot==works.CAST {skins.PAVING}
+            else if part.slot==works.TIMBER {skins.TIMBER}
+            else if part.layer==works.HALL && part.slot==works.IVORY {skins.SHEET}
+            else if part.layer==works.HALL && part.slot==works.TEAL {skins.ENAMEL}
+            else {0}
+        if !w.set_mesh(actor,world.MeshComponent {
+            refs:world.References {instance:id as u64*256+slot as u64,region:id as u64/100,
+                finish:if part.slot==coast.CLIFF {7303 as u64} else if layers && part.slot==crossing.OXIDE {7301 as u64} else {tile as u64}},
+            asset_id:id,part_index:slot,local_bounds:meshopt.compute_bounds(&part.mesh)}) {return 2}
+        if part.layer==crossing.LIFT && !w.set_parent(actor,lift) {return 32}
+        if part.layer==crossing.DISH && !w.set_parent(actor,dish) {return 33}
+    }
+
+    if journey && !links.install(&w,&data,high) {return 66}
+    var pines=windbreak.Pines.new(&arena);defer pines.destroy()
+    pines.district=journey || strings.eq(mode,"--campus")
+    pines.trail=strings.eq(mode,"--forest") || strings.eq(mode,"--forest-fog")
+    if !pines.plant(&arena,&w,&data,high) {return 44}
+    fmt.println("Pines={} triangles={}",pines.count,pines.triangles)
+    var window:?*run.App=null
+    defer {let a=window;if a!=null {a.free()}}
+    var host=visit.Host {smoke:strings.eq(mode,"--visit-smoke")}
+    var r=render.Renderer {samples:1};defer r.destroy()
+    r.client_width=if tails {1920} else {1280};r.client_height=if tails {1080} else {720}
+    if benchmark {r.client_width=2560;r.client_height=1440}
+    if journey && !r.apply(settings.RenderSettings {profile:true,denoise:true,compute_ao:true,cascades:if high {4} else {2},resolution:512}) {return 60}
+    if queued {
+        let app=run.App.new(&mem.heap) catch {return 69}
+        window=app
+        let win=app.create_window(run.WindowConfig {title:"Observatory timing run    Esc to stop",width:1920,height:1080}) catch {return 70}
+        r.hwnd=app.native_handle(win);r.canvas.native=true;r.canvas.width=1920;r.canvas.height=1080
+        var q=r.requested;q.vsync=false
+        if !r.apply(q) {return 60}
+    }
+    if interactive {
+        let app=run.App.new(&mem.heap) catch {return 69}
+        window=app
+        if !host.open(app,&r) {return 70}
+    }
+    if !r.resize(r.client_width,r.client_height) || !r.select(render.Backend.Vulkan) {return 3}
+    let g=r.gpu
+    if g==null {return 4}
+    if !journey {g.taa=taa;g.shadows=shadows;g.indirect=indirect;g.temporal_indirect=true;g.ssgi=true}
+    if strings.eq(mode,"--packets") || (journey && !strings.eq(mode,"--tour-direct") && !strings.eq(mode,"--motion-direct")) {
+        g.batch_opaque=true;g.indexed_packets=true;g.compute_packets=true;g.occlude=true
+    }
+    if !interactive {g.profile.enabled=true}
+    let buffers=strings.eq(mode,"--buffers") || strings.eq(mode,"--tour-buffers")
+    g.capture_motion=buffers;g.capture_hdr=buffers
+    g.general_hybrid=strings.eq(mode,"--queue-general") || strings.eq(mode,"--general") || strings.eq(mode,"--tour-general")
+    g.shadow_radius=40.0
+    if benchmark {g.profile.statistics=false;g.profile.family_timing=families} else if !interactive && !strings.eq(mode,"--no-clusters") {g.cluster_size=128}
+    var ropes=hoist.Lines.new();defer ropes.destroy()
+    if !ropes.build(&r,&w,&data,high) {return 34}
+    var source_unit=inspector.Source.new();defer source_unit.destroy()
+    var bot=machine.Body.new(105,high);defer bot.destroy()
+    if !bot.install(&r,&w,&data,!journey) {return 39}
+    var triangles=pines.triangles+site.triangles()+chain.levels.ptr[0].triangles+ropes.mesh.indices.len/3
+    loop i in 0..4 {triangles+=bot.parts.ptr[i].mesh.indices.len/3}
+    fmt.println("Observatory seed={} meshes={} triangles={}",route.SEED,site.parts.len+6+pines.loaded,triangles)
+    var floor=[phys.box(v.vec3(-16.0,7.0,-3.4),v.vec3(16.0,8.0,3.4))]
+    var air=outdoors.System {high:high,screen_reflections: !strings.eq(mode,"--no-ssr")}
+    loop i in 0..4 {
+        loop k in 0..2 {
+            air.piles[2*i+k]=waves.Pile {x:works.dock_x(k),z:works.dock_z(i),radius:0.18}
+        }
+    }
+    loop k in 0..2 {air.piles[8+k]=waves.Pile {x:6.56,z: -4.15-1.29*k as f64,radius:0.154}}
+    if journey {
+        if !w.set_parent(bot.root,dish) {return 39}
+        var guest=source_unit.spawn(v.vec3(23.72,11.59,6.15));defer guest.destroy()
+        var room=hall.Field.new();defer room.destroy()
+        var foam=particles.Pool.new(&mem.heap,1871,384);defer foam.destroy();foam.floor= -1.0
+        _=foam.add(particles.Emitter {mode:0,colour:v.vec3(0.68,0.8,0.82),lifetime:0.48,spread:1.25,
+            radius:particles.Curve {start:0.007,middle:0.004,end:0.001},
+            alpha:particles.Curve {start:0.55,middle:0.44,end:0.0},rebound:0.0,soft:0.035})
+        _=foam.add(particles.Emitter {mode:0,colour:v.vec3(0.55,0.7,0.77),lifetime:0.61,spread:0.57,
+            radius:particles.Curve {start:0.024,middle:0.092,end:0.16},force:v.vec3(0.0,-1.3,0.0),
+            alpha:particles.Curve {start:0.08,middle:0.051,end:0.0},drag:1.8,soft:0.19})
+        var district=station.Station {links:&links,w:&w,s:&s,data:&data,air:&air,source:&source_unit,agent:&guest,lift:lift,dish:dish,door:gate,bulb:bulb,
+            field:&room,foam:&foam,plan:&plan,bot:&bot,ropes:&ropes,high:high,streaming:streaming,
+            deviation:chain.levels.ptr[1].geometric_error}
+        let app=window
+        if matrix {return expedition.matrix(&district,&r)}
+        if inspect {return expedition.inspect_shading(&district,&r)}
+        if tails || motion {return expedition.playback(&district,&r,motion,app,short)}
+        if app!=null {return host.play(app,&r,&district)}
+        return expedition.album(&district,&r,buffers,benchmark)
+    }
+    var mirror=Mirror {data:&data,s:&s,air:&air}
+    air.sky.elevation=0.51;air.sky.azimuth= -2.05
+    air.sky.coverage=0.32
+    let paths=["approach.png","lift.png","span.png","return.png","sun.png","boundary.png","road.png","water-only.png"]
+    if strings.eq(mode,"--forest") || strings.eq(mode,"--forest-fog") {
+        var scrub=heath.Heath.new(&arena);defer scrub.destroy()
+        if !scrub.prepare(&data,high) {return 60}
+        var marks=[0 as u64;96]
+        let shots=["grove.png","highway.png","overhead.png"]
+        loop j in 0..192 {
+            let i=if j<96 {j} else {191-j}
+            if i%32==0 || i%32==31 {g.cut_history()}
+            let cam=heath.drive(i)
+            if !scrub.move(&w,cam.eye) {return 61}
+            if j<96 {marks[i]=scrub.digest} else if marks[i]!=scrub.digest {return 62}
+            if j==0 {
+                if !w.set_position(lift,v.vec3(0.0,hoist.floor(0.0),0.0)) {return 63}
+                if !w.set_transform(dish,crossing.drive(0.0)) {return 64}
+                var agent=source_unit.spawn(v.vec3(-6.0,8.0,-1.51));defer agent.destroy()
+                if !agent.advance(1,floor[0..1],1.0) || !bot.sync(&w,&agent) {return 65}
+            }
+            s.sync(&w)
+            air.time=i as f64/16.0
+            if strings.eq(mode,"--forest-fog") {g.medium=outdoors.marine(&air.sky,false)}
+            let pose=ropes.sample(0.0)
+            if !bot.stage(&r,j as u64,j==0) || !ropes.track.stage(&r,ropes.id,j as u64,j==0,pose) {return 66}
+            r.begin(cam,0)
+            if !air.apply_layers(&r,true,true) || !data.submit(&s,&r,0) {return 67}
+            r.finish()
+            if r.failed_gpu || !bot.commit(&r) || !ropes.track.commit(&r,pose,true) {return 68}
+            let f=g.timeline.recent(0)
+            if f==null {return 69}
+            fmt.println("heath,{},{},{},{},{},{},{},{},{},{},{},{}",j,i,scrub.resident,scrub.entered,scrub.left,
+                f.submitted,f.rejected,f.triangles,f.shadow_triangles,f.atlas_us,f.gpu_us,f.reserved)
+            if j<96 && i%32==15 && !save_renderer_png(&r,shots[i/32]) {return 70}
+        }
+        if scrub.left==0 || scrub.resident==0 || scrub.entered!=scrub.left+scrub.resident {return 71}
+        return 0
+    }
+    var distance=0.0
+    loop j in 0..8 {
+        let tick=route.key(if j==7 {2} else {j}).tick
+        let view=if j==6 {1 as u64} else {0 as u64}
+        if !r.select_view(view,1280,720) {return 5}
+        if media_mode {g.medium=outdoors.marine(&air.sky,high)}
+        g.cut_history();g.view_exposure=1.0
+        air.time=tick as f64/60.0
+        if !w.set_position(lift,v.vec3(0.0,hoist.floor(air.time),0.0)) {return 6}
+        if !w.set_transform(dish,crossing.drive(air.time)) {return 35}
+        let pose=ropes.sample(air.time)
+        // Keyframes are random-access stills. Replay the same fixed steps
+        // from spawn, independent of how many accumulation views follow.
+        var agent=source_unit.spawn(v.vec3(-6.0,8.0,-1.51));defer agent.destroy()
+        agent.walker.yaw=1.5707963267948966
+        loop step in 0..(tick+1) {if !agent.advance(step as u64+1,floor[0..1],1.0) {return 40}}
+        if !bot.sync(&w,&agent) {return 41}
+        s.sync(&w)
+        loop k in 0..8 {
+            let cam=route.camera(tick,view)
+            if streaming {
+                let d=cam.eye.sub(v.vec3(0.0,7.0,-2.0)).length()
+                plan.begin(residency.Limits {io:cap,upload:cap,publish:1,hold:3})
+                if !plan.request(0,residency.Demand {pixels:720.0*cam.focal*2.08/m.max_f64(d,1.0),
+                    distance:d,approach:m.max_f64(0.0,distance-d)}) {return 19}
+                if planar && !plan.request(0,residency.Demand {pixels:256.0/m.max_f64(d,1.0),
+                    distance:d,importance:0.5}) {return 20}
+                let deviation=chain.levels.ptr[1].geometric_error
+                let pixels=720.0*cam.focal*deviation/m.max_f64(1.0,d-4.0)
+                if !plan.request(1,residency.Demand {pixels:0.0,distance:d,error:pixels/2.0}) {return 30}
+                distance=d
+                r.begin(cam,0)
+                if !data.pump(&plan,&r) {return 21}
+                let item=&plan.items.ptr[0]
+                fmt.println("group,{},{},{},{},{}",j,k,plan.items.ptr[1].target,plan.items.ptr[1].level,g.ledger.mesh_bytes)
+                fmt.println("stream,{},{},{},{},{},{},{},{},{},{}",j,k,item.target,item.level,plan.stats.uploaded,
+                    plan.stats.repeat,plan.stats.denied,plan.stats.lag,g.texture_bytes,g.heap.peak)
+            }
+            if !bot.stage(&r,(j*8+k) as u64,k==0) {return 42}
+            if !ropes.track.stage(&r,ropes.id,(j*8+k) as u64,k==0,pose) {return 36}
+            if world_gi && k==0 && !g.field.enabled {
+                // The shelter and its approach. Deterministic stills use
+                // the same budgeted raster path as the live update loop.
+                var local=field.Volume.new(field.Grid {nx:4,ny:3,nz:4,pitch:2.0,origin:v.vec3(-20.0,7.7,-3.0)})
+                defer local.destroy()
+                var bounds=transport.Scene.new();defer bounds.destroy()
+                bounds.sky=air.sky.tint.scale(0.22)
+                bounds.add(v.vec3(-18.0,11.9,0.0),v.vec3(3.2,0.32,4.7),transport.Paint {})
+                bounds.add(v.vec3(-18.0,7.8,0.0),v.vec3(4.0,0.2,3.4),transport.Paint {})
+                var raster=diffuse.Raster {owner:763}
+                if !raster.settle(&r,&mirror,&local,&bounds,cam.eye) || raster.finished<16 ||
+                    !g.field.bind(763,&local,null,bounds.sky,raster.last,1.0,0) {return 47}
+                fmt.println("Shelter GI probes={} captures={} bytes={}",raster.finished,raster.faces,g.field.bytes())
+            }
+            if k==0 && planar {
+                let result=capture.record(&r,&mirror,1,capture.Request {owner:101,side:if high {512} else {256},
+                    planar:capture.mirror(cam,air.level)},tick)
+                if result!=capture.Result.Submitted {return 12}
+            }
+            r.begin(cam,0x27576a)
+            let opts=features.Options {sky:j!=7,ocean:ocean,planar:planar,stable:true}
+            if !features.apply(&r,&air,opts) || !data.submit(&s,&r,0) {return 7}
+            if strings.eq(mode,"--campus") && (!hall.light(&r,true) || !hall.glazing(&r)) {return 58}
+            r.finish()
+            if r.failed_gpu {return 8}
+            if media_mode && (g.scene.optics[1]&64)==0 {return 53}
+            if world_gi && (g.scene.optics[1]&16)==0 {return 48}
+            if !bot.commit(&r) {return 43}
+            if !ropes.track.commit(&r,pose,true) {return 37}
+            if k==7 && planar && !features.status(&r,opts).effective.planar {return 13}
+        }
+        fmt.println("shot {} runs={} dirty={}",j,g.skins.runs,g.skins.jobs.ptr[0].dirty)
+        if buffers {
+            let hdr=g.linear_pixels();let mv=g.motion_pixels()
+            if hdr==null || mv==null {return 49}
+            let color=["approach.hdr16","lift.hdr16","span.hdr16","return.hdr16","sun.hdr16","boundary.hdr16","road.hdr16","water-only.hdr16"]
+            let motion=["approach.mv16","lift.mv16","span.mv16","return.mv16","sun.mv16","boundary.mv16","road.mv16","water-only.mv16"]
+            let size=1280*720*8
+            let hc=fs.write_file(color[j],(hdr as *u8)[0..size]) catch {return 50}
+            let mc=fs.write_file(motion[j],(mv as *u8)[0..size]) catch {return 51}
+            if hc!=size || mc!=size {return 52}
+        }
+        if !save_renderer_png(&r,paths[j]) {return 9}
+    }
+    fmt.println("compact={} remap={} blockers={} pyramid={}",g.compact_active,g.remap,g.occluder_draws,g.pyramid_bytes)
+    fmt.println("Deformation runs={} vertices={} bytes={}",g.skins.runs,g.skins.vertices,g.skins.bytes)
+    // Boundary and road share tick 960. The camera cut resets velocity.
+    // With shadows disabled both rigs leave the view under the bridge
+    // twice. The retained scene may skip their hidden poses entirely.
+    if (shadows && g.skins.runs!=35) || (!shadows && (g.skins.runs<25 || g.skins.runs>35)) {return 38}
+    if streaming {
+        fmt.println("io reads={} delivered={} aborted={} failed={} bytes={} peak={} worker_us={}",channel.issued,channel.completed,
+            channel.cancelled,channel.failed,channel.read_bytes,budget.peak,channel.worker_us)
+        if channel.completed==0 || channel.failed!=0 {return 46}
+    }
+    if !g.timeline.export_csv("frames.csv") || !g.timeline.export_routes("routes.csv") {return 14}
+    fmt.println("Clusters tested={} triangles skipped across passes={}",g.cluster_tests,g.cluster_skipped)
+    return 0
+}

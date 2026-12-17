@@ -1,0 +1,106 @@
+//! Stylized seascape for an upright camera. Sky and distant sea are
+//! scanlines. Near wave facets, sun glitter and foam use actual world space.
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use std.math
+
+up fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let k = (math.clamp_f64(t,0.0,1.0)*256.0) as u32
+    let rb = ((a & 0xff00ff)*(256-k)+(b & 0xff00ff)*k)>>8
+    let g = ((a & 0xff00)*(256-k)+(b & 0xff00)*k)>>8
+    return (rb & 0xff00ff) | (g & 0xff00)
+}
+
+up type Air = {
+    sun: v.Vec3 = v.Vec3 { x:0.23, y:0.16, z:1.0 },
+    zenith: u32 = 0x185389, haze: u32 = 0xffc38a,
+    density: f64 = 0.0045, sea: u32 = 0x15607b,
+}
+
+up fn Air.scatter(a: *Air, ink: u32, distance: f64) -> u32 {
+    return mix(ink,a.haze,1.0-math.exp(-distance*a.density))
+}
+
+up fn Air.paint(a: *Air, r: *render.Renderer, time: f64) {
+    let c = &r.camera
+    let p = &r.canvas
+    let f = p.height as f64*c.focal
+    let level = p.height as f64*0.5+f*c.forward.y/math.max_f64(0.1,c.vertical.y)
+    let dot = c.forward.dot(a.sun)
+    let sx = (p.width as f64*0.5+f*c.right.dot(a.sun)/math.max_f64(0.1,dot)) as i32
+    let sy = (p.height as f64*0.5-f*c.vertical.dot(a.sun)/math.max_f64(0.1,dot)) as i32
+    let radius = f*0.089
+    loop i in 0..(p.height as i64) {
+        let y = i as i32
+        let angle = (level-i as f64)/f
+        if angle>=0.0 {
+            let thin = math.exp(-angle*3.4)
+            let dust = math.exp(-angle*8.5)
+            let sky = mix(mix(a.zenith,0xff9794,thin),a.haze,dust)
+            p.fill_rect(0,y,p.width,y+1,sky)
+            if dot>0.0 {
+                let h = (y-sy) as f64/radius
+                loop j in 0..16 {
+                    let d = 4.8-j as f64*0.25
+                    if math.abs_f64(h)<d {
+                        let w = (math.sqrt(d*d-h*h)*radius) as i32
+                        let forward = 1.0/(1.0+d*d*0.64)
+                        p.fill_rect(sx-w,y,sx+w+1,y+1,mix(sky,0xffd177,forward))
+                    }
+                }
+                if math.abs_f64(h)<1.0 {
+                    let span = (math.sqrt(1.0-h*h)*radius) as i32
+                    p.fill_rect(sx-span,y,sx+span+1,y+1,mix(0xffffe4,0xffdf85,h*0.8))
+                }
+            }
+        } else {
+            let fresnel = 0.02+0.98*math.exp(angle*8.0)
+            let water = mix(a.sea,a.haze,fresnel)
+            p.fill_rect(0,y,p.width,y+1,water)
+            if dot>0.0 {
+                let ripple = math.sin(i as f64*3.1+time*1.45)+math.sin(i as f64*1.23-time*1.3)
+                let w = (radius*(1.08+0.31*ripple)*math.exp(angle*1.6)) as i32
+                let x = sx+(radius*0.23*ripple) as i32
+                p.fill_rect(x-w,y,x+w,y+1,mix(water,0xffe59b,(0.8+0.24*ripple)*math.exp(angle*3.8)))
+            }
+        }
+    }
+}
+
+up fn height(x: f64, z: f64, time: f64) -> f64 {
+    return 0.16*math.sin(0.49*z+0.12*x+time*1.22)+0.09*math.sin(0.34*x-0.37*z+time*1.65)
+}
+
+fn sample(a: *Air, eye: v.Vec3, x: f64, z: f64, t: f64) -> u32 {
+    let u = math.cos(0.49*z+0.12*x+t*1.22)
+    let w = math.cos(0.34*x-0.37*z+t*1.65)
+    let n = v.vec3(-0.019*u-0.031*w,1.0,-0.078*u+0.033*w).normalize()
+    let view = eye.sub(v.vec3(x,0.0,z)).normalize()
+    let f = math.clamp_f64(1.0-n.dot(view),0.0,1.0)
+    let fresnel = 0.02+0.98*f*f*f*f*f
+    let glint = n.dot(view.add(a.sun.normalize()).normalize())
+    let ink = mix(mix(0x126186,0x35a8b3,0.4+0.19*(u-w)),0xf8b798,fresnel*0.86)
+    if glint>0.992 { return mix(ink,0xffefa2,(glint-0.992)*125.0) }
+    return ink
+}
+
+up fn Air.waves(a: *Air, r: *render.Renderer, time: f64, left: f64, near: f64, cell: f64, nx: i64, nz: i64) {
+    loop j in 0..nz {
+        let z = near+cell*j as f64
+        var p = v.vec3(left,height(left,z,time),z)
+        var q = v.vec3(left,height(left,z+cell,time),z+cell)
+        loop i in 0..nx {
+            let x = left+cell*(i+1) as f64
+            let b = v.vec3(x,height(x,z,time),z)
+            let c = v.vec3(x,height(x,z+cell,time),z+cell)
+            let color = sample(a,r.camera.eye,x,z,time)
+            r.triangle(p,q,c,color)
+            r.triangle(p,b,c,mix(color,a.sea,0.09))
+            if p.y>0.23 {
+                r.triangle(p,p.lerp(b,0.78),p.lerp(q,0.10),0x93e1d8)
+            }
+            p = b
+            q = c
+        }
+    }
+}

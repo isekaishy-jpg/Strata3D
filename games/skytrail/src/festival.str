@@ -1,0 +1,82 @@
+//! Moving landmarks along the run. Keep the central flight corridor clear.
+use kit.strata3d.render.render
+use kit.math.linalg as v
+use std.math
+use flight
+
+up fn flock(r: *render.Renderer, z: f64, t: f64, ink: u32) {
+    let mid = flight.channel(z)+math.sin(z+t*0.35)*8.0
+    loop i in 0..7 {
+        let x = (i-3) as f64
+        let p = v.vec3(mid+x*2.2,22.0+math.sin(x+t*1.2),z-2.0*math.abs_f64(x))
+        let flap = math.sin(t*6.1+x*2.8)
+        loop k in 0..2 {
+            let d = if k==0 { -1.0 } else { 1.0 }
+            let elbow = p.add(v.vec3(d*0.55,0.28+0.26*flap,0.0))
+            let tip = p.add(v.vec3(d*1.28,0.13+flap*0.52,-0.24))
+            let back = elbow.add(v.vec3(0.0,-0.2,0.0))
+            r.triangle(p,back,elbow,ink)
+            r.triangle(elbow,back,tip,ink)
+        }
+    }
+}
+
+// Regatta buoys with a race pennant and an expanding ripple at their feet.
+up fn buoy(r: *render.Renderer, p: v.Vec3, t: f64, ink: u32) {
+    let a = p.add(v.vec3(-0.48,0.0,0.0))
+    let b = p.add(v.vec3(0.48,0.0,0.0))
+    let c = p.add(v.vec3(0.18,1.32,0.0))
+    let d = p.add(v.vec3(-0.18,1.32,0.0))
+    let h = 3.5+math.sin(p.z+3.0*t)*0.12
+    let tip = p.add(v.vec3(0.0,h,0.0))
+    r.quad(a,b,c,d,ink)
+    r.quad(a.lerp(d,0.38),b.lerp(c,0.38),b.lerp(c,0.62),a.lerp(d,0.62),0xfff0c6)
+    r.quad(c,d,tip,tip.add(v.vec3(0.075,0.0,0.0)),0x342c48)
+    r.triangle(tip,tip.add(v.vec3(0.0,-0.88,0.0)),tip.add(v.vec3(1.63,-0.38+math.sin(p.z+t*9.0)*0.18,0.0)),ink)
+    let w = 1.6+math.cos(t*3.0+p.z)*0.35
+    r.triangle(p.add(v.vec3(-w,0.0,0.0)),p.add(v.vec3(w,0.0,0.0)),p.add(v.vec3(0.0,0.0,-1.2)),0x8eeddd)
+}
+
+// Ribbed hot-air balloons above Solar Reach.
+up fn balloon(r: *render.Renderer, base: v.Vec3, ink: u32, gold: u32, shade: u32) {
+    let y = [0.0,1.7,5.0,12.0,17.0,20.0,21.0]
+    let w = [0.75,0.86,1.1,6.5,6.2,4.3,0.0]
+    loop i in 0..12 {
+        let a = math.TAU*i as f64/12.0
+        let b = math.TAU*(i+1) as f64/12.0
+        let u = v.vec3(math.cos(a),0.0,math.sin(a))
+        let v1 = v.vec3(math.cos(b),0.0,math.sin(b))
+        loop k in 0..6 {
+            let p = base.add(v.vec3(0.0,y[k],0.0))
+            let q = base.add(v.vec3(0.0,y[k+1],0.0))
+            if k==1 {
+                if i%3==0 { r.triangle(p.add(u),q.add(u),p.add(u.scale(0.81)),shade) }
+                continue
+            }
+            var color = if i%2==0 { ink } else { gold }
+            if k==0 || (k==2 && i%2==0) { color = shade }
+            r.quad(p.add(u.scale(w[k])),p.add(v1.scale(w[k])),q.add(v1.scale(w[k+1])),q.add(u.scale(w[k+1])),color)
+        }
+    }
+}
+
+up fn finish(r: *render.Renderer) {
+    let z = flight.distance(flight.TOTAL)+2.0
+    let mid = flight.channel(z)
+    loop k in 0..2 {
+        let x = mid+(if k==0 { -19.0 } else { 19.0 })
+        let a = v.vec3(x-0.64,0.0,z)
+        let b = v.vec3(x+0.64,0.0,z)
+        let top = v.vec3(0.0,29.0,0.0)
+        r.quad(a,b,b.add(top),a.add(top),0xda3333)
+        r.triangle(a.add(top),b.add(top),b.add(top).add(v.vec3(5.0,-1.0,0.0)),0xffac39)
+    }
+    loop i in 0..32 {
+        loop j in 0..3 {
+            let a = v.vec3(mid-19.0+i as f64*1.1875,22.0+j as f64*1.1875,z)
+            let b = a.add(v.vec3(1.1875,0.0,0.0))
+            let h = v.vec3(0.0,1.1875,0.0)
+            r.quad(a,b,b.add(h),a.add(h),if (i+j)%2==0 { 0x292036 as u32 } else { 0xffefc9 as u32 })
+        }
+    }
+}

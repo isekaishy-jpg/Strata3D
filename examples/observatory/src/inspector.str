@@ -1,0 +1,105 @@
+//! A two-legged receiver maintenance unit. All measurements are metres.
+//! The head lamp follows an authored socket above two opposed walking legs.
+use kit.anim.rig
+use kit.anim.clip
+use kit.anim.math as am
+use kit.anim.ik
+use kit.anim.player
+use kit.strata3d.play.locomotion as motion
+use kit.math.linalg as v
+use kit.physics.world
+use kit.physics.pogo
+use std.mem
+use std.math as m
+
+fn p(x:f64,y:f64,z:f64) -> v.Vec3 {return v.vec3(x,y,z)}
+fn skeleton() -> rig.Rig {
+    var b=rig.RigBuilder.new(&mem.heap);defer b.destroy()
+    let root=b.add_joint("carrier",-1,am.Trs {})
+    loop side in 0..2 {
+        let x=if side==0 {-0.22} else {0.22}
+        let hip=b.add_joint(if side==0 {"left"} else {"right"},root,am.Trs {t:p(x,0.93,0.0)})
+        let knee=b.add_joint(if side==0 {"knee L"} else {"knee R"},hip,am.Trs {t:p(0.0,-0.43,0.15)})
+        _=b.add_joint(if side==0 {"foot L"} else {"foot R"},knee,am.Trs {t:p(0.0,-0.41,-0.15)})
+    }
+    let head=b.add_joint("turret",root,am.Trs {t:p(0.0,1.23,0.0)})
+    b.add_socket("lamp",head,am.Trs {t:p(0.0,0.18,0.34)})
+    loop i in 0..8 {b.add_skin_joint(i as i32)}
+    return b.build(&mem.heap) catch {panic("inspector skeleton")}
+}
+fn swing(b:*clip.ClipBuilder,target:u32,axis:v.Vec3,start:f64,mid:f64) {
+    let times=[0.0,0.5,1.0]
+    let a=am.Quat.from_axis_angle(axis,start)
+    let c=am.Quat.from_axis_angle(axis,mid)
+    let frames=[a.x,a.y,a.z,a.w,c.x,c.y,c.z,c.w,a.x,a.y,a.z,a.w]
+    assert(b.add_rotation(target,clip.Interp.Linear,times[0..3],frames[0..12]))
+}
+fn action(index:u64) -> clip.Clip {
+    var b=clip.ClipBuilder.new(&mem.heap,index+1)
+    b.set_duration(1.0)
+    let times=[0.0,1.0]
+    let values=[0.0,0.0,0.0,0.0,0.0,if index==1 {1.0} else {0.0}]
+    assert(b.add_translation(0,clip.Interp.Linear,times[0..2],values[0..6]))
+    if index==1 {
+        let axis=p(1.0,0.0,0.0)
+        swing(&b,1,axis,-0.32,0.32)
+        swing(&b,4,axis,0.32,-0.32)
+        assert(b.add_marker(1,0,0.02,"left plant"))
+        assert(b.add_marker(2,1,0.52,"right plant"))
+    }
+    if index==2 {swing(&b,7,p(0.0,1.0,0.0),-0.48,0.48)}
+    return b.build() catch {panic("inspector clip")}
+}
+up type Source={skeleton:rig.Rig,idle:clip.Clip,stride:clip.Clip,aim:clip.Clip}
+up fn Source.new() -> Source {
+    return Source {skeleton:skeleton(),idle:action(0),stride:action(1),aim:action(2)}
+}
+up fn Source.destroy(s:*Source) {s.skeleton.destroy();s.idle.free();s.stride.free();s.aim.free()}
+up type Agent={
+    walker:motion.Walker, locks:[2]ik.FootLockState=[ik.FootLockState {};2],
+    lamp:v.Vec3=v.Vec3 {},steps:i64=0,error:f64=0.0,
+}
+up fn Source.spawn(s:*Source,start:v.Vec3) -> Agent {
+    let gait=motion.Gait {rigging:&s.skeleton,idle:&s.idle,walk:&s.stride,aim:&s.aim,upper:s.skeleton.eval_index(7),speed:1.0}
+    return Agent {walker:motion.Walker.new(gait,pogo.spawn(start,pogo.Tuning.grounded_profile()))}
+}
+up fn Agent.destroy(a:*Agent) {a.walker.destroy()}
+up fn Agent.advance(a:*Agent,serial:u64,bodies:[]world.Body,throttle:f64) -> bool {
+    let w=&a.walker
+    if serial==w.tick {return true}
+    let r=w.gait.rigging
+    var events=[player.FiredEvent {};8]
+    let dt=1.0/60.0
+    let emitted=w.step(serial,bodies,dt,throttle,1.0,events[0..8])
+    if emitted<0 {return false}
+    loop i in 0..emitted {if events[i].marker_id==1 || events[i].marker_id==2 {a.steps+=1}}
+    let support=w.body.ground
+    var hit=ik.GroundHit {}
+    if support!=null && w.body.grounded {
+        let body=&bodies[support]
+        hit=ik.GroundHit {hit:true,height:body.hi.y+body.velocity.y*dt,support_id:support as u64+1,
+            support_pos:body.lo.add(body.velocity.scale(dt))}
+    }
+    a.error=0.0
+    loop side in 0..2 {
+        let phase=w.state.cur_player.time
+        let stance=w.state.cur_state==0 || ((phase<0.5)==(side==0))
+        let i=side as i32*3
+        let leg=ik.TwoBoneConfig {root:r.eval_index(i+1),mid:r.eval_index(i+2),end:r.eval_index(i+3),
+            pole_world:p(if side==0 {-0.22} else {0.22},0.4,2.0)}
+        var sole=0.09
+        if !stance {
+            let swing_time=if side==0 {phase-0.5} else {phase}
+            sole+=0.142*m.sin(6.283185307179586*swing_time)
+        }
+        let err_dist=w.foot(&a.locks[side],leg,hit,stance,sole)
+        if stance {a.error=m.max_f64(a.error,err_dist)}
+        // The ankle servo keeps the sole level independent of knee bend.
+        var foot=w.pose.local.ptr[leg.end as i64]
+        foot.r=am.Quat.from_mat4(w.pose.global.ptr[leg.mid as i64]).inverse()
+        w.pose.set_local(leg.end,foot)
+        _=w.pose.eval_dirty(r)
+    }
+    a.lamp=w.socket(0)
+    return true
+}

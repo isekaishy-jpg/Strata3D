@@ -5,6 +5,7 @@ use kit.strata3d.render.render
 use kit.strata3d.core.texture
 use kit.strata3d.ui.outlines
 use tide_type as face
+use kit.strata3d.ui.options
 use kit.ui.layout
 use tide_menu
 use kit.strata3d.gpu.vulkan
@@ -248,7 +249,7 @@ up fn draw(hud: *Hud,book: *outlines.Book,r: *render.Renderer,s: *level.Station,
     let scale = math.min_f64(target,w as f64/400.0)
     let l = &hud.content
     if (hud.small.w == 0 || !sgpu.has_ui_image(g,SKIN as ui.ImageId)) && !upload(g,hud) { return false }
-    if !l.begin(w,h,scale,14) { return false }
+    if !l.begin(w,h,scale,14+options.SLOTS) { return false }
     defer l.pages.end_frame()
     if hud.menu.open {
         if !pause(hud,book,s) { return false }
@@ -256,5 +257,6 @@ up fn draw(hud: *Hud,book: *outlines.Book,r: *render.Renderer,s: *level.Station,
         if !mission(hud,s) || !help(hud,s,grabbed) { return false }
         marker(hud,r,s)
     }
+    if !r.panel.paint(l,14,r.effective,r.latest(),g.width,g.height,g.display_w,g.display_h,r.canvas.width,r.canvas.height) { return false }
     return sgpu.overlay_shapes(g,&l.list,&l.pages,book)
 }

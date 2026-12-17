@@ -1,0 +1,307 @@
+//! Device memory: one allocator for every buffer and image the renderer creates.
+//!
+//! Requests go to a pool (mesh buffers, other device-local buffers, optimal images, host-visible
+//! buffers). Each pool suballocates fixed-size blocks first-fit and gives large requests a
+//! dedicated allocation. Linear and optimal resources never share a block, so the buffer-image
+//! granularity rule cannot be violated. Host blocks are mapped once for their lifetime.
+//!
+//! With `VK_EXT_memory_priority` each allocation carries a priority, so the driver demotes
+//! streaming data before render targets under pressure. With `VK_EXT_memory_budget` the
+//! per-heap budget and usage are available through `refresh`; over budget, empty blocks are
+//! returned to the driver at once instead of being kept warm.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vkprocs
+use kit.strata3d.gpu.storage as blocks
+use kit.strata3d.gpu.timing
+use std.mem
+use std.vec
+
+/// Device-local vertex and index buffers. Blocks are kept: meshes stream in and out constantly.
+up let MESH: i64 = 0
+/// Other device-local buffers (scene tables, GI and volume storage, indirect commands).
+up let LINEAR: i64 = 1
+/// Device-local optimal-tiling images.
+up let OPTIMAL: i64 = 2
+/// Host-visible coherent buffers, persistently mapped.
+up let HOST: i64 = 3
+up let POOLS: i64 = 4
+
+/// Memory priorities (`VK_EXT_memory_priority`).
+up let PRIORITY_TARGET: f32 = 1.0
+up let PRIORITY_DEFAULT: f32 = 0.5
+up let PRIORITY_STREAM: f32 = 0.25
+
+type Policy = { block: u64 = 0, dedicated: u64 = 0, flags: u32 = 0, keep: bool = false }
+
+fn policy(pool: i64) -> Policy {
+    let local = vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+    if pool == MESH { return Policy { block: blocks.MESH_BLOCK_BYTES, dedicated: blocks.MESH_BLOCK_BYTES / 4, flags: local, keep: true } }
+    if pool == LINEAR { return Policy { block: 33554432, dedicated: 8388608, flags: local } }
+    if pool == OPTIMAL { return Policy { block: 8388608, dedicated: 2097152, flags: local } }
+    return Policy { block: 16777216, dedicated: 4194304,
+        flags: vk.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT }
+}
+
+/// Where a resource's memory lives. `block` is -1 for a dedicated allocation.
+up type Allocation = {
+    memory: vk.VkDeviceMemory = null,
+    offset: u64 = 0,
+    size: u64 = 0,
+    block: i64 = -1,
+    mapped: ?*u8 = null,
+    type_index: u32 = 0,
+}
+
+up type Block = {
+    range: blocks.MemBlock,
+    pool: i64 = 0,
+    mapped: ?*u8 = null,
+}
+
+up type Allocator = {
+    blocks: vec.Vec[Block],
+    props: vk.VkPhysicalDeviceMemoryProperties = vk.VkPhysicalDeviceMemoryProperties {},
+    priority: bool = false,
+    // The first block each pool creates stays allocated while empty (one warm block).
+    warm: [4]i64 = [-1; 4],
+    // Per heap: what this allocator holds, and the driver's budget and usage (all processes).
+    held: [16]u64 = [0; 16],
+    budget: [16]u64 = [0; 16],
+    usage: [16]u64 = [0; 16],
+    budget_known: bool = false,
+}
+
+up fn Allocator.new(a: mem.Allocator, props: vk.VkPhysicalDeviceMemoryProperties, priority: bool) -> Allocator {
+    return Allocator { blocks: vec.Vec.new[Block](a), props: props, priority: priority }
+}
+
+/// The first memory type allowed by `bits` with all of `flags`, or -1.
+up fn Allocator.type_for(a: *Allocator, bits: u32, flags: u32) -> i64 {
+    loop i in 0..(a.props.memoryTypeCount as i64) {
+        if ((bits >> (i as u32)) & 1) != 0 && (a.props.memoryTypes[i].propertyFlags & flags) == flags { return i }
+    }
+    return -1
+}
+
+fn Allocator.heap_of(a: *Allocator, type_index: u32) -> i64 {
+    return a.props.memoryTypes[type_index as i64].heapIndex as i64
+}
+
+/// Whether the heap behind `type_index` is over its budget (false when the budget is unknown).
+up fn Allocator.over_budget(a: *Allocator, type_index: u32) -> bool {
+    if !a.budget_known { return false }
+    let h = a.heap_of(type_index)
+    return a.budget[h] > 0 && a.usage[h] > a.budget[h]
+}
+
+/// Records the per-heap budget and usage (from `caps.heap_budget`).
+up fn Allocator.refresh(a: *Allocator, budget: *[16]u64, usage: *[16]u64) {
+    loop i in 0..16 { a.budget[i] = budget.*[i]; a.usage[i] = usage.*[i] }
+    a.budget_known = true
+}
+
+// One vkAllocateMemory with the dedicated and priority chains.
+fn Allocator.raw(a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile, bytes: u64, type_index: u32,
+                 priority: f32, image: vk.VkImage, buffer: vk.VkBuffer, out: *vk.VkDeviceMemory) -> bool {
+    var info = vk.VkMemoryAllocateInfo { allocationSize: bytes, memoryTypeIndex: type_index }
+    var rank = vk.VkMemoryPriorityAllocateInfoEXT { priority: priority }
+    var whole = vk.VkMemoryDedicatedAllocateInfo { image: image, buffer: buffer }
+    if a.priority { info.pNext = &rank as *u8 }
+    if image != null || buffer != null { whole.pNext = info.pNext; info.pNext = &whole as *u8 }
+    if f.allocateMemory(d, &info, null, out) != vk.VK_SUCCESS { return false }
+    p.allocations += 1
+    p.resident_bytes += bytes
+    a.held[a.heap_of(type_index)] += bytes
+    if a.budget_known { a.usage[a.heap_of(type_index)] += bytes }
+    return true
+}
+
+fn Allocator.release_block(a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile, i: i64) {
+    let b = &a.blocks.ptr[i]
+    if b.range.memory == null { return }
+    if b.mapped != null { f.unmapMemory(d, b.range.memory) }
+    f.freeMemory(d, b.range.memory, null)
+    p.resident_bytes -= b.range.size
+    a.held[a.heap_of(b.range.type_index)] -= b.range.size
+    if a.budget_known { let h = a.heap_of(b.range.type_index); if a.usage[h] >= b.range.size { a.usage[h] -= b.range.size } }
+    b.range.memory = null; b.mapped = null; b.range.free.len = 0
+    if a.warm[b.pool] == i { a.warm[b.pool] = -1 }
+}
+
+/// Returns an allocation. Empty blocks go back to the driver except each pool's warm block (and
+/// mesh blocks), unless the heap is over budget.
+up fn Allocator.free(a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile, al: *Allocation) {
+    if al.memory == null { al.* = Allocation {}; return }
+    if al.block < 0 {
+        if al.mapped != null { f.unmapMemory(d, al.memory) }
+        f.freeMemory(d, al.memory, null)
+        p.resident_bytes -= al.size
+        let h = a.heap_of(al.type_index)
+        a.held[h] -= al.size
+        if a.budget_known && a.usage[h] >= al.size { a.usage[h] -= al.size }
+        al.* = Allocation {}
+        return
+    }
+    let b = &a.blocks.ptr[al.block]
+    b.range.give(al.offset, al.size)
+    let empty = b.range.free.len == 1 && b.range.free.ptr[0].size == b.range.size
+    if empty {
+        let rule = policy(b.pool)
+        let pressure = a.over_budget(b.range.type_index)
+        if pressure || (!rule.keep && a.warm[b.pool] != al.block) { a.release_block(f, d, p, al.block) }
+    }
+    al.* = Allocation {}
+}
+
+fn Allocator.dedicated(a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile, pool: i64,
+                       req: *vk.VkMemoryRequirements, flags: u32, priority: f32, image: vk.VkImage, buffer: vk.VkBuffer,
+                       out: *Allocation) -> bool {
+    let t = a.type_for(req.memoryTypeBits, flags)
+    if t < 0 { return false }
+    var memory: vk.VkDeviceMemory = null
+    if !a.raw(f, d, p, req.size, t as u32, priority, image, buffer, &memory) { return false }
+    out.* = Allocation { memory: memory, offset: 0, size: req.size, block: -1, type_index: t as u32 }
+    if pool == HOST && f.mapMemory(d, memory, 0, req.size, 0, &out.mapped) != 0 {
+        a.free(f, d, p, out)
+        return false
+    }
+    return true
+}
+
+/// Allocates memory for a resource with requirements `req` from `pool`. `prefer` adds property
+/// flags tried first (host-cached readback memory). `image` / `buffer` name the resource for a
+/// dedicated allocation; pass null for both when it must be suballocated or plain.
+up fn Allocator.alloc(a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile, pool: i64,
+                      req: *vk.VkMemoryRequirements, prefer: u32, priority: f32,
+                      image: vk.VkImage, buffer: vk.VkBuffer, out: *Allocation) -> bool {
+    let rule = policy(pool)
+    out.* = Allocation {}
+    if prefer != 0 {
+        if a.dedicated(f, d, p, pool, req, rule.flags | prefer, priority, image, buffer, out) { return true }
+    }
+    if req.size > rule.dedicated {
+        return a.dedicated(f, d, p, pool, req, rule.flags, priority, image, buffer, out)
+    }
+    // First fit over this pool's blocks of an allowed memory type.
+    var vacant: i64 = -1
+    loop i in 0..a.blocks.len {
+        let b = &a.blocks.ptr[i]
+        if b.range.memory == null { if vacant < 0 { vacant = i }; continue }
+        if b.pool != pool || ((req.memoryTypeBits >> b.range.type_index) & 1) == 0 { continue }
+        let start = b.range.take(req.size, req.alignment)
+        if start < 0 { continue }
+        out.* = Allocation { memory: b.range.memory, offset: start as u64, size: req.size, block: i }
+        if b.mapped != null { out.mapped = (b.mapped as u64 + start as u64) as *u8 }
+        return true
+    }
+    // A new block; if the driver refuses one, fall back to an exact-size allocation.
+    let t = a.type_for(req.memoryTypeBits, rule.flags)
+    if t < 0 { return false }
+    var memory: vk.VkDeviceMemory = null
+    if !a.raw(f, d, p, rule.block, t as u32, priority, null, null, &memory) {
+        return a.dedicated(f, d, p, pool, req, rule.flags, priority, image, buffer, out)
+    }
+    var mapped: ?*u8 = null
+    if pool == HOST && f.mapMemory(d, memory, 0, rule.block, 0, &mapped) != 0 {
+        f.freeMemory(d, memory, null)
+        p.resident_bytes -= rule.block
+        a.held[a.heap_of(t as u32)] -= rule.block
+        return false
+    }
+    if vacant < 0 {
+        vacant = a.blocks.len
+        a.blocks.push(Block { range: blocks.MemBlock { free: vec.Vec.new[blocks.MemRange](&mem.heap) } })
+    }
+    let b = &a.blocks.ptr[vacant]
+    b.pool = pool; b.mapped = mapped
+    b.range.memory = memory; b.range.size = rule.block; b.range.type_index = t as u32
+    b.range.free.len = 0
+    b.range.free.push(blocks.MemRange { offset: 0, size: rule.block })
+    if a.warm[pool] < 0 { a.warm[pool] = vacant }
+    let start = b.range.take(req.size, req.alignment)
+    if start < 0 { return false }
+    out.* = Allocation { memory: memory, offset: start as u64, size: req.size, block: vacant }
+    if mapped != null { out.mapped = (mapped as u64 + start as u64) as *u8 }
+    return true
+}
+
+/// Bytes held in `pool`'s blocks, and how many of them are free.
+up fn Allocator.pool_bytes(a: *Allocator, pool: i64, held: *u64, free: *u64) {
+    held.* = 0; free.* = 0
+    loop i in 0..a.blocks.len {
+        let b = &a.blocks.ptr[i]
+        if b.range.memory == null || b.pool != pool { continue }
+        held.* += b.range.size
+        loop j in 0..b.range.free.len { free.* += b.range.free.ptr[j].size }
+    }
+}
+
+up fn Allocator.destroy(a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile) {
+    loop i in 0..a.blocks.len {
+        a.release_block(f, d, p, i)
+        a.blocks.ptr[i].range.free.free()
+    }
+    a.blocks.free()
+}
+
+/// A per-submission upload ring: CPU data written at record time and copied on the GPU timeline
+/// (replacing `vkCmdUpdateBuffer`). It lives in host-visible VRAM (the BAR window) where the
+/// device has it, otherwise in host memory. One ring belongs to one command buffer: `begin` is
+/// called when that command buffer is reset, which already requires its previous submission to
+/// have finished, so the whole ring is free again. A frame that outgrows the ring falls back to
+/// `vkCmdUpdateBuffer` for the remainder and the ring grows at its next `begin`.
+up type Ring = {
+    buffer: vk.VkBuffer = null,
+    held: Allocation = Allocation {},
+    size: u64 = 0,
+    head: u64 = 0,
+    // Everything this command buffer asked for since `begin`, including what did not fit.
+    demand: u64 = 0,
+    want: u64 = 4194304,
+    overflow_bytes: u64 = 0,
+}
+
+fn align16(x: u64) -> u64 { return (x + 15) / 16 * 16 }
+
+up fn Ring.release(r: *Ring, a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile) {
+    if r.buffer != null { f.destroyBuffer(d, r.buffer, null) }
+    a.free(f, d, p, &r.held)
+    r.buffer = null; r.size = 0; r.head = 0
+}
+
+/// Starts recording into a command buffer whose previous submission has completed.
+up fn Ring.begin(r: *Ring, a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile) {
+    if r.demand > r.size && r.size > 0 {
+        var grown = r.want
+        loop grown < r.demand { grown *= 2 }
+        r.want = grown
+        r.release(a, f, d, p)
+    }
+    r.head = 0; r.demand = 0
+}
+
+fn Ring.create(r: *Ring, a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile) -> bool {
+    // Uploads are copied from the ring; merged draws read their indirect commands from it.
+    var info = vk.VkBufferCreateInfo { size: r.want, usage: vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT }
+    if f.createBuffer(d, &info, null, &r.buffer) != 0 { r.buffer = null; return false }
+    var req = vk.VkMemoryRequirements {}
+    f.getBufferMemoryRequirements(d, r.buffer, &req)
+    if !a.alloc(f, d, p, HOST, &req, vk.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, PRIORITY_DEFAULT, null, r.buffer, &r.held) ||
+        r.held.mapped == null || f.bindBufferMemory(d, r.buffer, r.held.memory, r.held.offset) != 0 {
+        r.release(a, f, d, p)
+        return false
+    }
+    r.size = r.want
+    return true
+}
+
+/// Copies `bytes` from `data` into the ring and returns their offset, or -1 when they do not fit.
+up fn Ring.put(r: *Ring, a: *Allocator, f: *vkprocs.Procs, d: vk.VkDevice, p: *timing.Profile, data: *u8, bytes: u64) -> i64 {
+    let at = align16(r.head)
+    r.demand += align16(bytes)
+    if r.buffer == null && !r.create(a, f, d, p) { return -1 }
+    if at + bytes > r.size { r.overflow_bytes += bytes; return -1 }
+    mem.copy_bytes((r.held.mapped as u64 + at) as *u8, data, bytes as i64)
+    r.head = at + bytes
+    return at as i64
+}

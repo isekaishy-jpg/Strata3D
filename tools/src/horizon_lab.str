@@ -1,0 +1,98 @@
+//! Compare horizon integrators against a wall with known cosine visibility.
+use kit.strata3d.core.media
+use kit.strata3d.render.render
+use kit.strata3d.render.outdoors
+use kit.strata3d.render.capture
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.core.photometry as ies
+use kit.strata3d.core.emitters
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.mesh.model
+use kit.math.linalg as v
+use std.fmt
+use std.mem
+use std.math as m
+use std.fs
+use std.env
+use std.str as strings
+
+use kit.strata3d.mesh.botany
+use kit.strata3d.core.colour
+use kit.strata3d.core.texture
+use kit.strata3d.gpu.framegraph as graph
+use kit.strata3d.gpu.resolution
+
+fn cube(x:f64,y:f64,z:f64,w:f64,h:f64,d:f64,c:v.Vec3) -> material.Instance {
+    var o=material.Instance {}
+    o.x[0]=w as f32;o.y[1]=h as f32;o.z[2]=d as f32
+    o.x[3]=x as f32;o.y[3]=y as f32;o.z[3]=z as f32
+    o.surface.base_color=[c.x as f32,c.y as f32,c.z as f32]
+    return o
+}
+// The expected cosine-weighted visibility of a front-facing receiver
+// next to a perpendicular half wall. At fixed azimuth the occluded
+// fraction of the projected disk is h² cos²(phi)/(a²+h² cos²(phi)).
+// The integral over half the azimuths gives (1-a/hypot(a,h))/2.
+fn stage(r:*render.Renderer,slot:i64,a:f64) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    r.begin(render.Camera {focal:1.0,near:0.1},0)
+    g.scene.clear()
+    var wall=[cube(0.0,0.0,4.05,5.0,5.0,0.05,v.vec3(0.92,0.92,0.92)),
+        cube(a+1.0,0.0,3.90,1.0,4.0,0.10,v.vec3(0.42,0.4,0.38))]
+    wall[0].surface.specular_ior=1.0
+    return g.enqueue(slot,wall[0..2])
+}
+up fn main() -> i64 {
+    var args=env.args(&mem.heap);defer env.free_args(&args,&mem.heap)
+    let timing=args.len>1
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(if timing {960} else {257},if timing {540} else {257}) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.profile.enabled=true;g.capture_hdr= !timing;g.shadows=false;g.taa=timing;g.hybrid=false
+    var box=geometry.Mesh.new();defer box.destroy()
+    model.block(&box,v.Vec3 {},v.vec3(1.0,1.0,1.0),0.0)
+    let id=g.upload(&box)
+    if id==null {return 3}
+    var clear=0.0
+    loop run in 0..(if timing {3} else {1}) {
+        loop j in 0..9 {
+            let i=(j+run)%9
+            g.cut_history()
+            g.indirect=i!=0
+            g.compute_horizon=i==2
+            g.reference_ao=i==3
+            g.bitmask_ao=i==4
+            g.half_indirect=i==5
+            g.temporal_indirect=i==6
+            g.ssgi=i==7 || i==8
+            g.occlusion=i!=8
+            var prior=0.0
+            loop k in 0..(if timing {144} else {10}) {
+                let distance=if timing {0.19} else {[0.035,0.068,0.1,0.16,0.21,0.28,0.36,0.48,0.80,1.15][k]}
+                if !stage(&r,id,distance) {return 4}
+                if timing {
+                    if !g.measure_meshes() {return 5}
+                    let s=g.timeline.recent(0)
+                    if s==null {return 6}
+                    fmt.println("time,{},{},{},{},{},{},{},{},{}",run,i,k,s.gpu_us,s.source_us,s.hierarchy_us,s.horizon_us,s.denoise_us,s.world_us)
+                } else {
+                    r.finish()
+                    let p=g.linear_pixels()
+                    if p==null || r.failed_gpu {return 7}
+                    let v=capture.linear(p[(128*257+128)*4]) as f64
+                    if i==0 {clear=v}
+                    let ao=v/clear
+                    let expected=0.5+0.5*distance/m.sqrt(distance*distance+0.04)
+                    fmt.println("ao,{},{},{},{},{},{}",i,k,distance,expected,ao,ao-expected)
+                    if !(clear>0.0 && ao>=0.0 && ao<1.01) || ao+0.027<prior || (k==9 && ao<0.999) {return 8}
+                    if (i==1 || i==2 || i==3) && k==0 && ao>0.8 {return 9}
+                    prior=ao
+                }
+            }
+        }
+    }
+    return 0
+}

@@ -12,6 +12,13 @@ use kit.strata3d.assets.gltf
 use kit.strata3d.mesh.spline
 use kit.strata3d.mesh.uv
 use std.fs
+use std.path
+use std.fmt
+use std.time
+use std.str as strings
+use pilots
+use menu
+use kit.strata3d.render.sun
 use std.math
 use std.mem
 use std.vec
@@ -38,7 +45,6 @@ use flight
 use game
 use sky_sound
 use kit.strata3d.audio.system
-use std.time
 
 // Compile-time GPU ABI layout invariants (CPU <-> GLSL std430 / vertex input).
 assert(sizeof(geometry.Vertex) == 48)
@@ -52,66 +58,86 @@ assert(sizeof(lighting.Light) == 48)
 assert(offsetof(lighting.Scene, lights) == 48)
 assert(sizeof(lighting.Scene) == 48 + 128 * 48)
 
-test "all eight gates are reachable with keyboard controls" {
-    var g = flight.Flight {}
-    g.toggle()
-    loop i in 0..2400 {
-        if g.finished() { break }
-        let diff = flight.gate(g.passed).sub(g.pos)
-        let x = if diff.x > 0.0 { 1.0 } else { -1.0 }
-        let y = if diff.y > 0.0 { 1.0 } else { -1.0 }
-        g.tick(x, y)
-    }
-    assert(g.finished())
-    assert(g.score == 8)
-    assert(!g.active)
-    g.toggle()
-    assert(g.active && g.passed == 0 && g.score == 0 && g.pos.z == 0.0)
+fn fly(g: *flight.Flight, ace: bool) {
+    let target = if ace && flight.fork(g.passed) { flight.alternate(g.passed) } else { flight.gate(g.passed) }
+    let diff = target.sub(g.pos)
+    g.tick(if diff.x>0.0 { 1.0 } else { -1.0 },if diff.y>0.0 { 1.0 } else { -1.0 })
 }
 
-test "the course sounds: wind with speed, bells at each gate, the finish, and composed music" {
+test "both routes are reachable with keyboard controls and gates land on bar lines" {
+    var g = flight.Flight {}
+    loop route in 0..2 {
+        g.toggle()
+        assert(g.active && g.passed==0 && g.score==0 && g.pos.z==0.0)
+        loop i in 0..(flight.TOTAL*flight.BAR) {
+            fly(&g,route==1)
+            assert(g.passed==(i+1)/flight.BAR)
+            if (i+1)%flight.BAR==0 { assert(g.pos.z==flight.distance(g.passed)) }
+        }
+        assert(g.finished() && !g.active && g.score==64 && g.longest==64)
+        assert(g.aces==route*16 && g.perfect==64-g.aces)
+        assert(g.best==g.points && g.multiplier()==4)
+    }
+    let best = g.best
+    g.reset()
+    assert(best>35250 && g.best==best && g.points==0)
+}
+
+test "Afterimage streams on launch, pauses, replays and mixes with all gate effects" {
     var o = sky_sound.SkySound {}
     defer o.free()
     assert(o.start(system.offline(48000)))
-    assert(o.audio.record(40.0))
+    assert(o.track>=0 && o.motor.valid() && o.audio.paused())
+    let title = o.title
+    assert(o.audio.playing(title))
+    assert(o.audio.record(12.0))
     var g = flight.Flight {}
     g.toggle()
     var buf = [0.0 as f32; 800]
     var energy = 0.0
-    var flew = 0
-    // Miss the first gate on purpose, then make the rest.
-    loop i in 0..2400 {
-        if g.finished() { break }
-        let diff = flight.gate(g.passed).sub(g.pos)
-        var x = if diff.x > 0.0 { 1.0 } else { -1.0 }
-        var y = if diff.y > 0.0 { 1.0 } else { -1.0 }
-        if g.passed == 0 { x = 1.0 y = -1.0 }
-        g.tick(x, y)
-        o.tick(&g, false, clock.STEP)
-        _ = o.audio.render(&buf[0], 400)
-        loop k in 0..800 { energy += buf[k] as f64*buf[k] as f64 }
-        flew += 1
+    loop i in 0..(flight.TOTAL*flight.BAR) {
+        if g.passed==0 { g.tick(1.0,-1.0) } else { fly(&g,true) }
+        o.tick(&g,false,clock.STEP)
+        _ = o.audio.render(&buf[0],400)
+        if i==240 {
+            assert(!o.audio.playing(title))
+            assert(o.audio.playing(o.song))
+            g.toggle()
+            o.sync(&g,false)
+            assert(o.audio.paused())
+            let song = o.audio.sound(o.song)
+            if song==null { panic("stream missing") }
+            let before = song.get_cursor_in_pcm_frames() catch { -1 }
+            loop block in 0..12 { _ = o.audio.render(&buf[0],400) }
+            let after = song.get_cursor_in_pcm_frames() catch { -2 }
+            assert(before>0 && before==after)
+            g.toggle()
+            o.sync(&g,true)
+            assert(o.audio.paused())
+            o.sync(&g,false)
+            assert(!o.audio.paused())
+        }
+        if i<1440 { loop k in 0..800 { energy += buf[k] as f64*buf[k] as f64 } }
     }
-    assert(g.finished() && o.missed == 1 && o.perfect == 7 && o.finished && energy > 1.0)
-    // The settings muffle it, and lift when closed.
-    o.tick(&g, true, clock.STEP)
-    assert(o.muffle != 0)
-    o.tick(&g, false, clock.STEP)
-    assert(o.muffle == 0)
-    // The music arrives once composed.
-    var waited = 0
-    loop !o.playing_music && waited < 6000 { time.sleep_ms(5) o.tick(&g, false, clock.STEP) waited += 1 }
-    assert(o.playing_music && o.score.playing(&o.audio) >= 0)
-    // Some of the music for the listening render, then save it next to the preview.
-    loop k in 0..1200 { o.tick(&g, false, clock.STEP) _ = o.audio.render(&buf[0], 400) }
+    assert(g.finished() && o.missed==1 && o.hits==63 && o.finished && energy>1.0)
+    assert(o.audio.playing(o.song))
     fs.mkdir_all("docs") catch {}
     assert(o.audio.save_recording("docs/skytrail.wav"))
+    let old = o.song
+    g.toggle()
+    o.sync(&g,false)
+    assert(o.song.gen!=old.gen && o.audio.playing(o.song) && !o.finished && o.passed==0)
+    g.reset()
+    o.sync(&g,false)
+    assert(o.audio.paused() && !o.started)
+    o.menu_music()
+    assert(o.audio.playing(o.title) && o.title.gen!=title.gen)
 }
 
 test "a miss advances the course once and a pause freezes simulation" {
     var g = flight.Flight {}
     g.toggle()
-    loop i in 0..150 { g.tick(1.0, 0.0) }
+    loop i in 0..flight.BAR { g.tick(1.0, 0.0) }
     assert(g.score == 0 && g.passed == 1)
     let z = g.pos.z
     g.toggle()
@@ -287,4 +313,149 @@ test "window page keeps independent display and control settings" {
     sky.options()
     sky.event(pointer(run.EventKind.KeyDown(run.SPACE,0,false)),&r)
     assert(!sky.win.want_grab)
+}
+
+
+test "finish orbit keeps ticking, releases controls and cuts home on replay and reset" {
+    let app = run.App.new(&mem.heap) catch { panic("window setup failed") }
+    defer app.free()
+    var sky = game.Skytrail {}
+    defer sky.free()
+    var r = render.Renderer {}
+    defer r.destroy()
+    assert(r.resize(800,450))
+    let space = pointer(run.EventKind.KeyDown(run.SPACE,0,false))
+    sky.event(space,&r)
+    loop k in 0..(flight.TOTAL*flight.BAR-1) { fly(&sky.flight,false) }
+    sky.update(app)
+    assert(sky.running() && sky.flight.finished() && sky.finale.playing && !sky.win.want_grab)
+    loop k in 0..(8*flight.BAR) {
+        sky.update(app)
+        if k%120==0 { sky.draw(&r) assert(sky.ui_ok) }
+    }
+    assert(!sky.running() && !sky.finale.playing)
+    let best = sky.flight.points
+    sky.event(space,&r)
+    sky.draw(&r)
+    assert(sky.running() && sky.flight.best==best && sky.flight.passed==0)
+    assert(r.camera.eye.z<0.0)
+    loop i in 0..200 { sky.update(app) }
+    sky.draw(&r)
+    assert(r.camera.eye.z>0.0)
+    sky.event(pointer(run.EventKind.KeyDown(run.R,0,false)),&r)
+    sky.draw(&r)
+    assert(!sky.running() && r.camera.eye.z<0.0 && sky.flight.best==best)
+}
+
+fn temp(a: mem.Allocator) -> str {
+    let root = fs.temp_dir(a) catch { panic("temporary path") }
+    return path.join(root,fmt.format(a,"skytrail-test-{}",time.now_ticks()),a)
+}
+fn key(s: *game.Skytrail, r: *render.Renderer, k: run.Key) {
+    assert(s.event(pointer(run.EventKind.KeyDown(k,0,false)),r))
+}
+
+test "first boot, callsign, racer and route selection, record, profile switch and relaunch" {
+    var a = mem.Arena.pages(65536)
+    defer a.destroy()
+    let root = temp(&a)
+    defer {
+        _ = fs.delete_file(path.join(root,"save.0",&a))
+        _ = fs.delete_file(path.join(root,"save.1",&a))
+        _ = fs.rmdir(root)
+    }
+    var r = render.Renderer {}
+    defer r.destroy()
+    assert(r.resize(800,450))
+    var sky = game.Skytrail {}
+    defer sky.free()
+    sky.boot(root)
+    let m = &sky.desk
+    assert(m.pages.id==menu.CREATE && sky.running())
+    key(&sky,&r,run.ENTER)
+    assert(m.invalid && m.book.count==0)
+    let name = "Lyra"
+    loop i in 0..name.len { sky.event(pointer(run.EventKind.Char(name.ptr[i] as u32)),&r) }
+    key(&sky,&r,run.ENTER)
+    assert(m.pages.id==menu.HOME && !m.book.failed)
+    assert(strings.eq(m.book.current().name.value(),"LYRA"))
+    sky.draw(&r)
+    assert(sky.ui_ok)
+    key(&sky,&r,run.ENTER)
+    assert(m.pages.id==menu.RACER)
+    key(&sky,&r,run.ARROW_DOWN)
+    sky.draw(&r)
+    assert(sky.ui_ok)
+    key(&sky,&r,run.ENTER)
+    assert(m.pages.id==menu.COURSE)
+    sky.event(pointer(run.EventKind.MouseDown(run.MouseButton.Left,100,194)),&r)
+    assert(sky.flight.active && sky.flight.racer==1 && sky.flight.course==1)
+    let app = run.App.new(&mem.heap) catch { panic("window setup failed") }
+    defer app.free()
+    let f = &sky.flight
+    loop i in 0..(flight.TOTAL*flight.BAR-1) {
+        let d = f.target(f.passed,flight.fork(f.passed)).sub(f.pos)
+        f.tick(if d.x>0.0 { 1.0 } else { -1.0 },if d.y>0.0 { 1.0 } else { -1.0 })
+    }
+    sky.update(app)
+    sky.update(app)
+    assert(f.finished() && f.aces==16 && f.score==64)
+    key(&sky,&r,run.ESCAPE)
+    assert(m.pages.id==menu.HOME)
+    key(&sky,&r,run.ARROW_DOWN)
+    key(&sky,&r,run.ENTER)
+    assert(m.pages.id==menu.RECORDS)
+    sky.draw(&r)
+    assert(sky.ui_ok)
+    key(&sky,&r,run.ESCAPE)
+    key(&sky,&r,run.ARROW_DOWN)
+    key(&sky,&r,run.ARROW_DOWN)
+    key(&sky,&r,run.ENTER)
+    key(&sky,&r,run.ARROW_DOWN)
+    key(&sky,&r,run.ENTER)
+    assert(m.pages.id==menu.CREATE)
+    sky.event(pointer(run.EventKind.Char(66)),&r)
+    key(&sky,&r,run.ENTER)
+    var b = pilots.Book {}
+    b.open(root)
+    assert(!b.failed && b.count==2 && b.active==1)
+    assert(b.current().records[1].runs==0)
+    assert(b.pilots[0].records[0].runs==0)
+    let best = b.pilots[0].records[1]
+    assert(best.runs==1 && best.score>35000 && best.racer==1 && best.earned>0)
+    assert(strings.eq(b.pilots[0].name.value(),"LYRA"))
+    assert(!b.add(b.pilots[0].name))
+    b.active = 0
+    b.store()
+    let broken = path.join(root,if b.slot.generation%2==0 { "save.0" } else { "save.1" },&a)
+    _ = fs.write_file(broken,"truncated") catch { panic("write") }
+    b.open(root)
+    assert(!b.failed && b.slot.recovered && b.active==1 && b.pilots[0].records[1].runs==1)
+}
+
+test "directional occluders cover all three shadow distances" {
+    var m = sun.Maps {}
+    defer m.free()
+    m.begin(v.Vec3 {},v.vec3(0.0,1.0,0.0),8.0,128)
+    let centers = [0.0,9.0,38.0]
+    loop i in 0..3 {
+        let x = centers[i]
+        m.cast(v.vec3(x-5.0,5.0,-4.0),v.vec3(x+5.0,5.0,-4.0),v.vec3(x,5.0,6.0))
+        assert(m.visibility(v.vec3(x,0.0,0.0),0.0)<0.65)
+        assert(m.visibility(v.vec3(x,6.0,0.0),0.0)==1.0)
+    }
+}
+
+test "back and profile hover clear when leaving the active link" {
+    var m = menu.Desk {}
+    m.home()
+    m.input(pointer(run.EventKind.MouseMoved(620,32)))
+    assert(m.hot_link)
+    m.input(pointer(run.EventKind.MouseLeft))
+    assert(!m.hot_link)
+    m.pages.show(menu.RACER,3,1)
+    m.input(pointer(run.EventKind.MouseMoved(60,410)))
+    assert(m.hot_link)
+    m.input(pointer(run.EventKind.MouseMoved(60,182)))
+    assert(!m.hot_link && m.pages.selected==0)
 }

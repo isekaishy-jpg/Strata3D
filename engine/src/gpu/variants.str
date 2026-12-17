@@ -1,0 +1,60 @@
+//! Independent pipeline pairs. Creation uses a normal (driver synchronized)
+//! cache. Workers have private stage arrays and disjoint result slots. The
+//! borrowed vertex layouts remain live until the parallel_for join.
+use kit.vk.api as vk
+use kit.jobs.pool as jobs
+use kit.strata3d.gpu.vkprocs
+use kit.strata3d.gpu.pipeline_queue as pq
+use kit.strata3d.gpu.shaders
+up type Batch = {
+    d:vk.VkDevice, f:*vkprocs.Procs, variants:*vk.VkPipeline, remapped:*vk.VkPipeline,
+    compact:vk.VkShaderModule, info:vk.VkGraphicsPipelineCreateInfo, closed:vk.VkPipelineRasterizationStateCreateInfo,
+    input:vk.VkPipelineVertexInputStateCreateInfo,narrow:vk.VkPipelineVertexInputStateCreateInfo,
+    attributes:*vk.VkVertexInputAttributeDescription, stages:*vk.VkPipelineShaderStageCreateInfo,
+    ready:[7]bool=[false;7], q:*pq.Queue,
+}
+fn pair(g:*Batch,i:i64) -> bool {
+    var stages=[g.stages[0],g.stages[1]]
+    var info=g.info; info.pStages=&stages[0]
+    var cull_states:[4]vk.VkDynamicState=[0;4]; var cull_dynamic=vk.VkPipelineDynamicStateCreateInfo {}
+    pq.dynamic_cull(&info,&cull_states,&cull_dynamic)
+    let variants=[vk.VkShaderModuleCreateInfo {codeSize:shaders.standard_frag.len as u64*4,pCode:&shaders.standard_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.coated_frag.len as u64*4,pCode:&shaders.coated_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.advanced_frag.len as u64*4,pCode:&shaders.advanced_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.unlit_frag.len as u64*4,pCode:&shaders.unlit_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.lit_frag.len as u64*4,pCode:&shaders.lit_frag[0]},
+        vk.VkShaderModuleCreateInfo {codeSize:shaders.adaptive_frag.len as u64*4,pCode:&shaders.adaptive_frag[0]}]
+    var fs_info=variants[if i==6 {4} else {i}]
+    if i==6 {
+        stages[0].module=g.compact
+        info.pVertexInputState=&g.narrow
+    }
+    var module:vk.VkShaderModule=null
+    if g.q.make(&fs_info,&module)!=0 { return false }
+    defer g.q.keep(module)
+    stages[1].module=module
+    if !g.q.graphics(&info,&g.variants[i],true) { return false }
+    g.q.dynamic_slot(&g.variants[i])
+    g.q.alias(&g.variants[i],&g.variants[i+7])
+    if i==4 {
+        var rc=vk.VkShaderModuleCreateInfo {codeSize:shaders.remap_vert.len as u64*4,pCode:&shaders.remap_vert[0]}
+        var rv:vk.VkShaderModule=null
+        if g.q.make(&rc,&rv)!=0 {return false}
+        defer g.q.keep(rv)
+        stages[0].module=rv
+        var attrs=[g.attributes[0],g.attributes[1],g.attributes[11],g.attributes[12]]
+        var limited=g.input
+        limited.pVertexAttributeDescriptions=&attrs[0]; limited.vertexAttributeDescriptionCount=4
+        limited.vertexBindingDescriptionCount=1
+        var rs=info; rs.pVertexInputState=&limited
+        if !g.q.graphics(&rs,&g.remapped[0],true) { return false }
+        g.q.dynamic_slot(&g.remapped[0])
+        g.q.alias(&g.remapped[0],&g.remapped[1])
+    }
+    return true
+}
+// Queues the seven pairs (pipeline_queue.str compiles them in parallel with everything else).
+up fn Batch.build(b:*Batch) -> bool {
+    loop i in 0..7 {if !pair(b,i) {return false}}
+    return true
+}

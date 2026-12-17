@@ -1,0 +1,136 @@
+//! Frame-local demand merged across views. The caller owns immutable
+//! payloads. A successful publication is the only way to advance detail.
+//! A zero budget for a resource pauses it. Bytes include staging padding.
+use std.vec
+use std.mem
+use std.math
+up type Limits={io:i64,upload:i64,publish:i64,hold:i64=8}
+up type Demand={pixels:f64,distance:f64,error:f64=0.0,importance:f64=1.0,approach:f64=0.0}
+up type Item={
+    geometry:i64= -1,prepared:i64= -1,
+    id:u64,size:i64,tail:i64,level:i64,bytes:[16]i64,
+    target:i64=0,weight:f64=0.0,first:i64=0,changed:i64=0,
+    want:i64=0,attempted:bool=false,waiting:bool=false,
+}
+up type Stats={requests:i64=0,denied:i64=0,issued:i64=0,uploaded:i64=0,read:i64=0,
+    lag:i64=0,repeat:i64=0}
+up type Plan={items:vec.Vec[Item],frame:i64=0,limits:Limits=Limits {io:0,upload:0,publish:0},
+    stats:Stats=Stats {},pending:i64= -1}
+up fn Plan.new() -> Plan {return Plan {items:vec.Vec.new[Item](&mem.heap)}}
+up fn Plan.destroy(p:*Plan) {p.items.free()}
+up fn Plan.add(p:*Plan,row:Item) -> i64 {
+    if row.id==0 || row.size<=0 || row.tail<0 || row.tail>=16 || row.level<0 || row.level>row.tail {return -1}
+    loop i in 0..p.items.len {if p.items.ptr[i].id==row.id {return -1}}
+    loop j in 0..(row.tail+1) {
+        if row.bytes[j]<=0 || (j>0 && row.bytes[j]>=row.bytes[j-1]) {return -1}
+    }
+    p.items.push(row)
+    return p.items.len-1
+}
+up fn Plan.begin(p:*Plan,limits:Limits) {
+    assert(p.pending<0)
+    p.frame+=1;p.limits=limits;p.stats=Stats {}
+    loop i in 0..p.items.len {
+        let q=&p.items.ptr[i]
+        q.want=q.tail;q.weight=0.0;q.attempted=false;q.prepared= -1
+    }
+}
+// Pixels refers to the projected diameter of one UV repeat. Positive
+// approach is the expected reduction in metres over the latency window.
+up fn Plan.request(p:*Plan,i:i64,d:Demand) -> bool {
+    if i<0 || i>=p.items.len || !(d.distance>=0.0 && d.pixels>=0.0 && d.importance>0.0 &&
+        d.error>=0.0 && d.approach>=0.0) {return false}
+    let q=&p.items.ptr[i]
+    let lead=1.0+math.min_f64(1.0,d.approach/(1.0+d.distance))
+    let pixels=(d.pixels+d.error)*lead*d.importance
+    var level=0;var span=q.size as f64
+    loop level<q.tail {
+        let threshold=if level<q.level {0.60} else {0.40}
+        if span*threshold<pixels {break}
+        level+=1;span*=0.5
+    }
+    if level<q.want {q.want=level}
+    let rank=pixels*(1.0+1.0/(1.0+d.distance))
+    if rank>q.weight {q.weight=rank}
+    p.stats.requests+=1
+    return true
+}
+up type Ticket={index:i64,id:u64,level:i64,cost:i64}
+up fn Plan.next(p:*Plan) -> ?Ticket {
+    assert(p.pending<0)
+    var best=Ticket {index: -1,id:0,level:0,cost:0}
+    var score= -1.0
+    loop i in 0..p.items.len {
+        let q=&p.items.ptr[i]
+        if q.attempted {continue}
+        if !q.waiting || q.want!=q.target {q.first=p.frame;q.target=q.want}
+        q.waiting=q.target!=q.level
+        if !q.waiting {continue}
+        let down=q.target>q.level
+        if down && p.frame-q.first<p.limits.hold {continue}
+        let cap=if q.prepared>=0 {p.limits.upload} else {math.min_i64(p.limits.io,p.limits.upload)}
+        var level=if q.prepared>=0 {q.prepared} else {q.target}
+        if level>q.tail || (level!=q.target && (level<q.target || level>=q.level)) {continue}
+        // A frame with a limited budget can still buy an intermediate
+        // level. Never evict in the hope that a replacement might fit.
+        loop q.prepared<0 && !down && level<q.level && q.bytes[level]>cap {level+=1}
+        if p.limits.publish<=0 || level==q.level || q.bytes[level]>cap {
+            q.attempted=true;p.stats.denied+=1;continue
+        }
+        let age=(p.frame-q.first) as f64
+        let value=if down {age+1.0} else {q.weight*(1.0+age/16.0)+age}
+        if value>score || (value==score && q.id<best.id) {
+            score=value;best=Ticket {index:i,id:q.id,level:level,cost:q.bytes[level]}
+        }
+    }
+    if best.index<0 {return null}
+    p.pending=best.index;p.items.ptr[p.pending].attempted=true
+    if p.items.ptr[best.index].prepared<0 {p.limits.io-=best.cost;p.stats.read+=best.cost}
+    p.limits.publish-=1
+    return best
+}
+// Work queued asynchronously. Spend the I/O allowance only on an
+// accepted read. Another resident upload can use this publication slot.
+up fn Plan.queued(p:*Plan,t:Ticket,started:bool) {
+    assert(p.pending>=0 && p.pending==t.index && p.items.ptr[t.index].prepared<0)
+    if !started {p.limits.io+=t.cost;p.stats.read-=t.cost;p.stats.denied+=1}
+    p.limits.publish+=1;p.pending= -1
+}
+up fn Plan.finish(p:*Plan,t:Ticket,accepted:bool) {
+    assert(p.pending>=0 && p.pending==t.index)
+    let q=&p.items.ptr[p.pending];p.pending= -1
+    assert(t.id==q.id && t.level>=0 && t.level<=q.tail && t.cost==q.bytes[t.level])
+    if !accepted {p.stats.denied+=1;return}
+    p.stats.repeat+=math.min_i64(q.bytes[q.level],t.cost)
+    p.stats.issued+=1;p.stats.uploaded+=t.cost;p.limits.upload-=t.cost
+    q.level=t.level;q.changed=p.frame;q.waiting=q.target!=q.level
+    if !q.waiting {p.stats.lag=math.max_i64(p.stats.lag,p.frame-q.first)}
+}
+test "multiview promotion, failed publication, grace, intermediate mip and stable ordering" {
+    var p=Plan.new();defer p.destroy()
+    var row=Item {id:9,size:128,tail:2,level:2,bytes:[0;16]}
+    row.bytes[0]=1024;row.bytes[1]=256;row.bytes[2]=64
+    assert(p.add(row)==0 && p.add(row)<0)
+    row.id=8;assert(p.add(row)==1)
+    var limits=Limits {io:512,upload:256,publish:1,hold:2}
+    loop j in 0..2 {
+        p.begin(limits)
+        loop i in 0..2 {
+            assert(p.request(i,Demand {pixels:50.0,distance:10.0,approach:11.0}))
+            assert(p.request(i,Demand {pixels:10.0,distance:30.0,importance:0.25}))
+        }
+        let t=p.next()
+        assert(t!=null && t.id==8 && t.level==1)
+        p.finish(t,j==1)
+        assert(p.next()==null && p.items.ptr[1].level==2-j)
+    }
+    limits.io=1024;limits.upload=1024
+    p.begin(limits)
+    assert(p.request(1,Demand {pixels:64.0,distance:0.0}))
+    assert(p.next()==null)
+    loop i in 0..3 {
+        p.begin(limits)
+        let t=p.next()
+        if i<2 {assert(t==null)} else {assert(t!=null && t.level==2);p.finish(t,true)}
+    }
+}

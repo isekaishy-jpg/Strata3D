@@ -4,10 +4,49 @@ use kit.strata3d.render.render
 use kit.math.linalg as v
 use std.io
 use std.mem
+use sound_port
+use std.math
 use flight
 use scene
 use game
 use kit.window.run
+
+// Freeze time, rotate away, then return to the same world-space
+// orientation. A stale depth buffer, shadow atlas or camera transform
+// must not survive either sequence. Distinct views must actually differ.
+fn frame_signature(r:*render.Renderer) -> u64 {
+    let data=r.color.pixels.data_of()
+    var key:u64=1469598103934665603
+    loop i in 0..360000 { key=(key^data[i] as u64)*%1099511628211 }
+    return key
+}
+
+fn camera_sequences(r:*render.Renderer) {
+    var f=flight.Flight {}
+    f.passed=flight.TOTAL
+    f.pos=flight.gate(flight.TOTAL-1)
+    var reference=[0 as u64;16]
+    loop pass in 0..2 {
+        loop j in 0..16 {
+            let k=if pass==0 {j} else {15-j}
+            if k<8 {
+                sound_port.panorama(r,6.81+k as f64*0.04)
+            } else {
+                let angle=math.TAU*(k-8) as f64/8.0
+                let eye=f.pos.add(v.vec3(math.sin(angle)*10.0,3.0,math.cos(angle)*10.0))
+                let view=render.look_at(eye,f.pos.add(v.vec3(0.0,0.4,0.0)),0.86)
+                scene.draw_from(r,&f,false,view,f.pos)
+            }
+            assert(!r.failed_gpu)
+            let hash=frame_signature(r)
+            if pass==0 {
+                if k>0 { assert(hash!=reference[k-1]) }
+                reference[k]=hash
+            } else { assert(hash==reference[k]) }
+        }
+    }
+    io.println("Title and finish orbit matched at all 16 replay poses")
+}
 
 up fn main() -> i64 {
     var r = render.Renderer {}
@@ -28,6 +67,7 @@ up fn main() -> i64 {
     io.print("Different pixels out of 360000: ")
     io.println_i64(changed)
     assert(changed < 3600)
+    camera_sequences(&r)
     var sky = game.Skytrail {}
     defer sky.free()
     sky.flight.toggle()

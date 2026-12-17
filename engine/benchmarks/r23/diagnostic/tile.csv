@@ -1,0 +1,10 @@
+case,reference,frame,peak,mean,p95,pixels
+tile-compute,base-compute,one,0,0.0,0.0,0
+tile-compute,base-compute,two,0,0.0,0.0,0
+tile-compute,base-compute,three,0,0.0,0.0,0
+base-compute,base-buffers,one,0,0.0,0.0,0
+base-compute,base-buffers,two,0,0.0,0.0,0
+base-compute,base-buffers,three,0,0.0,0.0,0
+base-buffers,base-reference,one,13,0.195738,1.0,436177
+base-buffers,base-reference,two,23,0.196485,1.0,435870
+base-buffers,base-reference,three,22,0.209502,1.0,448801

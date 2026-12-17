@@ -1,0 +1,2 @@
+path,trial,capacity,radius,frame,live,dropped,step_ns,birth_ns,curves_sprites_ns,sort_us,pack_ns,bytes,alpha_us,gpu_us,record_us,wall_ns
+QUADS checked=2094456 near_ties=2558 peak=4.58176540552024e-6

@@ -89,6 +89,9 @@ up fn snapshot(w: *ts.TerrainWorld) -> *RecipeSnap {
         alloc: &mem.heap, ops: copy_vec[sf.FieldOp](&w.recipe.vol_ops.ops),
         lipschitz_bound: w.recipe.vol_ops.lipschitz_bound, next_id: w.recipe.vol_ops.next_id,
     }
+    // The copy shares the live recipe's index pointer: give it its own.
+    r.stamp_index = null
+    r.index_stamps()
     s.* = RecipeSnap { recipe: r, world_rev: w.world_rev, refs: 1 }
     return s
 }

@@ -1,0 +1,123 @@
+//! Headless depth ties, precision, thin transmission, atlas and motion.
+use kit.strata3d.core.material
+use kit.strata3d.core.geometry
+use kit.strata3d.render.render
+use kit.strata3d.core.transparent as alpha
+use kit.math.linalg as v
+use std.math as m
+use std.fmt
+use std.windows.Win32.System.Memory as winmem
+
+fn wall() -> geometry.Mesh {
+    var mesh=geometry.Mesh.new()
+    loop j in 0..4 {
+        let x=if j%2==0 { -1.0 } else {1.0}
+        let y=if j<2 { -1.0 } else {1.0}
+        _=mesh.add(v.vec3(x,y,0.0),v.vec3(0.0,0.0,-1.0),v.vec3(1.0,0.0,0.0),x,y)
+    }
+    mesh.face(0,2,1);mesh.face(1,2,3)
+    return mesh
+}
+
+fn sample(r:*render.Renderer,id:i64,z:f32,delta:f32,reverse:bool,glass:i64) -> u32 {
+    let g=r.gpu
+    if g==null {return 0}
+    r.begin(render.Camera {near:0.01},0)
+    var pair=[material.Instance {};2]
+    loop i in 0..2 {
+        let j=if reverse {1-i} else {i}
+        pair[i].surface.flags=material.UNLIT|material.TWO_SIDED
+        pair[i].surface.base_color=[0.0;3]
+        pair[i].surface.base_color[j]=1.0
+        pair[i].x[0]=z*0.34;pair[i].y[1]=z*0.34;pair[i].z[3]=z+delta*j as f32
+    }
+    if !g.enqueue(id,pair[0..2]) {return 0}
+    loop i in 0..glass {
+        let d=z as f64*(if i==0 {1.2} else {0.8})
+        _=g.translucent.panel(v.vec3(0.0,0.0,d),v.vec3(2.0,0.0,0.0),v.vec3(0.0,2.0,0.0),
+            alpha.Paint {mode:alpha.GLASS,colour:v.vec3(0.1,0.5,0.9),thickness:0.5,roughness:0.58},d)
+    }
+    r.finish()
+    let ptr=g.output_pixels()
+    if ptr==null || r.failed_gpu {return 0}
+    return ptr[160+90*320]&0xffffff
+}
+
+up fn main() -> i64 {
+    var r=render.Renderer {samples:1}; defer r.destroy()
+    if !r.resize(320,180) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    var plane=wall();defer plane.destroy()
+    var ball=geometry.sphere(16,20); defer ball.destroy()
+    let id=g.upload(&plane);let sphere=g.upload(&ball)
+    if id==null || sphere==null {return 3}
+    g.taa=false;g.indirect=false;g.shadows=false;g.profile.enabled=true
+    let a=sample(&r,id,4.0,0.0,false,0);let b=sample(&r,id,4.0,0.0,true,0)
+    let front=sample(&r,id,4.0,0.001,false,0)
+    if a==0 || b==0 || a==b || front==0 {return 4}
+    if sample(&r,id,4000.0,0.01,true,0)!=front || sample(&r,id,4000.0,0.01,false,0)!=front {return 5}
+    let behind=sample(&r,id,4.0,0.001,false,1)
+    let both=sample(&r,id,4.0,0.001,false,2)
+    fmt.println("TIES {} {} receiver={} behind={} glass={}",a,b,front,behind,both)
+    if behind!=front || both==front || both==0 {return 6}
+    g.shadows=true;g.shadow_resolution=256;g.shadow_cascades=3;g.shadow_radius=9.0
+    g.shadow_order.pixels=3*256*256
+    g.capture_hdr=true
+    var image=[0 as u32;57600]
+    var changes=0; var partial=0;var sum=0
+    var prior:u32=0
+    loop k in 0..32 {
+        var scene=[material.Instance {};2]
+        scene[0].x[0]=0.55; scene[0].y[1]=0.55;scene[0].z[2]=0.55
+        scene[0].x[3]=(0.6*m.sin(k as f64*0.13)) as f32
+        scene[0].z[3]=3.5
+        scene[1].z[3]=4.25;scene[1].x[3]=1.8
+        var back=[material.Instance {}]
+        back[0].z[3]=5.0;back[0].x[0]=5.0;back[0].y[1]=3.0
+        let cam=render.Camera {eye:v.vec3(k as f64*0.0002,0.0,0.0)}
+        g.shadow_order.camera_fit=k>=16
+        g.shadow_order.bias=if k<8 {0.3} else {1.25}
+        g.penumbra=k>=24
+        loop pass in 0..2 {
+            r.begin(cam,0)
+            g.scene.clear()
+            g.scene.directional(v.vec3(0.75,0.0,-1.0),v.vec3(3.0,3.0,3.0))
+            g.scene.point(v.vec3(1.0,2.0,0.0),8.0,v.vec3(0.1,0.1,0.1))
+            if pass==1 {g.lighting.cached_tiles=0}
+            if !g.enqueue(id,back[0..1]) || !g.enqueue(sphere,scene[0..2]) {return 7}
+            r.finish()
+            let pixels=g.output_pixels()
+            if pixels==null || r.failed_gpu || g.profile.shadow_pixels>3*256*256 {return 8}
+            if pass==0 {
+                partial+=g.profile.partial_tiles
+                let value=pixels[160+90*320]
+                if value!=prior {changes+=1};prior=value
+                loop i in 0..57600 {image[i]=pixels[i]}
+            } else {
+                sum+=g.profile.shadow_pixels
+                if winmem.RtlCompareMemory(&image[0] as *u8,pixels as *u8,230400)!=230400 {fmt.println("redraw mismatch {}",k);return 9}
+            }
+        }
+    }
+    fmt.println("ATLAS partial={} forced pixels={} changed={}",partial,sum,changes)
+    if partial==0 || changes==0 || sum!=32*3*256*256 {return 10}
+    // Subpixel widths, negative scale, changing view directions, history cuts.
+    g.taa=true;g.stable_history=true;g.specular_filter=true;g.capture_motion=true
+    g.penumbra=false;g.shadows=false
+    loop k in 0..24 {
+        if k==12 {g.cut_history()}
+        let x=0.12*m.sin(k as f64*0.2)
+        r.begin(render.look_at(v.vec3(x,0.0,0.0),v.vec3(0.0,0.0,4.0),1.0),0)
+        var wires=[material.Instance {};17]
+        loop i in 0..17 {
+            wires[i].x[0]=if i%2==0 { -0.01 as f32 } else {0.01 as f32}
+            wires[i].x[3]=((i-8) as f64*0.12) as f32;wires[i].z[3]=4.0
+        }
+        if !g.enqueue(id,wires[0..17]) {return 11}
+        r.finish()
+        if r.failed_gpu || g.motion_pixels()==null || g.linear_pixels()==null || (k==12 && g.plan.prior_valid) {return 12}
+    }
+    fmt.println("OPTICS_OK")
+    return 0
+}

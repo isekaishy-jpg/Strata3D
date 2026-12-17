@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WRITE_MASKS
+#include "lights.glsl"
+// Unlike the lighting hierarchy, a parent needs proof for every sample.
+// The last column/row of an odd-sized image has no imaginary children.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D depthSource;
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    uvec2 src=uvec2(camera.right.xy), dst=(src+1u)/2u;
+    if(any(greaterThanEqual(p,dst))) return;
+    uint readAt=floatBitsToUint(camera.right.z), writeAt=floatBitsToUint(camera.right.w);
+    float farthest=0.;
+    bool full=true;
+    for(uint y=0u;y<2u;y++) for(uint x=0u;x<2u;x++) {
+        uvec2 q=2u*p+uvec2(x,y);
+        if(any(greaterThanEqual(q,src))) continue;
+        uint index=q.y*src.x+q.x;
+        float z=readAt==0u?texelFetch(depthSource,ivec2(q),0).a:
+                uintBitsToFloat(grid.masks[readAt+index/4u][index%4u]);
+        full=full && z>0. && z<65504.;
+        farthest=max(farthest,z);
+    }
+    uint id=p.y*dst.x+p.x;
+    grid.masks[writeAt+id/4u][id%4u]=full?floatBitsToUint(farthest):0u;
+}

@@ -1,0 +1,159 @@
+//! Directional deep-water trains. Horizontal steepness is bounded so the
+//! displacement field stays invertible, including when crests coincide.
+use kit.math.linalg as v
+use std.math as m
+use kit.strata3d.core.geometry
+
+// Circular waterline section of a surface-piercing obstacle. Position in
+// metres, radius zero disables the slot. Strength scales wave-driven foam.
+up type Pile = {x:f64=0.0,z:f64=0.0,radius:f64=0.0,strength:f64=1.0}
+up type Wave = { angle:f64=0.0, length:f64=8.0, amplitude:f64=0.1, steepness:f64=0.5 }
+up type Term = { x:f64,z:f64,k:f64,omega:f64,a:f64,q:f64 }
+up type Ocean = { waves:[4]Term }
+up type Sample = { point:v.Vec3, normal:v.Vec3, velocity:v.Vec3 }
+up fn ocean(terms:[4]Wave) -> Ocean {
+    var result=Ocean {waves:[Term {x:0.0,z:0.0,k:0.0,omega:0.0,a:0.0,q:0.0};4]}
+    loop i in 0..4 {
+        let w=terms[i]
+        let k=6.283185307179586/m.max_f64(0.01,w.length)
+        let a=m.max_f64(0.0,w.amplitude)
+        let q=m.min_f64(0.16/k,a*m.max_f64(0.0,m.min_f64(1.0,w.steepness)))
+        result.waves[i]=Term {x:m.cos(w.angle),z:m.sin(w.angle),k:k,omega:m.sqrt(9.81*k),a:a,q:q}
+    }
+    return result
+}
+up fn coastal() -> Ocean {
+    return ocean([Wave {angle:0.35,length:17.0,amplitude:0.27},Wave {angle:1.1,length:9.2,amplitude:0.13},
+        Wave {angle:0.12,length:4.3,amplitude:0.065},Wave {angle:2.2,length:2.0,amplitude:0.024}])
+}
+up fn Ocean.at(o:*Ocean,x:f64,z:f64,t:f64) -> Sample {
+    var p=v.vec3(x,0.0,z); var speed=v.Vec3 {}
+    var dx=v.vec3(1.0,0.0,0.0); var dz=v.vec3(0.0,0.0,1.0)
+    loop i in 0..4 {
+        let w=o.waves[i]
+        let phase=(x*w.x+z*w.z)*w.k-w.omega*t
+        let a=m.sin(phase); let b=m.cos(phase)
+        let tangent=v.vec3(-w.x*w.q*a,w.a*b,-w.z*w.q*a)
+        dx=dx.add(tangent.scale(w.k*w.x)); dz=dz.add(tangent.scale(w.k*w.z))
+        p=p.add(v.vec3(w.x*w.q*b,w.a*a,w.z*w.q*b))
+        speed=speed.sub(tangent.scale(w.omega))
+    }
+    return Sample {point:p,normal:dz.cross(dx).normalize(),velocity:speed}
+}
+up fn Ocean.sample(o:*Ocean,x:f64,z:f64,t:f64) -> Sample {
+    var u=x; var w=z
+    loop i in 0..32 {
+        let s=o.at(u,w,t)
+        let a=x-s.point.x; let b=z-s.point.z
+        if a*a+b*b<1e-16 {return s}
+        u+=a; w+=b
+    }
+    return o.at(u,w,t)
+}
+// Shading detail between the trains and the near ripples (F8): BANDS height-only waves, wavelengths
+// log-spaced 1.2 to 15 m, spread around the wind (a fixed cos²-like fan) with fixed phases, each
+// with the same small steepness that grows with the wind. Rows: wave vector x, z (rad/m),
+// amplitude (m), phase. Without wind they follow `toward` (a horizontal direction).
+up let BANDS:i64=8
+// The fan's axis (unit x, z) and the bands' common steepness: all the shader needs besides its
+// constant tables (environment.glsl BAND_*, generated from the loop in `detail`).
+up fn fan(wind:v.Vec3,toward:v.Vec3) -> [4]f64 {
+    let speed=m.sqrt(wind.x*wind.x+wind.z*wind.z)
+    let along=m.sqrt(toward.x*toward.x+toward.z*toward.z)
+    let dx=if speed>0.01 {wind.x/speed} else if along>0.0 {toward.x/along} else {1.0}
+    let dz=if speed>0.01 {wind.z/speed} else if along>0.0 {toward.z/along} else {0.0}
+    let t=m.min_f64(1.0,speed/13.0)
+    return [dx,dz,0.028+0.042*t*t*(3.0-2.0*t),0.0]
+}
+up fn detail(wind:v.Vec3,toward:v.Vec3) -> [8][4]f64 {
+    var rows=[[0.0;4];8]
+    let axis=fan(wind,toward)
+    let dx=axis[0];let dz=axis[1];let steep=axis[2]
+    loop i in 0..8 {
+        let length=1.2*m.pow_f64(15.0/1.2,i as f64/7.0)
+        let k=6.283185307179586/length
+        // Alternate sides of the wind, wider for the shorter waves.
+        let g=i as f64*0.6180339887498949;let u=g-m.floor(g)
+        let spread=(u*2.0-1.0)*(0.5+0.7*(1.0-i as f64/7.0))
+        let c=m.cos(spread);let s=m.sin(spread)
+        rows[i]=[(c*dx-s*dz)*k,(s*dx+c*dz)*k,steep/k,(i as f64*0.7548776662466927-m.floor(i as f64*0.7548776662466927))*6.283185307179586]
+    }
+    return rows
+}
+test "detail bands span 1.2 to 15 m around the wind with equal steepness" {
+    let rows=detail(v.vec3(10.0,0.0,0.0),v.vec3(0.0,0.0,1.0))
+    var lo=1e9;var hi=0.0
+    loop i in 0..8 {
+        let k=m.sqrt(rows[i][0]*rows[i][0]+rows[i][1]*rows[i][1])
+        let l=6.283185307179586/k
+        if l<lo {lo=l}
+        if l>hi {hi=l}
+        assert(m.abs_f64(rows[i][2]*k-rows[0][2]*m.sqrt(rows[0][0]*rows[0][0]+rows[0][1]*rows[0][1]))<1e-9)
+        assert(rows[i][0]>0.0)
+    }
+    assert(m.abs_f64(lo-1.2)<1e-9 && m.abs_f64(hi-15.0)<1e-9)
+    let calm=detail(v.vec3(0.0,0.0,0.0),v.vec3(0.0,0.0,1.0))
+    assert(calm[0][2]<rows[0][2] && calm[7][1]>0.0)
+}
+// A continuous mesh with increasing sample spacing toward the perimeter.
+up fn grid(side:i64,radius:f64) -> geometry.Mesh {
+    var mesh=geometry.Mesh.new()
+    if side<2 || side>1024 || radius<=0.0 {return mesh}
+    loop j in 0..(side+1) {
+        let b=2.0*j as f64/side as f64-1.0
+        loop i in 0..(side+1) {
+            let a=2.0*i as f64/side as f64-1.0
+            // Concentrate sub-decimetre sampling near the camera on high.
+            let pos=v.vec3(a*(0.055+0.945*a*a*a*a)*radius,0.0,b*(0.055+0.945*b*b*b*b)*radius)
+            let idx=mesh.add(pos,v.vec3(0.0,1.0,0.0),v.vec3(1.0,0.0,0.0),a,b)
+            if i>0 && j>0 {
+                let u=idx-(side as u32)-1
+                mesh.face(u-1,idx-1,idx); mesh.face(u-1,idx,u)
+            }
+        }
+    }
+    mesh.lo.y= -1.0; mesh.hi.y=1.0
+    return mesh
+}
+// Expanding ring events in world space, with bounded FIFO replacement.
+up type Disturbance = { x:f64=0.0,z:f64=0.0,start:f64=0.0,strength:f64=0.0 }
+up type Wake = {events:[8]Disturbance=[Disturbance {};8],next:i64=0}
+up fn Wake.push(w:*Wake,p:v.Vec3,seconds:f64,strength:f64) {
+    w.events[w.next]=Disturbance {x:p.x,z:p.z,start:seconds,strength:m.min_f64(1.0,m.max_f64(0.0,strength))}
+    w.next=(w.next+1)%8
+}
+// A point float with a critically damped heave spring. Use a fixed step.
+up type Float = { height:f64=0.0, speed:f64=0.0 }
+up fn Float.tick(f:*Float,s:Sample,dt:f64) {
+    let h=m.max_f64(0.0,dt)
+    let offset=f.height-s.point.y
+    let drift=f.speed-s.velocity.y+8.0*offset
+    let decay=m.exp(-8.0*h)
+    f.height=s.point.y+s.velocity.y*h+(offset+drift*h)*decay
+    f.speed=s.velocity.y+(drift-8.0*(offset+drift*h))*decay
+}
+test "point float follows the moving water and wakes expire in FIFO order" {
+    var f=Float {height:5.0}; var o=coastal(); var w=Wake {}
+    loop i in 0..120 {
+        let t=i as f64/60.0
+        f.tick(o.sample(1.2,0.3,t),1.0/60.0)
+        if i%10==0 {w.push(v.vec3(1.2,0.0,0.3),t,1.0)}
+    }
+    assert(m.abs_f64(f.height-o.sample(1.2,0.3,2.0).point.y)<0.1)
+    assert(w.next==4 && w.events[3].start>1.8)
+}
+test "inverse wave query, analytic normals and buoyant motion" {
+    var o=coastal()
+    loop i in 0..64 {
+        let x=i as f64*0.7
+        let p=o.at(x,0.8,3.0)
+        let q=o.sample(p.point.x,p.point.z,3.0)
+        assert(q.point.sub(p.point).length()<1e-6 && p.normal.y>0.0)
+        let dx=o.at(x+0.00001,0.8,3.0).point.sub(p.point).normalize()
+        assert(m.abs_f64(p.normal.dot(dx))<0.0001)
+        let dv=o.at(x,0.8,3.00001).point.sub(p.point).scale(100000.0)
+        assert(dv.sub(p.velocity).length()<0.001)
+    }
+    var mesh=grid(32,48.0); defer mesh.destroy()
+    assert(mesh.valid() && mesh.indices.len==6144)
+}

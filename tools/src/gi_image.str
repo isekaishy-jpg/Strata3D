@@ -1,0 +1,19 @@
+//! Offline sensor plane at 8192 directions per pixel, fixed exposure.
+use gi_scene as fixture
+use kit.strata3d.assets.transport as tr
+use kit.math.linalg as v
+use std.fmt
+up fn main() -> i64 {
+    var scene=tr.Scene.new();defer scene.destroy()
+    fmt.println("kind,i,x,y,z,r,g,b")
+    loop kind in 0..6 {
+        let door=fixture.make(&scene,kind)
+        if kind==fixture.MOVING {scene.boxes.ptr[door].center.z=0.98;scene.build()}
+        loop i in 0..(fixture.SIDE*fixture.SIDE) {
+            let p=fixture.pixel(i)
+            let rgb=scene.reference(p,v.vec3(1.0,0.0,0.0),8192)
+            fmt.println("{},{},{},{},{},{},{},{}",kind,i,p.x,p.y,p.z,rgb.x,rgb.y,rgb.z)
+        }
+    }
+    return 0
+}

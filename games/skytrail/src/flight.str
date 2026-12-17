@@ -1,63 +1,160 @@
+//! Afterimage is 100 BPM. A bar is 288 fixed ticks. Vary the runway
+//! between gates so changes of speed keep the same musical phrasing.
 use kit.strata3d.core.clock
 use kit.math.linalg as v
+use std.math
 
-up let TOTAL: i64 = 8
-up let RADIUS: f64 = 2.9
+up let TOTAL: i64 = 64
+up let BAR: i64 = 288
+up let RADIUS: f64 = 3.4
+up let INNER: f64 = 1.36
+up let ACE: f64 = 2.06
 
+up fn sector(i: i64) -> i64 { return if i>=48 { 3 } else { i/16 } }
+up fn region(i: i64) -> str {
+    let names = ["Amber Sound","Windspire","Glass Harbor","Solar Reach"]
+    return names[sector(i)]
+}
+up fn distance(i: i64) -> f64 {
+    let starts = [0.0,768.0,1824.0,2688.0]
+    let lengths = [48.0,66.0,54.0,75.0]
+    let k = sector(i)
+    return starts[k]+((i-k*16) as f64)*lengths[k]
+}
+up fn speed(i: i64) -> f64 {
+    return (distance(i+1)-distance(i))/2.4
+}
+
+// The channel bends independently of the gates' lateral slalom.
+up fn channel(z: f64) -> f64 {
+    return 13.0*math.sin(z*0.009)+4.0*math.sin(z*0.019)
+}
 up fn gate(i: i64) -> v.Vec3 {
-    let xs: [8]f64 = [0.0, -5.0, 3.0, 7.0, -3.0, -7.0, 1.0, 5.0]
-    let ys: [8]f64 = [6.0, 8.0, 5.0, 9.0, 8.0, 4.0, 7.0, 5.0]
-    return v.vec3(xs[i], ys[i], 18.0 + i as f64 * 44.0)
+    let xs = [-8,-8,-3,3,7,6,-2,-8,-6,1,8,6,-2,-7,0,6,
+        8,2,-7,-9,1,9,6,-4,-8,0,9,5,-4,-8,1,7,
+        1,-6,-9,-3,6,8,2,-5,-8,-2,6,9,0,-8,-5,4,
+        9,3,-6,-10,0,9,4,-6,-9,1,9,2,-8,-4,5,0]
+    let ys = [6,8,11,10,7,5,6,9,13,10,6,5,9,13,10,6,
+        5,8,14,15,9,6,9,14,9,5,7,13,16,11,6,8,
+        12,15,12,7,5,10,14,11,6,5,8,14,16,10,6,9,
+        15,11,5,8,14,17,10,6,8,15,11,6,10,15,10,7]
+    let z = distance(i+1)
+    let x = if i==0 { 0.0 } else { channel(z)+xs[i] as f64 }
+    return v.vec3(x,ys[i] as f64,z)
+}
+
+up fn bridge(z: f64) -> bool {
+    return z==648.0 || z==1740.0 || z==2580.0 || z==3240.0 || z==3804.0
+}
+up fn fork(i: i64) -> bool { return i%4==3 }
+up fn alternate(i: i64) -> v.Vec3 {
+    let p = gate(i)
+    let dx = if p.x>channel(p.z) { -6.3 } else { 6.3 }
+    let dy = if p.y>10.0 { -3.7 } else { 3.7 }
+    return p.add(v.vec3(dx,dy,0.0))
 }
 
 up type Flight = {
+    racer: i64 = 0, course: i64 = 0,
     pos: v.Vec3 = v.Vec3 { y: 6.0 },
-    prev: v.Vec3 = v.Vec3 { y: 6.0 },   // where it was at the last tick, for drawing between ticks
-    vx: f64 = 0.0,
-    vy: f64 = 0.0,
-    passed: i64 = 0,
-    score: i64 = 0,
-    collected: [8]bool = [false; 8],
-    active: bool = false,
-    flash: f64 = 0.0,
+    prev: v.Vec3 = v.Vec3 { y: 6.0 },
+    vx: f64 = 0.0, vy: f64 = 0.0,
+    passed: i64 = 0, score: i64 = 0,
+    collected: [64]bool = [false; 64],
+    active: bool = false, flash: f64 = 0.0,
+    ticks: i64 = 0, streak: i64 = 0, longest: i64 = 0,
+    aces: i64 = 0, perfect: i64 = 0, points: i64 = 0, award: i64 = 0,
+    best: i64 = 0, last_ace: bool = false, bull: bool = false,
 }
 
 up fn Flight.finished(g: *Flight) -> bool { return g.passed == TOTAL }
 
+up fn Flight.reset(g: *Flight) {
+    let best = g.best
+    g.* = Flight { best:best, racer:g.racer, course:g.course }
+}
+
 up fn Flight.toggle(g: *Flight) {
-    if g.finished() { g.* = Flight {} }
+    if g.finished() { g.reset() }
     g.active = !g.active
 }
 
-fn clamp(a: f64, lo: f64, hi: f64) -> f64 {
-    return if a < lo { lo } else { if a > hi { hi } else { a } }
+up fn Flight.at(g: *Flight, alpha: f64) -> v.Vec3 { return g.prev.lerp(g.pos, alpha) }
+up fn Flight.multiplier(g: *Flight) -> i64 {
+    if g.streak>=12 { return 4 }
+    if g.streak>=8 { return 3 }
+    if g.streak>=4 { return 2 }
+    return 1
+}
+up fn Flight.rank(g: *Flight) -> str {
+    if g.points>=33000 { return "S" }
+    if g.points>=23000 { return "A" }
+    if g.points>=13500 { return "B" }
+    return "C"
+}
+up fn aligned(p: v.Vec3, center: v.Vec3, radius: f64) -> bool {
+    let delta = p.sub(center)
+    return delta.x*delta.x+delta.y*delta.y<=radius*radius
 }
 
-/// Where to draw the plane `alpha` (0 to 1) of the way through the current tick.
-up fn Flight.at(g: *Flight, alpha: f64) -> v.Vec3 { return g.prev.lerp(g.pos, alpha) }
+// The ridge route swaps height and lateral rhythms without changing the beat grid.
+up fn Flight.target(g: *Flight, i: i64, ace: bool) -> v.Vec3 {
+    if g.course==0 { return if ace { alternate(i) } else { gate(i) } }
+    var p = gate(i)
+    let mid = channel(p.z)
+    p.x = mid+math.sin(i as f64*1.08-0.72)*8.0
+    p.y = 11.0+math.sin(i as f64*1.43-1.25)*5.0
+    if ace {
+        p.x += if p.x>mid { -6.3 } else { 6.3 }
+        p.y += if p.y>10.0 { -3.7 } else { 3.7 }
+    }
+    return p
+}
+
+up fn racer_name(id: i64) -> str {
+    let list = ["Kestrel","Mistral","Solstice"]
+    return list[id]
+}
+up fn route(id: i64) -> str { return if id==0 { "Coastal Run" } else { "Ridge Rush" } }
 
 up fn Flight.tick(g: *Flight, steer: f64, climb: f64) {
     g.prev = g.pos
     if !g.active || g.finished() { return }
     let dt = clock.STEP
-    g.flash = clamp(g.flash - dt, 0.0, 1.0)
-    g.vx += (steer * 10.0 - g.vx) * 9.0 * dt
-    g.vy += (climb * 8.0 - g.vy) * 9.0 * dt
-    let old = g.pos
-    g.pos.x = clamp(old.x + g.vx * dt, -10.0, 10.0)
-    g.pos.y = clamp(old.y + g.vy * dt, 1.8, 12.0)
-    g.pos.z += 18.0 * dt
-    let center = gate(g.passed)
-    if g.pos.z >= center.z {
-        // Intersect the flight segment with the gate plane once, even on a miss.
-        let t = (center.z - old.z) / (g.pos.z - old.z)
-        let offset = old.lerp(g.pos, t).sub(center)
-        if offset.dot(offset) <= RADIUS * RADIUS {
-            g.collected[g.passed] = true
-            g.score += 1
-        }
-        g.flash = 0.55
-        g.passed += 1
-        if g.finished() { g.active = false }
+    g.flash = math.max_f64(0.0,g.flash-dt)
+    let bank = [13.0,15.0,12.0]
+    let climb_rate = [10.0,9.2,12.0]
+    let response = [10.0,13.0,9.0]
+    g.vx += (steer*bank[g.racer]-g.vx)*response[g.racer]*dt
+    g.vy += (climb*climb_rate[g.racer]-g.vy)*response[g.racer]*dt
+    g.ticks += 1
+    let bar = g.ticks-g.passed*BAR
+    let z0 = distance(g.passed)
+    g.pos.z = z0+(distance(g.passed+1)-z0)*(bar as f64/BAR as f64)
+    let mid = channel(g.pos.z)
+    g.pos.x = math.min_f64(mid+15.0,math.max_f64(mid-15.0,g.pos.x+g.vx*dt))
+    g.pos.y = math.min_f64(19.0,math.max_f64(1.8,g.pos.y+g.vy*dt))
+    if bar<BAR { return }
+    let center = g.target(g.passed,false)
+    g.last_ace = fork(g.passed) && aligned(g.pos,g.target(g.passed,true),ACE)
+    let hit = g.last_ace || aligned(g.pos,center,RADIUS)
+    g.bull = !g.last_ace && aligned(g.pos,center,INNER)
+    g.award = 0
+    if hit {
+        g.collected[g.passed] = true
+        g.score += 1
+        g.streak += 1
+        if g.streak>g.longest { g.longest = g.streak }
+        var base: i64 = 100
+        if g.bull { base = 150 g.perfect += 1 }
+        if g.last_ace { base = 250 g.aces += 1 }
+        g.award = base*g.multiplier()
+        g.points += g.award
+    } else { g.streak = 0 }
+    g.flash = 0.84
+    g.passed += 1
+    if g.finished() {
+        g.active = false
+        if g.points>g.best { g.best = g.points }
     }
 }

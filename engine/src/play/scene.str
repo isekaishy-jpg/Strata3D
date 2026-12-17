@@ -8,6 +8,11 @@
 //! The kits' types are reachable as they are: `bodies` is the `kit.physics` slice, `rigid` the
 //! engine's `PhysicsWorld`, `space` the broadphase and `mesh` the triangle mesh.
 //!
+//! With `BROADPHASE` or more colliders `begin` builds the scene's own broadphase over them and
+//! points `space` at it, so controllers and the scene's queries skip far colliders. Change the
+//! colliders before `begin`, not between it and the controllers' ticks. A game that sets `space`
+//! itself keeps it (`begin` then leaves it alone).
+//!
 //! `rigid_mode` says how the rigid world takes part: `Off` (the game steps it itself, if at all),
 //! `Stepped` (stepped in `end`; characters pass through it) or `Shared` (stepped, and characters
 //! meet its bodies). `share` copies scene colliders into it as static boxes, for loose bodies to land
@@ -27,6 +32,9 @@ use std.vec
 
 // The scene's own colliders carry these stable IDs, apart from the rigid world's.
 let OWN_ID: i64 = 1 << 40
+
+/// The collider count from which `begin` builds a broadphase. Below it a straight scan is cheaper.
+up let BROADPHASE: i64 = 32
 
 /// Surface behaviour for a collider: the physics kit's body fields, with presets.
 up type Surface = {
@@ -73,12 +81,19 @@ up type Scene = {
     // This tick's colliders when a rigid world adds proxies; otherwise `bodies` is used directly.
     frame: vec.Vec[w.Body],
     frame_ids: vec.Vec[i64],
+    // Reused each tick for the rigid world's proxies.
+    proxies: vec.Vec[w.Body],
+    proxy_ids: vec.Vec[i64],
+    // The broadphase `begin` keeps, and whether `space` points at it.
+    own_space: bp.Space,
+    owns_space: bool = false,
     time: f64 = 0.0,
 }
 
 up fn Scene.new() -> Scene {
     return Scene { bodies: vec.Vec.new[w.Body](&mem.heap), frame: vec.Vec.new[w.Body](&mem.heap),
-        frame_ids: vec.Vec.new[i64](&mem.heap) }
+        frame_ids: vec.Vec.new[i64](&mem.heap), proxies: vec.Vec.new[w.Body](&mem.heap),
+        proxy_ids: vec.Vec.new[i64](&mem.heap), own_space: bp.Space.new(&mem.heap) }
 }
 
 up fn Scene.free(s: *Scene) {
@@ -86,6 +101,11 @@ up fn Scene.free(s: *Scene) {
     s.bodies.free()
     s.frame.free()
     s.frame_ids.free()
+    s.proxies.free()
+    s.proxy_ids.free()
+    if s.owns_space { s.space = null }
+    s.owns_space = false
+    s.own_space.free()
 }
 
 /// Adds a collider and returns its index in `bodies`, which stays its index for the scene's life.
@@ -123,24 +143,40 @@ up fn Scene.collider_ids(s: *Scene) -> []i64 {
     return s.frame_ids.ptr[0..0]
 }
 
-/// Starts a tick: gathers this tick's colliders.
-up fn Scene.begin(s: *Scene, dt: f64) {
-    if !s.shared() { return }
+// Builds the scene's broadphase over this tick's colliders when there are enough of them.
+fn Scene.refresh_space(s: *Scene) {
+    if s.space != null && !s.owns_space { return }
+    let all = s.colliders()
+    if all.len < BROADPHASE {
+        s.space = null
+        s.owns_space = false
+        return
+    }
+    s.own_space.refresh(all)
+    // Pointed at again every tick, so a scene that was moved since still points at its own.
+    s.space = &s.own_space
+    s.owns_space = true
+}
+
+// Gathers the shared world's colliders: the scene's own, then the rigid world's proxies.
+fn Scene.gather(s: *Scene) {
     s.frame.clear()
     s.frame_ids.clear()
     loop i in 0..s.bodies.len {
         s.frame.push(s.bodies.ptr[i])
         s.frame_ids.push(OWN_ID + i)
     }
-    var proxies = vec.Vec.new[w.Body](&mem.heap)
-    defer proxies.free()
-    var ids = vec.Vec.new[i64](&mem.heap)
-    defer ids.free()
-    s.rigid.export_pogo_scene(&proxies, &ids)
-    loop i in 0..proxies.len {
-        s.frame.push(proxies.ptr[i])
-        s.frame_ids.push(ids.ptr[i])
+    s.rigid.export_pogo_scene(&s.proxies, &s.proxy_ids)
+    loop i in 0..s.proxies.len {
+        s.frame.push(s.proxies.ptr[i])
+        s.frame_ids.push(s.proxy_ids.ptr[i])
     }
+}
+
+/// Starts a tick: gathers this tick's colliders and, with many, their broadphase.
+up fn Scene.begin(s: *Scene, dt: f64) {
+    if s.shared() { s.gather() }
+    s.refresh_space()
 }
 
 /// Ends a tick: moving colliders advance by their velocities, then the rigid world steps.
@@ -186,12 +222,16 @@ up fn Scene.apply(s: *Scene, ctrl: *pogo.Controller) {
 /// Sweeps `shape` from `from` with `velocity` for `dt`, sliding along what it meets: the building
 /// block for custom movement (ladders, swimming, vehicles). Meets the colliders, not the mesh.
 up fn Scene.move(s: *Scene, shape: w.Capsule, from: v.Vec3, velocity: v.Vec3, dt: f64) -> w.Motion {
+    let sp = s.space
+    if sp != null { return sp.slide(s.colliders(), shape, from, velocity, 0.0, dt, s.mask) }
     return w.slide(s.colliders(), shape, from, velocity, 0.0, dt, s.mask)
 }
 
 /// The first collider or mesh surface along a ray.
 up fn Scene.raycast(s: *Scene, origin: v.Vec3, dir: v.Vec3, max_dist: f64) -> ?w.Hit {
-    var best = w.raycast(s.colliders(), origin, dir, max_dist, 0.0, s.mask)
+    let sp = s.space
+    var best = if sp != null { sp.raycast(s.colliders(), origin, dir, max_dist, 0.0, s.mask) } else {
+        w.raycast(s.colliders(), origin, dir, max_dist, 0.0, s.mask) }
     let m = s.mesh
     if m != null {
         let h = m.raycast(origin, dir, max_dist, s.mask)
@@ -202,7 +242,9 @@ up fn Scene.raycast(s: *Scene, origin: v.Vec3, dir: v.Vec3, max_dist: f64) -> ?w
 
 /// The ground below `origin` within `reach`, on colliders or the mesh.
 up fn Scene.ground(s: *Scene, origin: v.Vec3, reach: f64) -> ?w.Hit {
-    var best = w.down(s.colliders(), origin, reach, 0.0, s.mask)
+    let sp = s.space
+    var best = if sp != null { sp.down(s.colliders(), origin, reach, 0.0, s.mask) } else {
+        w.down(s.colliders(), origin, reach, 0.0, s.mask) }
     let m = s.mesh
     if m != null {
         let h = m.down(origin, reach, s.mask)

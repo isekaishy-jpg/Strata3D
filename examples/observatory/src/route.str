@@ -1,0 +1,28 @@
+//! Route 00. Shared metre coordinates, +Y up, sea datum at bridge centre.
+//! Time is an integer 60 Hz simulation tick, independent of presentation.
+use kit.math.linalg as v
+use kit.strata3d.render.render
+up let SEED:u32=0x87a3d21
+up let SPAWN=v.vec3(-11.0,9.6,-1.8)
+up type Shot={tick:i64,eye:v.Vec3,target:v.Vec3}
+up fn key(i:i64) -> Shot {
+    if i==0 {return Shot {tick:0,eye:v.vec3(-15.0,6.6,-26.0),target:v.vec3(3.0,9.6,0.0)}}
+    if i==1 {return Shot {tick:240,eye:v.vec3(-6.0,4.7,-12.0),target:v.vec3(4.0,6.5,-1.0)}}
+    if i==2 {return Shot {tick:420,eye:v.vec3(-1.0,2.3,-1.0),target:v.vec3(2.0,2.8,9.0)}}
+    if i==3 {return Shot {tick:600,eye:v.vec3(2.0,2.9,10.0),target:v.vec3(12.0,6.0,2.0)}}
+    if i==4 {return Shot {tick:780,eye:v.vec3(7.0,5.6,17.0),target:v.vec3(1.0,6.0,-2.0)}}
+    return Shot {tick:960,eye:v.vec3(11.0,11.0,25.0),target:v.vec3(-3.0,5.0,-4.0)}
+}
+up fn camera(tick:i64,view:u64) -> render.Camera {
+    if view==1 {return render.look_at(SPAWN,v.vec3(14.0,9.8,-1.6),0.84)}
+    var a=key(0)
+    loop j in 1..6 {
+        let b=key(j)
+        if tick<=b.tick {
+            let t=(tick-a.tick) as f64/(b.tick-a.tick) as f64
+            return render.look_at(a.eye.lerp(b.eye,t),a.target.lerp(b.target,t),0.88)
+        }
+        a=b
+    }
+    return render.look_at(a.eye,a.target,0.88)
+}

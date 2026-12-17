@@ -1,0 +1,62 @@
+//! Pipeline barriers, all issued as synchronization2 (`vkCmdPipelineBarrier2`).
+//!
+//! Every stage and access bit of the original Vulkan 1.0 masks has the same value in the
+//! 64-bit synchronization2 masks, so a barrier keeps its exact meaning when it moves here. Stages
+//! are per barrier in synchronization2; the render graph (B4) sets them from each pass's declared
+//! use instead of from these call sites.
+use kit.vk.api as vk
+use kit.strata3d.gpu.vkprocs
+
+/// A global memory dependency.
+up fn memory(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64) {
+    let issue = f.modern.cmdPipelineBarrier2
+    if issue == null { panic("synchronization2 is required") }
+    var b = vk.VkMemoryBarrier2 { srcStageMask: src_stage, srcAccessMask: src_access, dstStageMask: dst_stage, dstAccessMask: dst_access }
+    var dep = vk.VkDependencyInfo { memoryBarrierCount: 1, pMemoryBarriers: &b }
+    issue(cmd, &dep)
+}
+
+/// A global memory dependency described by a Vulkan 1.0 barrier and stage masks.
+up fn global(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, src_stage: u32, dst_stage: u32, b: *vk.VkMemoryBarrier) {
+    memory(f, cmd, src_stage as u64, b.srcAccessMask as u64, dst_stage as u64, b.dstAccessMask as u64)
+}
+
+/// An image layout transition and memory dependency.
+up fn image(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, src_stage: u64, src_access: u64, dst_stage: u64, dst_access: u64,
+            handle: vk.VkImage, old: i32, new: i32, range: vk.VkImageSubresourceRange) {
+    let issue = f.modern.cmdPipelineBarrier2
+    if issue == null { panic("synchronization2 is required") }
+    var b = vk.VkImageMemoryBarrier2 { srcStageMask: src_stage, srcAccessMask: src_access, dstStageMask: dst_stage,
+        dstAccessMask: dst_access, oldLayout: old, newLayout: new, image: handle, subresourceRange: range }
+    var dep = vk.VkDependencyInfo { imageMemoryBarrierCount: 1, pImageMemoryBarriers: &b }
+    issue(cmd, &dep)
+}
+
+/// An image barrier described by a Vulkan 1.0 barrier and stage masks (queue family indices kept).
+up fn transition(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, src_stage: u32, dst_stage: u32, b: *vk.VkImageMemoryBarrier) {
+    let issue = f.modern.cmdPipelineBarrier2
+    if issue == null { panic("synchronization2 is required") }
+    var b2 = vk.VkImageMemoryBarrier2 { srcStageMask: src_stage as u64, srcAccessMask: b.srcAccessMask as u64,
+        dstStageMask: dst_stage as u64, dstAccessMask: b.dstAccessMask as u64, oldLayout: b.oldLayout, newLayout: b.newLayout,
+        srcQueueFamilyIndex: b.srcQueueFamilyIndex, dstQueueFamilyIndex: b.dstQueueFamilyIndex,
+        image: b.image, subresourceRange: b.subresourceRange }
+    var dep = vk.VkDependencyInfo { imageMemoryBarrierCount: 1, pImageMemoryBarriers: &b2 }
+    issue(cmd, &dep)
+}
+
+/// One side of a queue family ownership transfer for an image kept in `layout`. The releasing
+/// queue records it with `release` true after its last write; the acquiring queue records the
+/// identical barrier with `release` false before its first use (a semaphore orders the two).
+up fn handoff(f: *vkprocs.Procs, cmd: vk.VkCommandBuffer, handle: vk.VkImage, range: vk.VkImageSubresourceRange,
+              layout: i32, from: u32, to: u32, release: bool) {
+    let issue = f.modern.cmdPipelineBarrier2
+    if issue == null { panic("synchronization2 is required") }
+    let copy: u64 = vk.VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT
+    let write: u64 = vk.VK_ACCESS_2_TRANSFER_WRITE_BIT
+    let read: u64 = vk.VK_ACCESS_2_TRANSFER_READ_BIT
+    var b = vk.VkImageMemoryBarrier2 { oldLayout: layout, newLayout: layout, srcQueueFamilyIndex: from,
+        dstQueueFamilyIndex: to, image: handle, subresourceRange: range }
+    if release { b.srcStageMask = copy; b.srcAccessMask = write } else { b.dstStageMask = copy; b.dstAccessMask = read | write }
+    var dep = vk.VkDependencyInfo { imageMemoryBarrierCount: 1, pImageMemoryBarriers: &b }
+    issue(cmd, &dep)
+}

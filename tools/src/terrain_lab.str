@@ -7,13 +7,17 @@
 //!   TerrainLab.exe --route       : strict 120 Hz Breakwater Reach route (upper + lower arch at same XZ + dwell)
 //!   TerrainLab.exe --route-blocked : deliberate failure self-test (must exit nonzero without TERRAIN_ROUTE_OK)
 //!   TerrainLab.exe --headless    : fresh multi-material Vulkan PBR screenshot gallery under build/terrain/
+//!   TerrainLab.exe --weather     : dawn, shore, ocean crossing and rotating sky. F7 toggles in the live lab.
 //!   TerrainLab.exe --perf        : headless startup, per-view GPU/CPU frame cost and streaming-flight cost
 //!   TerrainLab.exe --perf-window : real window + swapchain (MSAA 4x, vsync off): static view, then a
 //!                                  280 m sprint flight through chunk streaming; prints frame-time stats
 use kit.strata3d.gpu.display
 use kit.strata3d.core.geometry
+use kit.strata3d.mesh.botany
+use kit.strata3d.core.texture
 use kit.strata3d.core.lighting
 use kit.strata3d.core.material
+use kit.strata3d.render.settings
 use kit.strata3d.render.render
 use kit.strata3d.gpu.vulkan
 use kit.strata3d.terrain.terrain_gen as tg
@@ -21,10 +25,17 @@ use kit.strata3d.terrain.terrain_world as tw
 use kit.strata3d.terrain.terrain_sim as ts
 use kit.strata3d.terrain.terrain_session as sess
 use kit.strata3d.terrain.terrain_exec as js
+use kit.strata3d.render.features
+use kit.strata3d.render.particles as spray
+use kit.strata3d.effects.particles as particles
+use kit.strata3d.render.outdoors
+use kit.strata3d.environment.weather
 use kit.math.linalg as v
 use kit.media.png
 use kit.window.run
 use std.env
+use std.fmt
+use kit.strata3d.terrain.ecology
 use std.fs
 use std.io
 use std.math
@@ -81,36 +92,113 @@ fn inst_identity(surf: material.Surface) -> material.Instance {
     }
 }
 
+type Cover={
+    marker_rev:u64=0,marker_y:[32]f64=[0.0;32],
+    box:i64= -1,slots:[16]i64=[-1;16],cutout:u32=0,ids:vec.Vec[u64],
+}
+fn Cover.new() -> Cover {return Cover {ids:vec.Vec.new[u64](&mem.heap)}}
+fn Cover.load(c:*Cover,g:*vulkan.Gpu) -> bool {
+    var arena=mem.Arena.pages(262144);defer arena.destroy()
+    var mask=botany.mask(&arena,128,false)
+    let id=g.upload_cutout(&mask,128)
+    if id==null {return false}
+    let token=g.texture_set(texture.Maps {base:id})
+    if token==null {return false}
+    c.cutout=token
+    loop i in 0..16 {
+        let kind=if i%4==3 {botany.DEBRIS} else {i%4}
+        var mesh=botany.build(kind,1957+(i/8) as u64,(i/4)%2)
+        defer mesh.destroy()
+        let slot=g.upload(&mesh)
+        if slot==null {return false}
+        c.slots[i]=slot
+    }
+    var bm=make_box_mesh();defer bm.destroy()
+    let box=g.upload(&bm)
+    if box==null {return false}
+    c.box=box
+    return true
+}
+fn bucket(si:*tw.ScatterItem,eye:v.Vec3) -> i64 {
+    let delta=si.pos.sub(eye);let d=delta.dot(delta)
+    if d>2304.0 || (d>1225.0 && (si.world_id&4)!=0) {return -1}
+    var kind=if si.kind==tw.ScatterKind.ScreeRock {0} else if si.kind==tw.ScatterKind.GrassClump {1} else {2}
+    if kind==0 && (si.world_id&24)==0 {kind=3}
+    return kind+(if d>441.0 {4} else {0})+((si.world_id>>24)&1) as i64*8
+}
+fn Cover.plants(c:*Cover,g:*vulkan.Gpu,s:*sess.TerrainSession,eye:v.Vec3,props:*vec.Vec[material.Instance]) -> bool {
+    // Bucket once, then emit contiguous instance ranges. Keep the random
+    // subset stable as density drops, independent of tile traversal order.
+    var counts=[0;16]
+    let start=c.ids.len
+    c.ids.reserve(s.scatter.len)
+    props.len=0;props.reserve(s.scatter.len)
+    loop i in 0..s.scatter.len {
+        let si=&s.scatter.ptr[i]
+        let slot=bucket(si,eye)
+        if slot<0 {continue}
+        counts[slot]+=1
+    }
+    var offsets=[0;16]
+    loop j in 0..16 {offsets[j]=props.len;props.len+=counts[j]}
+    c.ids.len+=props.len
+    loop i in 0..s.scatter.len {
+        let si=&s.scatter.ptr[i]
+        let slot=bucket(si,eye)
+        if slot<0 {continue}
+        let kind=if slot%4==3 {botany.DEBRIS} else {slot%4}
+        var surf=botany.finish(kind,((si.world_id>>48)&255) as f64/255.0)
+        if kind==botany.SHRUB {surf.maps=c.cutout}
+        let index=offsets[slot];offsets[slot]+=1
+        props.ptr[index]=inst_box(si.pos,si.scale,si.scale,si.scale,si.yaw,surf)
+        c.ids.ptr[start+index]=si.world_id
+    }
+    loop j in 0..16 {
+        let end=offsets[j]
+        if counts[j]>0 && !g.enqueue(c.slots[j],props.ptr[(end-counts[j])..end]) {return false}
+    }
+    return !g.taa || g.track(c.ids.ptr[0..c.ids.len])
+}
+
 /// Stages all resident multi-material terrain submeshes, coastal water, survey tower & scatter
 /// using caller-owned `props` scratch (zero per-frame heap allocations at steady state!).
 fn stage_session_vulkan(
     s: *sess.TerrainSession,
     r: *render.Renderer,
-    box_gpu: *i64,
-    gpu_uploaded: *bool,
+    cover:*Cover,
     props: *vec.Vec[material.Instance],
     eye: v.Vec3,
     target: v.Vec3,
+    climate:?*outdoors.System,
 ) -> bool {
     r.begin(render.look_at(eye, target, 0.80), 0x8db2cc)
     let g = r.gpu
     if g == null { r.finish(); return false }
 
-    if !gpu_uploaded.* {
-        if !s.world.sync_gpu(g) { r.finish(); return false }
-        var bm = make_box_mesh(); defer bm.destroy()
-        let bslot = g.upload(&bm)
-        if bslot == null { r.finish(); return false }
-        box_gpu.* = bslot
-        gpu_uploaded.* = true
+    if cover.box<0 {
+        if !s.world.sync_gpu(g) || !cover.load(g) {r.finish();return false}
     }
+    if !s.garden.move(&s.world.recipe,eye,3,&s.scatter) {r.finish();return false}
+    cover.ids.len=0
 
-    g.indirect = false
+    if !r.configured && (climate==null || !climate.enabled) { g.indirect = false }
     g.curve = display.FILMIC
     let l = &g.scene
-    l.clear()
+    var outside=false
+    if climate!=null {
+        if !features.apply(r,climate,features.Options {sky:climate.enabled,ocean:climate.enabled && !s.inland_mode,stable:climate.enabled}) {r.finish(); return false}
+        outside=climate.effective
+    }
+    if !outside {
+        l.clear()
+        l.directional(v.vec3(-0.75, 0.85, -0.55), v.vec3(4.8, 4.2, 3.5))
+    }
+    if !outside {g.wind.weather(5.0,1.2,s.sim_ticks as f64/120.0)}
+    let feet=s.feet_pos()
+    _=g.wind.mover(0,feet.x,feet.y,feet.z,1.55)
+    if g.sky_visible {cover.ids.push(18446744073709551615)}
+    if g.water {cover.ids.push(18446744073709551614)}
     l.exposure = 0.90
-    l.directional(v.vec3(-0.75, 0.85, -0.55), v.vec3(4.8, 4.2, 3.5))
     l.directional(v.vec3(0.6, 0.4, 0.7), v.vec3(0.85, 1.05, 1.35))
     l.point(v.vec3(-10.0, 6.2, 8.0), 16.0, v.vec3(26.0, 15.0, 6.5)) // warm tunnel portal beacon
     l.point(v.vec3(-13.0, 5.2, 1.0), 14.0, v.vec3(18.0, 11.0, 5.0)) // cave chamber lantern
@@ -127,7 +215,7 @@ fn stage_session_vulkan(
         let cz_w = ((ch.cz as f64) + 0.5) * cs
         let to_c = v.vec3(cx_w - eye.x, 4.0 - eye.y, cz_w - eye.z)
         let dist_c = to_c.length()
-        if dist_c > half_diag {
+        if !g.shadows && dist_c > half_diag {
             let dot_f = to_c.dot(cam_fwd)
             // Cull chunks completely behind camera or well outside horizontal FOV cone (~65 deg half-angle)
             if dot_f < -half_diag { continue }
@@ -149,13 +237,14 @@ fn stage_session_vulkan(
                 }
             }
             one[0] = inst_identity(surf)
-            _ = g.enqueue(mslot, one[0..1])
+            if !g.enqueue(mslot,one[0..1]) {r.finish();return false}
+            cover.ids.push(1+((ch.cx as u64&16777215)<<28)+((ch.cz as u64&16777215)<<4)+m as u64)
         }
     }
 
     // 2. Coastal sea plane, rust-coloured survey tower, trail markers & deterministic scatter
     props.len = 0
-    if !s.inland_mode {
+    if !s.inland_mode && !outside {
         let sea_surf = material.Surface { base_color: [0.06, 0.19, 0.27], specular_roughness: 0.14 }
         props.push(inst_box(v.vec3(0.0, -0.05, 0.0), 520.0, 0.1, 520.0, 0.0, sea_surf))
     }
@@ -170,7 +259,22 @@ fn stage_session_vulkan(
     }
     loop i in 0..s.world.recipe.trail.len {
         let tp = s.world.recipe.trail.ptr[i].pos
-        props.push(inst_box(tp.add(v.vec3(1.6, 0.75, 0.0)), 0.14, 1.5, 0.14, 0.0, rust))
+        // The authored centre line can lie above a carved or stamped
+        // shoulder. Place the marker at its own surface crossing.
+        let x=tp.x+1.6
+        var y=tp.y
+        if i<32 && cover.marker_rev==s.world.world_rev {y=cover.marker_y[i]} else {
+            let soil=ecology.surface(&s.world.recipe,x,tp.z,tp.y+3.0)
+            if soil!=null {y=soil.pos.y}
+            if i<32 {cover.marker_y[i]=y}
+        }
+        props.push(inst_box(v.vec3(x,y+0.57,tp.z),0.14,1.86,0.14,0.0,rust))
+    }
+    cover.marker_rev=s.world.world_rev
+    loop i in 0..props.len {cover.ids.push((1 as u64<<60)+i as u64)}
+    if !s.lod_overlay {
+        if (props.len>0 && !g.enqueue(cover.box,props.ptr[0..props.len])) || !cover.plants(g,s,eye,props) {r.finish();return false}
+        return true
     }
     let rock_s = tw.terrain_surface(tg.MAT_SCREE)
     let grass_s = material.Surface { base_color: [0.22, 0.38, 0.18], specular_roughness: 0.88 }
@@ -185,9 +289,9 @@ fn stage_session_vulkan(
             props.push(inst_box(si.pos.add(v.vec3(0.0, 0.45 * si.scale, 0.0)), 0.85 * si.scale, 0.90 * si.scale, 0.85 * si.scale, si.yaw, shrub_s))
         }
     }
-    if props.len > 0 && box_gpu.* >= 0 {
-        _ = g.enqueue(box_gpu.*, props.ptr[0..props.len])
-    }
+    loop i in 0..s.scatter.len {cover.ids.push(s.scatter.ptr[i].world_id)}
+    if (props.len>0 && !g.enqueue(cover.box,props.ptr[0..props.len])) ||
+        (g.taa && !g.track(cover.ids.ptr[0..cover.ids.len])) {r.finish();return false}
     return true
 }
 
@@ -210,17 +314,130 @@ fn save_renderer_png(r: *render.Renderer, path: str) -> bool {
 
 fn capture_shot(
     s: *sess.TerrainSession, r: *render.Renderer,
-    box_gpu: *i64, gpu_up: *bool, props: *vec.Vec[material.Instance],
+    cover:*Cover, props: *vec.Vec[material.Instance],
     eye: v.Vec3, tgt: v.Vec3, path: str,
 ) -> bool {
-    if !stage_session_vulkan(s, r, box_gpu, gpu_up, props, eye, tgt) { return false }
+    if !stage_session_vulkan(s, r, cover, props, eye, tgt, null) { return false }
     r.finish()
     if r.failed_gpu { return false }
     return save_renderer_png(r, path)
 }
 
 // Terrain executor, chosen with --exec=pool|runtime|async; the engine default is async
+// The built-in streamer only performs preload in async mode. Count
+// successful chunk publications from the executor that actually stepped.
+fn published(s:*sess.TerrainSession) -> i64 {
+    let active=js.async_of(s.exec_ctx)
+    if active!=null { return active.stats.committed_chunks }
+    return s.streamer.total_builds
+}
+
 var EXEC_MODE: js.ExecMode = js.ExecMode.Async
+
+// A fixed region isolates surface streaming from the asynchronous
+// terrain job pump exercised separately on the long weather flight.
+fn cover_route(alloc:mem.Allocator,shadows:bool,indirect:bool) -> i64 {
+    _=fs.mkdir_all("build/terrain")
+    var r=render.Renderer {samples:1};defer r.destroy()
+    if !r.resize(960,540) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.taa=true;g.shadows=shadows;g.indirect=indirect;g.profile.enabled=true
+    var s=sess.TerrainSession.init_with(alloc,false,EXEC_MODE);defer s.destroy()
+    s.world.build_region(-2,1,-2,1,v.vec3(-10.0,6.0,4.0),false)
+    var cover=Cover.new();defer cover.ids.free()
+    var props=vec.Vec.new[material.Instance](alloc);defer props.free()
+    var air=outdoors.System {}
+    var marks=[0 as u64;96]
+    let shots=["build/terrain/grove.png","build/terrain/highway.png","build/terrain/overhead.png"]
+    loop j in 0..192 {
+        let i=if j<96 {j} else {191-j}
+        let t=(i%32) as f64/31.0
+        let x=if i<32 {-34.0+9.0*t} else if i<64 {-38.0+76.0*t} else {37.0-74.0*t}
+        let z=if i<64 {-20.0} else {32.0}
+        let floor=ecology.surface(&s.world.recipe,x,z,200.0)
+        if floor==null {return 3}
+        let eye=v.vec3(x,floor.pos.y+(if i<32 {1.7} else if i<64 {3.1} else {29.0}),z)
+        let target=if i<64 {eye.add(v.vec3(1.0,-0.1,0.2))} else {v.vec3(0.0,5.0,0.0)}
+        if i%32==0 || i%32==31 {g.cut_history()}
+        air.time=i as f64/16.0
+        if !stage_session_vulkan(&s,&r,&cover,&props,eye,target,&air) {return 4}
+        r.finish()
+        var mark:u64=0
+        loop k in 0..s.scatter.len {mark=mark^s.scatter.ptr[k].world_id}
+        if j<96 {marks[i]=mark} else if marks[i]!=mark {return 5}
+        let f=g.timeline.recent(0)
+        if f==null || r.failed_gpu {return 6}
+        fmt.println("terrain,{},{},{},{},{},{},{},{},{},{},{},{}",j,i,s.scatter.len,s.garden.rebuilt,props.len,
+            f.submitted,f.rejected,f.triangles,f.shadow_triangles,f.atlas_us,f.gpu_us,f.reserved)
+        if j<96 && i%32==15 && !save_renderer_png(&r,shots[i/32]) {return 7}
+    }
+    return if s.garden.rebuilt>49 {0} else {8}
+}
+
+fn weather_route(alloc:mem.Allocator,volume:bool) -> i64 {
+    _=fs.mkdir_all("build/terrain")
+    var r=render.Renderer {samples:1}; defer r.destroy()
+    if !r.resize(960,540) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    g.taa=true; g.indirect=true; g.split_environment=true
+    var s=sess.TerrainSession.init_with(alloc,false,EXEC_MODE); defer s.destroy()
+    s.world.build_region(-2,1,-2,1,v.vec3(-10.0,6.0,4.0),false)
+    var box=Cover.new();defer box.ids.free()
+    var props=vec.Vec.new[material.Instance](alloc); defer props.free()
+    var air=outdoors.System {}
+    var splash=particles.Pool.new(alloc,74,512); defer splash.destroy()
+    splash.floor=0.0
+    let jet=splash.add(particles.Emitter {origin:v.vec3(3.0,0.0,-80.0),velocity:v.vec3(0.0,2.5,0.0),
+        spread:1.35,colour:v.vec3(0.7,1.0,1.25),lifetime:1.15})
+    air.wake.push(v.vec3(3.0,0.0,-80.0),2.5,1.0)
+    let night=weather.Weather {elevation: -0.2,coverage:0.73,wind:v.vec3(1.0,0.0,5.0)}
+    let day=weather.Weather {elevation:0.68,azimuth: -0.5,coverage:0.57}
+    loop i in 0..54 {
+        let angle=if i<5 {0.0} else {(i-5) as f64*6.283185307179586/48.0}
+        let y=if i<5 {6.0} else {1.0+2.0*math.cos(angle)+32.0*math.max_f64(0.0,math.sin(angle))}
+        let eye=v.vec3(4.0,y,-76.0)
+        let aim=eye.add(v.vec3(math.sin(angle),-0.04-y*0.006,math.cos(angle)))
+        air.time=if i<5 {0.0} else {i as f64*0.08}
+        air.sky=weather.blend(night,day,math.min_f64(1.0,0.5+0.52*math.cos(angle)))
+        air.high=i>=32
+        if volume {g.profile.enabled=true;g.medium=outdoors.marine(&air.sky,air.high)}
+        if !stage_session_vulkan(&s,&r,&box,&props,eye,aim,&air) {return 3}
+        if i==32 {_=splash.burst(jet,300)}
+        splash.wind=air.sky.wind
+        splash.tick(0.08)
+        spray.sprites(&g.translucent,r.camera,&splash,false,1)
+        if i==32 && g.translucent.items.len==0 {return 8}
+        r.finish()
+        if r.failed_gpu || !air.effective || !g.water || !g.sky_visible {return 4}
+        if volume && (g.scene.optics[1]&64)==0 {return 14}
+        if i==4 && !save_renderer_png(&r,"build/terrain/weather.png") {return 5}
+        if i==16 && !save_renderer_png(&r,"build/terrain/altitude.png") {return 6}
+        if i==46 && !save_renderer_png(&r,"build/terrain/waves.png") {return 7}
+    }
+    // Cross several streaming boundaries at sprint speed. Use a separate
+    // exposure/history cut so the fixed shoreline replay stays deterministic.
+    g.cut_history()
+    s.free_flight=true; s.fly_pos=v.vec3(-34.0,24.0,-20.0)
+    s.player.camera.pov.yaw=1.5707963; s.player.camera.pov.pitch= -0.15
+    s.held_w=true; s.held_sprint=true
+    let initial=published(&s)
+    air.high=false
+    loop j in 0..72 {
+        loop tick in 0..4 {if !s.step(1.0/60.0,r.gpu) {return 9}}
+        let eye=s.cam_eye()
+        air.time+=4.0/60.0
+        if !stage_session_vulkan(&s,&r,&box,&props,eye,eye.add(s.forward_vec().scale(10.0)),&air) {return 10}
+        r.finish()
+        if r.failed_gpu {return 11}
+        if j==71 && !save_renderer_png(&r,"build/terrain/flight.png") {return 12}
+    }
+    if volume && !g.timeline.export_csv("build/terrain/media.csv") {return 15}
+    io.print("WEATHER_OK 54 fixed + 72 flying, published=");io.println_i64(published(&s)-initial)
+    if published(&s)<=initial {return 13}
+    return 0
+}
 
 fn run_headless(alloc: mem.Allocator) -> i64 {
     _ = fs.mkdir_all("build/terrain")
@@ -232,18 +449,17 @@ fn run_headless(alloc: mem.Allocator) -> i64 {
     var s = sess.TerrainSession.init_with(alloc, false, EXEC_MODE)
     defer s.destroy()
     s.world.build_region(-2, 1, -2, 1, v.vec3(-10.0, 6.0, 4.0), false)
-    var box_gpu: i64 = -1
-    var gpu_up = false
+    var cover=Cover.new();defer cover.ids.free()
     var props = vec.Vec.new[material.Instance](alloc); defer props.free()
 
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(-34.0, 7.4, -20.0), v.vec3(6.0, 9.5, 18.0), "build/terrain/shot_vista.png") { return 3 }
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(-6.0, 11.4, 12.0), v.vec3(12.0, 9.5, 21.0), "build/terrain/shot_arch_upper.png") { return 4 }
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(0.0, 3.8, 17.5), v.vec3(0.0, 3.2, 4.0), "build/terrain/shot_arch_lower.png") { return 5 }
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(-10.5, 5.1, 7.0), v.vec3(-15.0, 4.7, -4.0), "build/terrain/shot_tunnel.png") { return 6 }
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(-34.0, 7.4, -20.0), v.vec3(6.0, 9.5, 18.0), "build/terrain/shot_vista.png") { return 3 }
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(-6.0, 11.4, 12.0), v.vec3(12.0, 9.5, 21.0), "build/terrain/shot_arch_upper.png") { return 4 }
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(0.0, 3.8, 17.5), v.vec3(0.0, 3.2, 4.0), "build/terrain/shot_arch_lower.png") { return 5 }
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(-10.5, 5.1, 7.0), v.vec3(-15.0, 4.7, -4.0), "build/terrain/shot_tunnel.png") { return 6 }
     s.lod_overlay = true
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(-42.0, 26.0, -34.0), v.vec3(0.0, 4.0, 6.0), "build/terrain/shot_lod_seam.png") { return 7 }
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(-42.0, 26.0, -34.0), v.vec3(0.0, 4.0, 6.0), "build/terrain/shot_lod_seam.png") { return 7 }
     s.lod_overlay = false
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(2.0, 5.5, -16.0), v.vec3(10.0, 3.2, -6.0), "build/terrain/shot_shoreline.png") { return 8 }
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(2.0, 5.5, -16.0), v.vec3(10.0, 3.2, -6.0), "build/terrain/shot_shoreline.png") { return 8 }
 
     let g = r.gpu
     let slots_before = if g != null { g.meshes.len } else { 0 }
@@ -251,9 +467,11 @@ fn run_headless(alloc: mem.Allocator) -> i64 {
         kind: ts.EditKind.SubtractSphere, p0: v.vec3(-16.0, 6.2, -10.0), radius: 3.5, mat: tg.MAT_BORED_ROCK,
     }, r.gpu, 0, -1)
     if !ed.applied { return 9 }
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(-26.0, 10.5, -18.0), v.vec3(-14.0, 5.5, -8.0), "build/terrain/shot_edit.png") { return 10 }
+    s.disturb(s.world.undo_stack.ptr[s.world.undo_stack.len-1])
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(-26.0, 10.5, -18.0), v.vec3(-14.0, 5.5, -8.0), "build/terrain/shot_edit.png") { return 10 }
     if !s.world.undo(r.gpu) { return 11 }
-    if !capture_shot(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(-26.0, 10.5, -18.0), v.vec3(-14.0, 5.5, -8.0), "build/terrain/shot_undo.png") { return 12 }
+    s.disturb(s.world.redo_stack.ptr[s.world.redo_stack.len-1])
+    if !capture_shot(&s, &r, &cover, &props, v.vec3(-26.0, 10.5, -18.0), v.vec3(-14.0, 5.5, -8.0), "build/terrain/shot_undo.png") { return 12 }
     let slots_after = if g != null { g.meshes.len } else { 0 }
     if slots_after > slots_before + 4 { io.println("error: unbounded GPU slot growth during edit/undo!"); return 13 }
 
@@ -261,8 +479,8 @@ fn run_headless(alloc: mem.Allocator) -> i64 {
     s_alt.world.build_region(-2, 1, -2, 1, v.Vec3 {}, false)
     var r2 = render.Renderer {}; defer r2.destroy()
     if !r2.resize(1280, 720) || !r2.select(render.Backend.Vulkan) { return 14 }
-    var box2: i64 = -1; var up2 = false
-    if !capture_shot(&s_alt, &r2, &box2, &up2, &props, v.vec3(-36.0, 24.0, -28.0), v.vec3(8.0, 14.0, 12.0), "build/terrain/shot_inland.png") { return 15 }
+    var box2=Cover.new();defer box2.ids.free()
+    if !capture_shot(&s_alt, &r2, &box2, &props, v.vec3(-36.0, 24.0, -28.0), v.vec3(8.0, 14.0, 12.0), "build/terrain/shot_inland.png") { return 15 }
 
     io.print("TERRAIN_HEADLESS_OK shots=9 gpu_slots_before="); io.print_i64(slots_before)
     io.print(" gpu_slots_after="); io.println_i64(slots_after)
@@ -313,13 +531,13 @@ fn run_route_cmd(alloc: mem.Allocator, block_final: bool) -> i64 {
 // ===========================================================================
 
 type WinLab = {
+    air:outdoors.System=outdoors.System {enabled:false},
     alloc: mem.Allocator,
     win: run.WindowId = 0,
     renderer: render.Renderer,
     sess: sess.TerrainSession,
     props_scratch: vec.Vec[material.Instance],
-    box_gpu: i64 = -1,
-    gpu_uploaded: bool = false,
+    cover:Cover,
     dragging: bool = false,
     last_mx: i64 = 0,
     last_my: i64 = 0,
@@ -351,7 +569,7 @@ type WinLab = {
 
 fn WinLab.sync_cursor(self: *WinLab, app: *run.App) {
     if self.smoke { return }
-    let want = self.sess.mouse_captured && self.sess.focused && !self.sess.minimized
+    let want = !self.renderer.panel.active && self.sess.mouse_captured && self.sess.focused && !self.sess.minimized
     _ = app.set_raw_mouse(self.win, want)
     _ = app.set_cursor_confined(self.win, want)
     _ = app.set_cursor_visible(!want)
@@ -363,6 +581,14 @@ fn WinLab.ready(self: *WinLab, cx: *run.Context) {
         width: 1280, height: 720,
     }) catch { self.failed = true; cx.quit(); return }
     self.renderer.samples = 4
+    if self.smoke {
+        self.renderer.panel.path="build/terrain-smoke.graphics"
+        _=self.renderer.apply(settings.RenderSettings {samples:4,shadows:false,ao:false,gi:false,taa:false,profile:true})
+    }
+    if !self.perf && !self.smoke {
+        self.renderer.preferences("terrain.graphics",settings.RenderSettings {samples:4,shadows:false,ao:false,gi:false,taa:false})
+    }
+    self.renderer.panel.inspector.dpi=cx.app.scale_factor(self.win)
     self.renderer.hwnd = cx.app.native_handle(self.win)
     let sz = cx.app.window_size(self.win)
     let w = if sz.w > 0 { sz.w as i32 } else { 1280 }
@@ -372,7 +598,7 @@ fn WinLab.ready(self: *WinLab, cx: *run.Context) {
     self.renderer.canvas.native = true
     self.renderer.canvas.width = w
     self.renderer.canvas.height = h
-    if !self.renderer.resize(w, h) || !self.renderer.select(render.Backend.Vulkan) {
+    if !self.renderer.resize(w, h) || (!self.renderer.select(render.Backend.Vulkan) && !self.renderer.recover()) {
         self.failed = true
         cx.quit()
         return
@@ -388,6 +614,18 @@ fn WinLab.ready(self: *WinLab, cx: *run.Context) {
 }
 
 fn WinLab.event(self: *WinLab, cx: *run.Context, ev: run.Event) {
+    let prior=self.renderer.gpu
+    let device=if prior!=null {prior.device_key} else {0 as u64}
+    if self.renderer.graphics_input(ev) {
+        self.dragging=false
+        self.sync_cursor(cx.app)
+        let live=self.renderer.gpu
+        if live!=null && live.device_key!=device {
+            self.sess.world.forget_gpu()
+            self.cover.box= -1
+        }
+        return
+    }
     match ev.kind {
         run.EventKind.Resized(w, h) => {
             if w > 0 && h > 0 {
@@ -436,6 +674,7 @@ fn WinLab.event(self: *WinLab, cx: *run.Context, ev: run.Event) {
         }
         run.EventKind.MouseUp(_btn, _x, _y) => { self.dragging = false }
         run.EventKind.KeyDown(key, _s, rep) => {
+            if key as i64==118 && !rep {self.air.enabled=!self.air.enabled; return}
             self.sess.on_key(key as i64, true, rep, self.renderer.gpu)
             self.sync_cursor(cx.app)
             if self.sess.quit_requested {
@@ -460,6 +699,14 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
 
     if self.smoke {
         let f = self.smoke_frame
+        if f==3 || f==6 {
+            self.event(cx,run.Event {window:self.win,mods:0,kind:run.EventKind.KeyDown(run.F8,0,false)})
+        }
+        if f==8 || f==9 || f==10 || f==11 || f==12 {
+            self.event(cx,run.Event {window:self.win,mods:0,kind:run.EventKind.KeyDown(run.F9,0,false)})
+        }
+        if f==7 && (!self.renderer.panel.content.ready || self.renderer.panel.active) { self.failed=true; cx.quit(); return }
+
         // Drive REAL input events through the exact same WinLab.event path!
         if f == 0 {
             self.event(cx, run.Event { window: self.win, mods: 0, kind: run.EventKind.KeyDown(sess.KEY_W as run.Key, 0, false) })
@@ -489,7 +736,7 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
             if self.sess.viewport_w == 960 && self.sess.viewport_h == 540 { self.smoke_resized = true }
         } else if f >= 30 {
             self.smoke_ok = self.smoke_moved && self.smoke_jumped && self.smoke_edited &&
-                            self.smoke_undone && self.smoke_focus_cleared && self.smoke_resized && !self.renderer.failed_gpu
+                            self.smoke_undone && self.smoke_focus_cleared && self.smoke_resized && !self.renderer.failed_gpu && self.renderer.export_csv("build/terrain-smoke.csv")
             cx.app.close_window(self.win)
             return
         }
@@ -508,10 +755,10 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
             self.sess.player.camera.pov.pitch = -0.15
             self.sess.held_w = true
             self.sess.held_sprint = true
-            self.perf_builds0 = self.sess.streamer.total_builds
+            self.perf_builds0 = published(&self.sess)
         }
         if pf >= 820 {
-            self.perf_fly_builds = self.sess.streamer.total_builds - self.perf_builds0
+            self.perf_fly_builds = published(&self.sess) - self.perf_builds0
             cx.app.close_window(self.win)
             return
         }
@@ -524,6 +771,7 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
         self.perf_frame += 1
     }
     let step_dt = if self.smoke { 1.0 / 30.0 } else if self.perf { 1.0 / 60.0 } else { cx.dt }
+    let previous_chunks=if self.perf {published(&self.sess)} else {0}
     if !self.sess.step(step_dt, self.renderer.gpu) {
         self.failed = true
         cx.quit()
@@ -531,7 +779,11 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
     }
     if self.perf && pf >= 220 {
         self.perf_fly_step.push((time.now_ns() - t_frame0) / 1000)
-        if self.sess.streamer.last_step_builds > 0 {
+        if js.async_of(self.sess.exec_ctx)!=null {
+            if published(&self.sess)>previous_chunks {
+                self.perf_fly_build_us.push((time.now_ns()-t_frame0)/1000)
+            }
+        } else if self.sess.streamer.last_step_builds > 0 {
             self.perf_fly_build_us.push(self.sess.streamer.last_build_us)
             self.perf_fly_upload_us.push(self.sess.streamer.last_upload_us)
         }
@@ -549,7 +801,8 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
     self.renderer.canvas.height = self.renderer.client_height
     self.renderer.canvas.count = 0
     self.renderer.canvas.background = 0
-    if !stage_session_vulkan(&self.sess, &self.renderer, &self.box_gpu, &self.gpu_uploaded, &self.props_scratch, self.sess.cam_eye(), self.sess.cam_target()) {
+    if self.air.enabled { self.air.time+=step_dt }
+    if !stage_session_vulkan(&self.sess, &self.renderer, &self.cover, &self.props_scratch, self.sess.cam_eye(), self.sess.cam_target(), &self.air) {
         self.failed = true
         cx.quit()
         return
@@ -557,6 +810,10 @@ fn WinLab.frame(self: *WinLab, cx: *run.Context) {
     self.renderer.finish()
     let present_status = self.renderer.present()
     if present_status < 0 || self.renderer.failed_gpu {
+        if self.renderer.recover() {
+            self.sess.world.forget_gpu(); self.cover.box= -1
+            return
+        }
         self.failed = true
         cx.quit()
     }
@@ -584,7 +841,7 @@ fn print_us_ms(label: str, us: i64) {
 }
 
 fn perf_view(
-    s: *sess.TerrainSession, r: *render.Renderer, box_gpu: *i64, gpu_up: *bool,
+    s: *sess.TerrainSession, r: *render.Renderer, cover:*Cover,
     props: *vec.Vec[material.Instance], name: str, eye: v.Vec3, tgt: v.Vec3, has_ts: bool,
 ) -> bool {
     let g = r.gpu
@@ -596,7 +853,7 @@ fn perf_view(
     var instances: i64 = 0
     loop f in 0..70 {
         let t0 = time.now_ns()
-        if !stage_session_vulkan(s, r, box_gpu, gpu_up, props, eye, tgt) { return false }
+        if !stage_session_vulkan(s, r, cover, props, eye, tgt, null) { return false }
         let t1 = time.now_ns()
         draws = g.draws.len
         instances = g.instances.len
@@ -660,22 +917,21 @@ fn run_perf(alloc: mem.Allocator) -> i64 {
     print_us_ms(" startup=", init_us)
     io.println("")
 
-    var box_gpu: i64 = -1
-    var gpu_up = false
+    var cover=Cover.new();defer cover.ids.free()
     var props = vec.Vec.new[material.Instance](alloc); defer props.free()
     let t_up0 = time.now_ns()
-    if !stage_session_vulkan(&s, &r, &box_gpu, &gpu_up, &props, v.vec3(-34.0, 7.4, -20.0), v.vec3(6.0, 9.5, 18.0)) { return 3 }
+    if !stage_session_vulkan(&s, &r, &cover, &props, v.vec3(-34.0, 7.4, -20.0), v.vec3(6.0, 9.5, 18.0), null) { return 3 }
     r.finish()
     let up_us = (time.now_ns() - t_up0) / 1000
     print_us_ms("PERF_UPLOAD first_frame_incl_upload=", up_us)
     io.print(" gpu_mesh_slots="); io.println_i64(g0.meshes.len)
 
     // 2. Static views (1280x720, headless: wall time includes the readback copy)
-    if !perf_view(&s, &r, &box_gpu, &gpu_up, &props, "vista", v.vec3(-34.0, 7.4, -20.0), v.vec3(6.0, 9.5, 18.0), has_ts) { return 4 }
-    if !perf_view(&s, &r, &box_gpu, &gpu_up, &props, "arch", v.vec3(-6.0, 11.4, 12.0), v.vec3(12.0, 9.5, 21.0), has_ts) { return 4 }
-    if !perf_view(&s, &r, &box_gpu, &gpu_up, &props, "tunnel", v.vec3(-10.5, 5.1, 7.0), v.vec3(-15.0, 4.7, -4.0), has_ts) { return 4 }
-    if !perf_view(&s, &r, &box_gpu, &gpu_up, &props, "overview", v.vec3(-42.0, 26.0, -34.0), v.vec3(0.0, 4.0, 6.0), has_ts) { return 4 }
-    if !perf_view(&s, &r, &box_gpu, &gpu_up, &props, "horizon", v.vec3(-34.0, 60.0, -20.0), v.vec3(120.0, 0.0, 60.0), has_ts) { return 4 }
+    if !perf_view(&s, &r, &cover, &props, "vista", v.vec3(-34.0, 7.4, -20.0), v.vec3(6.0, 9.5, 18.0), has_ts) { return 4 }
+    if !perf_view(&s, &r, &cover, &props, "arch", v.vec3(-6.0, 11.4, 12.0), v.vec3(12.0, 9.5, 21.0), has_ts) { return 4 }
+    if !perf_view(&s, &r, &cover, &props, "tunnel", v.vec3(-10.5, 5.1, 7.0), v.vec3(-15.0, 4.7, -4.0), has_ts) { return 4 }
+    if !perf_view(&s, &r, &cover, &props, "overview", v.vec3(-42.0, 26.0, -34.0), v.vec3(0.0, 4.0, 6.0), has_ts) { return 4 }
+    if !perf_view(&s, &r, &cover, &props, "horizon", v.vec3(-34.0, 60.0, -20.0), v.vec3(120.0, 0.0, 60.0), has_ts) { return 4 }
 
     // 3. Streaming flight: free-flight sprint (28 m/s) east for 10 s at 60 Hz through new chunks
     s.free_flight = true
@@ -686,7 +942,7 @@ fn run_perf(alloc: mem.Allocator) -> i64 {
     s.held_sprint = true
     var step_us = vec.Vec.new[i64](alloc); defer step_us.free()
     var frame_us = vec.Vec.new[i64](alloc); defer frame_us.free()
-    let builds0 = s.streamer.total_builds
+    let builds0 = published(&s)
     var over_16: i64 = 0
     var worst_step: i64 = 0
     loop _ in 0..600 {
@@ -694,7 +950,7 @@ fn run_perf(alloc: mem.Allocator) -> i64 {
         if !s.step(1.0 / 60.0, r.gpu) { return 5 }
         let t1 = time.now_ns()
         let eye = s.cam_eye()
-        if !stage_session_vulkan(&s, &r, &box_gpu, &gpu_up, &props, eye, eye.add(s.forward_vec().scale(10.0))) { return 5 }
+        if !stage_session_vulkan(&s, &r, &cover, &props, eye, eye.add(s.forward_vec().scale(10.0)), null) { return 5 }
         r.finish()
         let t2 = time.now_ns()
         if r.failed_gpu { return 5 }
@@ -704,7 +960,7 @@ fn run_perf(alloc: mem.Allocator) -> i64 {
         frame_us.push((t2 - t0) / 1000)
         if (t2 - t0) / 1000 > 16667 { over_16 += 1 }
     }
-    io.print("PERF_FLIGHT frames=600 distance_m=280 chunk_builds="); io.print_i64(s.streamer.total_builds - builds0)
+    io.print("PERF_FLIGHT frames=600 distance_m=280 chunk_builds="); io.print_i64(published(&s) - builds0)
     print_us_ms(" step_med=", pct(&step_us, 50))
     print_us_ms(" step_p99=", pct(&step_us, 99))
     print_us_ms(" step_max=", worst_step)
@@ -712,22 +968,24 @@ fn run_perf(alloc: mem.Allocator) -> i64 {
     print_us_ms(" frame_p99=", pct(&frame_us, 99))
     io.print(" frames_over_16.7ms="); io.print_i64(over_16)
     io.print(" gpu_mesh_slots="); io.println_i64(g0.meshes.len)
+    if published(&s)<=builds0 { return 7 }
     var sum_gpu_path: i64 = 0
     loop i in 0..step_us.len { sum_gpu_path += step_us.ptr[i] }
-    let builds_gpu_path = s.streamer.total_builds - builds0
+    let builds_gpu_path = published(&s) - builds0
 
     // 4. Same streaming with uploads disabled (fly back west): isolates CPU build cost per chunk
     s.player.camera.pov.yaw = -1.5707963
-    let builds1 = s.streamer.total_builds
+    let builds1 = published(&s)
     var sum_cpu_only: i64 = 0
     loop _ in 0..600 {
         let t0 = time.now_ns()
         if !s.step(1.0 / 60.0, null) { return 6 }
         sum_cpu_only += (time.now_ns() - t0) / 1000
     }
-    let builds_cpu_only = s.streamer.total_builds - builds1
-    io.print("PERF_STREAM with_upload_us_per_build="); io.print_i64(if builds_gpu_path > 0 { sum_gpu_path / builds_gpu_path } else { 0 as i64 })
-    io.print(" cpu_only_us_per_build="); io.print_i64(if builds_cpu_only > 0 { sum_cpu_only / builds_cpu_only } else { 0 as i64 })
+    let builds_cpu_only = published(&s) - builds1
+    // Amortized owner-thread cost includes steps that did not publish.
+    io.print("PERF_STREAM with_upload_us_per_chunk="); io.print_i64(if builds_gpu_path > 0 { sum_gpu_path / builds_gpu_path } else { 0 as i64 })
+    io.print(" cpu_only_us_per_chunk="); io.print_i64(if builds_cpu_only > 0 { sum_cpu_only / builds_cpu_only } else { 0 as i64 })
     io.print(" builds_with_upload="); io.print_i64(builds_gpu_path)
     io.print(" builds_cpu_only="); io.println_i64(builds_cpu_only)
     return 0
@@ -743,6 +1001,11 @@ up fn main() -> i64 {
     var mode_perf = false
     var mode_perf_window = false
     loop i in 1..args.len {
+        if str_eq(args.ptr[i],"--forest") {return cover_route(alloc,true,true)}
+        if str_eq(args.ptr[i],"--forest-no-sun") {return cover_route(alloc,false,true)}
+        if str_eq(args.ptr[i],"--forest-no-ao") {return cover_route(alloc,true,false)}
+        if str_eq(args.ptr[i],"--media") {return weather_route(alloc,true)}
+        if str_eq(args.ptr[i],"--weather") {return weather_route(alloc,false)}
         if str_eq(args.ptr[i], "--perf-window") { mode_perf_window = true }
         if str_eq(args.ptr[i], "--perf") { mode_perf = true }
         if str_eq(args.ptr[i], "--headless") { mode_headless = true }
@@ -763,7 +1026,7 @@ up fn main() -> i64 {
 
     var app = run.App.new(alloc) catch { return 1 }
     defer app.free()
-    var lab = WinLab {
+    var lab = WinLab {cover:Cover.new(),
         alloc: alloc,
         renderer: render.Renderer {},
         sess: sess.TerrainSession.init_with(alloc, false, EXEC_MODE),
@@ -779,7 +1042,7 @@ up fn main() -> i64 {
         perf_fly_upload_us: vec.Vec.new[i64](alloc),
     }
     defer {
-        lab.renderer.destroy(); lab.sess.destroy(); lab.props_scratch.free()
+        lab.renderer.destroy(); lab.sess.destroy(); lab.props_scratch.free(); lab.cover.ids.free()
         lab.perf_static_frame.free(); lab.perf_static_gpu.free()
         lab.perf_fly_frame.free(); lab.perf_fly_step.free(); lab.perf_fly_gpu.free()
         lab.perf_fly_build_us.free(); lab.perf_fly_upload_us.free()
@@ -810,10 +1073,15 @@ up fn main() -> i64 {
         loop i in 0..lab.perf_fly_frame.len { if lab.perf_fly_frame.ptr[i] > 16667 { over += 1 } }
         io.print("PERF_WINDOW_FLIGHT frames_over_16.7ms="); io.println_i64(over)
         io.print("PERF_WINDOW_STREAM streaming_frames="); io.print_i64(lab.perf_fly_build_us.len)
+        if js.async_of(lab.sess.exec_ctx)!=null {
+            print_us_ms(" publish_step_med=", pct(&lab.perf_fly_build_us, 50))
+            print_us_ms(" publish_step_max=", pct(&lab.perf_fly_build_us, 100))
+        } else {
         print_us_ms(" build_med=", pct(&lab.perf_fly_build_us, 50))
         print_us_ms(" build_max=", pct(&lab.perf_fly_build_us, 100))
         print_us_ms(" upload_med=", pct(&lab.perf_fly_upload_us, 50))
         print_us_ms(" upload_max=", pct(&lab.perf_fly_upload_us, 100))
+        }
         io.println("")
     }
     if mode_smoke {

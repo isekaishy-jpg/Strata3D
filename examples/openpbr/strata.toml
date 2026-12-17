@@ -1,0 +1,8 @@
+[package]
+name = "OpenPbrStudy"
+version = "0.1.0"
+entry = "src/openpbr_study.str"
+kind = "gui"
+
+[dev-dependencies]
+strata3d = "../../engine"

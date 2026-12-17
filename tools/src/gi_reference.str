@@ -1,0 +1,46 @@
+//! E / pi reference sampled at points and across a vertical sensor plane.
+use gi_scene as fixture
+use kit.strata3d.assets.transport as tr
+use kit.strata3d.core.irradiance as ir
+use kit.math.linalg as v
+use std.fmt
+use std.math as m
+use std.time
+
+up fn main() -> i64 {
+    var scene=tr.Scene.new();defer scene.destroy()
+    fmt.println("kind,point,samples,x,y,z,red,green,blue,sh_error,six_error,sdf_error,build_ns,bvh_ns,sdf_ns")
+    var sh=0.0;var cube=0.0
+    loop kind in 0..6 {
+        let door=fixture.make(&scene,kind)
+        loop j in 0..15 {
+            let t0=time.now_ns()
+            if kind==fixture.MOVING {
+                scene.boxes.ptr[door].center.z=j as f64*0.14
+                scene.build()
+            }
+            let t1=time.now_ns()
+            let p=fixture.sensor(j)
+            let n=v.vec3(1.0,0.15,(j%5-2) as f64*0.4).normalize()
+            let ref=scene.reference(p,n,65536)
+            let a=time.now_ns()
+            var f=scene.integrate(p,16,false)
+            let b=time.now_ns()
+            var other=scene.integrate(p,16,true)
+            let c=time.now_ns()
+            var probe=f.resolve(p,0,0.0)
+            var field=other.resolve(p,0,0.0)
+            let sample=probe.sample(n)
+            let delta=sample.sub(ref).length()
+            let six=f.six(n).sub(ref).length()
+            let sdf=field.sample(n).sub(sample).length()
+            sh+=delta*delta;cube+=six*six
+            fmt.println("{},{},65536,{},{},{},{},{},{},{},{},{},{},{},{}",kind,j,p.x,p.y,p.z,ref.x,ref.y,ref.z,delta,six,sdf,t1-t0,b-a,c-b)
+            if kind==fixture.SEALED && (ref.length()>0.000001 || sample.length()>0.000001) {return 1}
+            if kind==fixture.SKY && (delta>0.00001 || ref.sub(scene.sky).length()>0.00001) {return 2}
+            if (kind==fixture.WALL || kind==fixture.OPEN) && j==7 && ref.x<0.1 {return 3}
+        }
+    }
+    if sh>=cube {return 4}
+    return 0
+}

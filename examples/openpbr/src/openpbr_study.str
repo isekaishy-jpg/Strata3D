@@ -1,0 +1,2456 @@
+//! OpenPBR material study and live renderer parity tests.
+//!
+//! Modes (CLI arg):
+//!   (none) / --lab     Interactive Win32 + Vulkan studio window
+//!   --smoke            Automated end-to-end paint, undo/redo, save/reopen, terrain seam+LOD, negative controls
+//!   --compare          Matched CPU Reference vs CPU Approx vs Live Vulkan Forward+ parity + diff PNG
+//!   --gallery          Full matched gallery (curved panel before/after, terrain seam/LOD/grazing, glass CPU)
+//!   --diffuse          Rigs with a settled raster irradiance field
+//!   --rigs             HDR interior and coastal glass with sliced local probes and a mirrored view
+//!   --bench            GPU + CPU timing comparison (baseline vs painted panel vs 4-layer terrain)
+
+use std.mem
+use std.math as m
+use std.fs
+use std.fmt
+use std.str as sstr
+use std.time
+use std.env
+use kit.math.linalg as v
+use kit.window.run
+use kit.media.png
+use kit.openpbr.color as opcol
+use kit.openpbr.surface as opsurf
+use kit.openpbr.bsdf as opbsdf
+use kit.openpbr.paint as oppnt
+use kit.openpbr.io as opio
+use kit.openpbr.render as oprend
+use kit.strata3d.gpu.vulkan
+use kit.strata3d.render.settings
+use kit.strata3d.render.render
+use kit.strata3d.render.host
+use kit.strata3d.core.controls
+use kit.strata3d.core.geometry
+use kit.strata3d.core.material
+use kit.strata3d.core.texture
+use kit.strata3d.gpu.display
+use kit.strata3d.gpu.sampling
+use kit.strata3d.materials.openpbr_adapter as adapter
+use hud
+use workshop
+use specimens
+use kit.jobs.pool as jobs
+use kit.strata3d.mesh.meshopt
+use kit.strata3d.mesh.masks
+use kit.strata3d.render.features
+use kit.strata3d.render.outdoors
+use kit.strata3d.core.transparent as alpha
+use kit.strata3d.render.diffuse
+use kit.strata3d.assets.volume as field
+use kit.strata3d.assets.transport as transport
+use kit.strata3d.render.capture
+
+fn save_framebuffer_png(r: *render.Renderer, w: i64, h: i64, path: str) -> bool {
+    if r.failed_gpu || r.color.pixels.width as i64!=w || r.color.pixels.height as i64!=h { return false }
+    let count = w * h
+    var arena = mem.Arena.pages(16777216)
+    defer arena.destroy()
+    let rgb = mem.alloc_array[u8](&arena, count * 3)
+    let pixels = r.color.pixels.data_of()
+    loop i in 0..count {
+        rgb[3 * i]     = (pixels[i] >> 16) as u8
+        rgb[3 * i + 1] = (pixels[i] >> 8) as u8
+        rgb[3 * i + 2] = pixels[i] as u8
+    }
+    let bytes = png.encode_rgb(w, h, rgb[0..(count * 3)], &arena) catch { return false }
+    let written = fs.write_file(path, bytes) catch { return false }
+    return written == bytes.len
+}
+
+fn panel_layers() -> [4]opsurf.Surface {
+    var l0 = oprend.preset_surface(2) // Clear-coated Racing Crimson Paint
+    var l1 = oprend.preset_surface(1) // Brushed Aluminium (revealed by wear brush!)
+    var l2 = opsurf.Surface.default() // Primer Grey
+    let _ = l2.set_color(opsurf.P_BASE_COLOR, opcol.rgb(0.32, 0.34, 0.36))
+    let _ = l2.set_float(opsurf.P_SPECULAR_ROUGHNESS, 0.62)
+    var l3 = oprend.preset_surface(3) // Oxidized Heat-Tinted Seam
+    return [l0, l1, l2, l3]
+}
+
+fn terrain_layers() -> [4]opsurf.Surface {
+    var l0 = oprend.preset_surface(5) // Wet Coastal Rock
+    var l1 = opsurf.Surface.default() // Dry Coastal Stone
+    let _ = l1.set_color(opsurf.P_BASE_COLOR, opcol.rgb(0.42, 0.40, 0.37))
+    let _ = l1.set_float(opsurf.P_BASE_DIFFUSE_ROUGHNESS, 0.85)
+    let _ = l1.set_float(opsurf.P_SPECULAR_ROUGHNESS, 0.82)
+    var l2 = opsurf.Surface.default() // Coastal Grass
+    let _ = l2.set_color(opsurf.P_BASE_COLOR, opcol.rgb(0.18, 0.31, 0.13))
+    let _ = l2.set_float(opsurf.P_BASE_DIFFUSE_ROUGHNESS, 0.90)
+    let _ = l2.set_float(opsurf.P_SPECULAR_ROUGHNESS, 0.78)
+    var l3 = opsurf.Surface.default() // Exposed Coastal Soil
+    let _ = l3.set_color(opsurf.P_BASE_COLOR, opcol.rgb(0.24, 0.17, 0.12))
+    let _ = l3.set_float(opsurf.P_BASE_DIFFUSE_ROUGHNESS, 0.95)
+    let _ = l3.set_float(opsurf.P_SPECULAR_ROUGHNESS, 0.88)
+    return [l0, l1, l2, l3]
+}
+
+fn extract_pos(mesh: *geometry.Mesh, alloc: mem.Allocator) -> *v.Vec3 {
+    let n = mesh.vertices.len
+    let pp = mem.alloc_array[v.Vec3](alloc, n)
+    loop i in 0..n {
+        let vx = mesh.vertices.ptr[i]
+        pp[i] = v.vec3(vx.position[0] as f64, vx.position[1] as f64, vx.position[2] as f64)
+    }
+    return pp
+}
+
+fn extract_nrm(mesh: *geometry.Mesh, alloc: mem.Allocator) -> *v.Vec3 {
+    let n = mesh.vertices.len
+    let nn = mem.alloc_array[v.Vec3](alloc, n)
+    loop i in 0..n {
+        let vx = mesh.vertices.ptr[i]
+        nn[i] = v.vec3(vx.normal[0] as f64, vx.normal[1] as f64, vx.normal[2] as f64)
+    }
+    return nn
+}
+
+// -----------------------------------------------------------------------------
+// Interactive Studio State (`host.play` compatible!)
+
+up type OpenPbrStudy = {
+    win: controls.Window = controls.Window {},
+    specimen: i64 = 0,       // 0 = Curved Racing Panel, 1 = Coastal Terrain Patch, 2 = Material Ball
+    preset_idx: i64 = 2,
+    yaw: f64 = 0.25,
+    pitch: f64 = 0.22,
+    light_angle: f64 = -0.55,
+    grazing: bool = false,
+    glossy_coat: bool = true,
+    low_lod: bool = false,
+    checking: bool = false,
+    temporal: bool = false,
+    indirect: bool = false,
+    sectors: bool = false,
+    show_hud: bool = true,
+    paused: bool = true,
+    ev: i64 = 0,
+    dirty_maps: bool = true,
+    // CPU meshes & paint layers
+    initialized: bool = false,
+    skin:workshop.Workshop, shore:workshop.Workshop,
+    panel_mesh: geometry.Mesh,
+    terrain_hi: geometry.Mesh,
+    terrain_lo: geometry.Mesh,
+    panel_paint: oppnt.PaintLayer,
+    terrain_paint_hi: oppnt.PaintLayer,
+    terrain_paint_lo: oppnt.PaintLayer,
+    // GPU handles
+    trial:str="study",
+    grid_items:?*material.Instance=null, grid_count:i64=0,
+    benchmark:bool=false,
+    prepare_us: i64 = 0,
+    gpu_panel: i64 = -1,
+    gpu_terrain_hi: i64 = -1,
+    gpu_terrain_lo: i64 = -1,
+    gpu_sphere: i64 = -1,
+    gpu_maps: u32 = 0, flipped:bool=false,
+}
+
+up fn OpenPbrStudy.init() -> OpenPbrStudy {
+    var pm = specimens.build_aircraft_panel(28, 20)
+    var th = specimens.build_coastal_terrain_patch(20)
+    var tl = specimens.build_coastal_terrain_patch(10)
+    var pp = oppnt.PaintLayer.init(&mem.heap, 2001, 1, pm.vertices.len)
+    var tph = oppnt.PaintLayer.init(&mem.heap, 3001, 1, th.vertices.len)
+    var tpl = oppnt.PaintLayer.init(&mem.heap, 3001, 2, tl.vertices.len)
+    return OpenPbrStudy {
+        initialized: true,
+        skin:workshop.create(&pm,false),shore:workshop.create(&th,true),
+        panel_mesh: pm,
+        terrain_hi: th,
+        terrain_lo: tl,
+        panel_paint: pp,
+        terrain_paint_hi: tph,
+        terrain_paint_lo: tpl,
+    }
+}
+
+up fn OpenPbrStudy.destroy(self: *OpenPbrStudy) {
+    if !self.initialized { return }
+    self.skin.destroy(); self.shore.destroy()
+    self.panel_mesh.destroy()
+    self.terrain_hi.destroy()
+    self.terrain_lo.destroy()
+    self.panel_paint.free()
+    self.terrain_paint_hi.free()
+    self.terrain_paint_lo.free()
+    self.initialized = false
+}
+
+up fn OpenPbrStudy.apply_wear_stroke(self: *OpenPbrStudy, layer: i64, hit_x: f64, hit_y: f64, radius: f64) -> i64 {
+    let mesh = if self.specimen == 1 { &self.terrain_hi } else { &self.panel_mesh }
+    let pl = if self.specimen == 1 { &self.terrain_paint_hi } else { &self.panel_paint }
+    let pp = extract_pos(mesh, &mem.heap)
+    let nn = extract_nrm(mesh, &mem.heap)
+    defer mem.free_array[v.Vec3](&mem.heap, pp, mesh.vertices.len)
+    defer mem.free_array[v.Vec3](&mem.heap, nn, mesh.vertices.len)
+
+    // Pick closest vertex to (hit_x, hit_y)
+    var best: i64 = 0
+    var best_d2: f64 = 1.0e18
+    loop i in 0..mesh.vertices.len {
+        let dx = pp[i].x - hit_x
+        let dy = if self.specimen == 1 { pp[i].z - hit_y } else { pp[i].y - hit_y }
+        let d2 = dx * dx + dy * dy
+        if d2 < best_d2 { best_d2 = d2; best = i }
+    }
+    let br = oppnt.BrushParams { mode: oppnt.BrushMode.Replace, layer: layer, radius: radius, strength: 0.92, falloff: 0.65, connected_only: true, reject_backface: true }
+    let aff = pl.apply_stroke(pp, nn, mesh.vertices.len, mesh.indices.ptr, mesh.indices.len, pp[best], nn[best], best, br)
+    self.dirty_maps = true
+    return aff
+}
+
+up fn OpenPbrStudy.reproject_terrain_lod(self: *OpenPbrStudy) -> i64 {
+    let sp = extract_pos(&self.terrain_hi, &mem.heap)
+    let sn = extract_nrm(&self.terrain_hi, &mem.heap)
+    let dp = extract_pos(&self.terrain_lo, &mem.heap)
+    let dn = extract_nrm(&self.terrain_lo, &mem.heap)
+    defer mem.free_array[v.Vec3](&mem.heap, sp, self.terrain_hi.vertices.len)
+    defer mem.free_array[v.Vec3](&mem.heap, sn, self.terrain_hi.vertices.len)
+    defer mem.free_array[v.Vec3](&mem.heap, dp, self.terrain_lo.vertices.len)
+    defer mem.free_array[v.Vec3](&mem.heap, dn, self.terrain_lo.vertices.len)
+    var matched: i64 = 0
+    let next_lo = self.terrain_paint_hi.reproject(sp, sn, 3001, 2, dp, dn, self.terrain_lo.vertices.len, 0.12, 0.5, &matched)
+    self.terrain_paint_lo.free()
+    self.terrain_paint_lo = next_lo
+    self.dirty_maps = true
+    return matched
+}
+
+up fn OpenPbrStudy.window(self: *OpenPbrStudy) -> *controls.Window { return &self.win }
+up fn OpenPbrStudy.running(self: *OpenPbrStudy) -> bool {
+    return !self.paused || (self.specimen==4 && self.skin.ticket!=null) || (self.specimen==5 && self.shore.ticket!=null)
+}
+
+up fn OpenPbrStudy.event(self: *OpenPbrStudy, ev: run.Event, renderer: *render.Renderer) -> bool {
+    if self.specimen==4 && self.skin.input(ev,renderer,&self.panel_mesh,self.checking) { return true }
+    if self.specimen==5 && self.shore.input(ev,renderer,&self.terrain_hi,self.checking) { return true }
+    match ev.kind {
+        run.EventKind.KeyDown(key, scan, repeat) => {
+            if repeat { return false }
+            if renderer.configured && (key==run.T || key==run.A || key==run.B) {
+                var prefs=renderer.requested
+                if key==run.T { prefs.taa=!prefs.taa }
+                if key==run.A { prefs.ao=!(prefs.ao || prefs.gi); prefs.gi=prefs.ao }
+                if key==run.B { prefs.sectors=!prefs.sectors }
+                self.temporal=prefs.taa; self.indirect=prefs.ao || prefs.gi; self.sectors=prefs.sectors
+                return renderer.apply(prefs)
+            }
+            if key == run.T { self.temporal = !self.temporal; return true }
+            if key == run.A { self.indirect = !self.indirect; return true }
+            if key == run.B { self.sectors = !self.sectors; return true }
+            let paint_path = if self.checking { "build/openpbr/test_window.opbr_paint" } else { "build/openpbr/study_saved.opbr_paint" }
+            let doc_path = if self.checking { "build/openpbr/test_window.opbr" } else { "build/openpbr/study_saved.opbr" }
+            if key == run.SPACE { self.paused = !self.paused; return true }
+            if key == run.TAB { self.specimen = (self.specimen + 1) % 6; self.dirty_maps = true; return true }
+            if key == run.G { self.grazing = !self.grazing; return true }
+            if key == run.F { self.glossy_coat = !self.glossy_coat; self.dirty_maps = true; return true }
+            if key == run.H { self.show_hud = !self.show_hud; return true }
+            if key == run.Q { self.preset_idx = (self.preset_idx + oprend.PRESET_COUNT - 1) % oprend.PRESET_COUNT; if self.preset_idx==8 { self.preset_idx=5 }; return true }
+            if key == run.E { self.preset_idx = (self.preset_idx + 1) % oprend.PRESET_COUNT; if self.preset_idx==6 { self.preset_idx=9 }; return true }
+            if key == run.S {
+                fs.mkdir_all("build/openpbr") catch {}
+                let pl = if self.specimen == 1 { &self.terrain_paint_hi } else { &self.panel_paint }
+                let ptxt = pl.to_text(&mem.heap)
+                defer mem.heap.free(ptxt.ptr, ptxt.len as u64, 1)
+                let _ = fs.write_file(paint_path, ptxt) catch { 0 }
+                var doc = opio.MaterialDoc { name: oprend.preset_name(self.preset_idx), id: if self.glossy_coat { "lab_saved" } else { "lab_matte" }, surface: oprend.preset_surface(self.preset_idx) }
+                if self.specimen==0 && !self.glossy_coat { doc.surface.coat_weight=0.0 }
+                let dtxt = opio.save_opbr(&mem.heap, &doc)
+                defer mem.heap.free(dtxt.ptr, dtxt.len as u64, 1)
+                let _ = fs.write_file(doc_path, dtxt) catch { 0 }
+                return true
+            }
+            if key == run.L {
+                var arena = mem.Arena.pages(1048576)
+                defer arena.destroy()
+                let d_raw = fs.read_file(doc_path, &arena) catch { "" }
+                if d_raw.len > 0 {
+                    let loaded_doc = opio.load_opbr(d_raw) catch { opio.MaterialDoc {} }
+                    self.glossy_coat = !sstr.eq(loaded_doc.id,"lab_matte")
+                    loop pi in 0..oprend.PRESET_COUNT {
+                        if pi>=6 && pi<=8 { continue }
+                        if sstr.eq(oprend.preset_name(pi), loaded_doc.name) { self.preset_idx = pi }
+                    }
+                }
+                let raw = fs.read_file(paint_path, &arena) catch { return true }
+                let loaded = oppnt.PaintLayer.from_text(&mem.heap, raw)
+                if loaded != null {
+                    let pl = loaded
+                    if self.specimen == 1 && pl.matches_mesh(3001, 1, self.terrain_hi.vertices.len) {
+                        self.terrain_paint_hi.free(); self.terrain_paint_hi = pl; self.dirty_maps = true
+                    } else if self.specimen == 0 && pl.matches_mesh(2001, 1, self.panel_mesh.vertices.len) {
+                        self.panel_paint.free(); self.panel_paint = pl; self.dirty_maps = true
+                    } else {
+                        var tmp = pl; tmp.free()
+                    }
+                }
+                return true
+            }
+            if key == run.O { self.low_lod = !self.low_lod; if self.low_lod { let _ = self.reproject_terrain_lod() }; self.dirty_maps = true; return true }
+            if key == run.P {
+                if self.specimen == 1 {
+                    let _ = self.apply_wear_stroke(1, -0.05, 0.0, 0.55)
+                    let _ = self.apply_wear_stroke(2,  0.10, 0.35, 0.55)
+                    let _ = self.apply_wear_stroke(3,  0.00, -0.40, 0.50)
+                } else {
+                    let _ = self.apply_wear_stroke(1, -0.18, 0.08, 0.42)
+                }
+                return true
+            }
+            if key == run.Z {
+                let ok_u = if self.specimen == 1 { self.terrain_paint_hi.undo() } else { self.panel_paint.undo() }
+                if ok_u { self.dirty_maps = true }
+                return true
+            }
+            if key == run.Y {
+                let ok_r = if self.specimen == 1 { self.terrain_paint_hi.redo() } else { self.panel_paint.redo() }
+                if ok_r { self.dirty_maps = true }
+                return true
+            }
+            if key == run.R { self.yaw = 0.25; self.pitch = 0.22; self.grazing = false; self.ev = 0; return true }
+        }
+        _ => {}
+    }
+    return false
+}
+
+up fn OpenPbrStudy.update(self: *OpenPbrStudy, app: *run.App) {
+    if !self.paused { self.yaw += 0.005 }
+}
+
+// Fixed workload shared by interactive inspection and the swapchain benchmark.
+// Two rows of identical roughness steps isolate the effect of metalness.
+fn OpenPbrStudy.sweep(self: *OpenPbrStudy,r: *render.Renderer) {
+    let g=r.gpu
+    if g==null { return }
+    let eye=v.vec3(0.6*m.sin(self.yaw),1.25,4.5)
+    r.begin(render.look_at(eye,v.vec3(0.0,0.1,0.0),1.3),0x151b26)
+    g.scene.clear()
+    g.scene.ambient=0.45
+    g.scene.directional(v.vec3(-0.6,if self.grazing {0.12} else {0.85},0.55).normalize(),v.vec3(2.5,2.34,2.22))
+    g.scene.point(v.vec3(1.7*m.cos(self.yaw*2.0),0.5,1.1),4.0,v.vec3(1.4,2.3,4.7))
+    g.scene.point(v.vec3(-1.6,0.9,-0.6),4.0,v.vec3(4.5,1.7,0.55))
+    g.curve=display.FILMIC
+    if !r.configured || self.benchmark {
+        g.indirect=self.indirect
+        g.bitmask_ao=self.sectors
+        g.shadows=true
+        g.taa=self.temporal
+    }
+    g.shadow_radius=3.4
+    let test=self.trial
+    let flat=sstr.starts_with(test,"flat")
+    let simple=sstr.starts_with(test,"simple") || sstr.starts_with(test,"dense")
+    if self.benchmark {
+        if sstr.eq(test,"pressure") {
+            if self.gpu_maps!=0 {g.texture_limit=g.texture_bytes}
+            var rgba=[255 as u8;64]
+            rgba[0]=g.epoch as u8
+            var tex=texture.Pixels {width:4,height:4,rgba:rgba[0..64]}
+            let id=g.upload_texture(&tex,true)
+            if id==null || !g.reloadable(id,1) || (self.gpu_maps!=0 && g.touch_texture(self.gpu_maps)) {fmt.println("texture refused={} edits={} limit={} payload={} evicted={}",id==null,g.edits.len,g.texture_limit,g.texture_bytes,g.evicted);r.failed_gpu=true;return}
+            if self.gpu_maps==0 {g.texture_limit=g.texture_bytes}
+            self.gpu_maps=id
+            let maps=g.texture_set(texture.Maps {base:id})
+            if maps==null {fmt.println("missing maps");r.failed_gpu=true;return}
+            var item=[material.Instance {}]
+            item[0].surface.maps=maps
+            if !g.enqueue(self.gpu_sphere,item[0..1]) {fmt.println("enqueue failed");r.failed_gpu=true;return}
+            r.finish()
+            return
+        }
+        if sstr.eq(test,"empty") || sstr.eq(test,"empty-fifo") { r.finish(); return }
+        if sstr.eq(test,"sun") || sstr.eq(test,"dense-sun") || sstr.eq(test,"simple-sun") { g.scene.count=1 }
+        if sstr.eq(test,"lights16") || sstr.eq(test,"lights128") || sstr.eq(test,"lights-away") {
+            let count=if sstr.eq(test,"lights16") {16} else {128}
+            loop j in 3..count {
+                g.scene.point(v.vec3(if sstr.eq(test,"lights-away") {10000.0} else {(j%16) as f64*0.36-2.7},(j/16) as f64*0.28-0.8,0.2),0.82,v.vec3(0.08,0.035,0.04))
+            }
+        }
+        if flat || simple || self.grid_count>0 {
+            g.indirect=false; g.taa=sstr.eq(test,"flat-taa") || sstr.eq(test,"instances-taa")
+            g.shadows=simple && !sstr.eq(test,"simple")
+        }
+        if sstr.eq(test,"no-shadows") { g.shadows=false }
+        if sstr.eq(test,"direct") { g.indirect=false }
+        if sstr.eq(test,"ao") { g.ssgi=false }
+        if self.grid_count>0 {
+            let items=self.grid_items
+            if items==null { r.failed_gpu=true; return }
+            let colored=sstr.starts_with(test,"instances-pair-color")
+            if colored { g.taa=true }
+            if sstr.contains(test,"-lit-") {g.shadows=true;g.indirect=true;g.ssgi=true}
+            g.compute_packets=sstr.starts_with(test,"instances-pair") && sstr.ends_with(test,"-compute")
+            g.indexed_packets=g.compute_packets || (sstr.starts_with(test,"instances-pair") && (sstr.ends_with(test,"-index") || sstr.ends_with(test,"-jobs")))
+            g.batch_opaque=sstr.starts_with(test,"instances-pair") && !sstr.eq(test,"instances-pair-reference") && !sstr.eq(test,"instances-pair-color-reference")
+            if sstr.ends_with(test,"-reference") {g.batch_opaque=false}
+            // The shuffled study opts in to order-independent regrouping.
+            g.reorder_opaque=g.batch_opaque
+            if sstr.starts_with(test,"instances-pair") && self.gpu_maps==0 {
+                var pix=[255 as u8;64]
+                var pixels=texture.Pixels {width:4,height:4,rgba:pix[0..64]}
+                if colored { loop ix in 0..16 { pix[4*ix]=12 } }
+                let a=g.upload_sampled(&pixels,colored,sampling.Sampler {})
+                if colored { loop ix in 0..16 { pix[4*ix]=255; pix[4*ix+2]=24 } }
+                let b=g.upload_sampled(&pixels,colored,sampling.Sampler {})
+                if a==null || b==null {r.failed_gpu=true; return}
+                let u=g.texture_set(if colored {texture.Maps {base:a}} else {texture.Maps {orm:a}})
+                let v2=g.texture_set(if colored {texture.Maps {base:b}} else {texture.Maps {orm:b}})
+                if u==null || v2==null {r.failed_gpu=true; return}
+                self.gpu_maps=u
+                let run=if colored || g.indexed_packets || sstr.eq(test,"instances-pair-1") || sstr.eq(test,"instances-pair-reference") {1} else if sstr.eq(test,"instances-pair-16") {16} else {5000}
+                loop ix in 0..self.grid_count { items[ix].surface.maps=if (ix/run)%2==0 {u} else {v2} }
+            }
+            if colored {
+                let n=self.grid_count
+                loop j in 0..(n/2) {
+                    let temp=items[j]; items[j]=items[n-1-j]; items[n-1-j]=temp
+                }
+                self.flipped=!self.flipped
+                var arena=mem.Arena.new(&mem.heap); defer arena.destroy()
+                let ids=mem.alloc_array[u64](&arena,n)
+                loop j in 0..n {
+                    ids[j]=if self.flipped {(n-j) as u64} else {(j+1) as u64}
+                    if ids[j]%7==0 { items[j].z[3]=(0.5*m.sin(self.yaw)) as f32 }
+                    // Replace a subset at the same screen positions. The
+                    // disocclusion sentinel must survive remapping too.
+                    if self.flipped && ids[j]%13==0 { ids[j]+=n as u64 }
+                }
+                if !g.enqueue(self.gpu_sphere,items[0..n]) || !g.track(ids[0..n]) { r.failed_gpu=true; return }
+                r.finish()
+                return
+            }
+            if sstr.eq(test,"instances-edit") {
+                items[212].z[3]=m.sin(self.yaw) as f32
+                if !g.enqueue(self.gpu_sphere,items[0..3000]) || !g.enqueue(self.gpu_sphere,items[3000..self.grid_count]) {
+                    r.failed_gpu=true; return
+                }
+            } else if !g.enqueue(self.gpu_sphere,items[0..self.grid_count]) { r.failed_gpu=true; return }
+            r.finish()
+            return
+        }
+    }
+    let textured=sstr.starts_with(test,"texture")
+    if textured && self.gpu_maps==0 {
+        var arena=mem.Arena.new(&mem.heap)
+        defer arena.destroy()
+        let count=1024*1024
+        let data=mem.alloc_array[u8](&arena,count*4)
+        loop k in 0..count {
+            data[4*k]=((k%127)+64) as u8
+            data[4*k+1]=((k/1024)%127+64) as u8
+            data[4*k+2]=240; data[4*k+3]=255
+        }
+        var pixels=texture.Pixels {width:1024,height:1024,rgba:data[0..count*4]}
+        let sampler=sampling.Sampler {}
+        let base=g.upload_sampled(&pixels,true,sampler)
+        if base==null { r.failed_gpu=true; return }
+        var set=texture.Maps {base:base}
+        if sstr.eq(test,"texture4") {
+            let orm=g.upload_sampled(&pixels,false,sampler)
+            let normal=g.upload_normal(&pixels,sampler)
+            let glow=g.upload_sampled(&pixels,true,sampler)
+            if normal==null || orm==null || glow==null { r.failed_gpu=true; return }
+            set.orm=orm; set.normal=normal; set.emission=glow
+        }
+        let handle=g.texture_set(set)
+        if handle==null { r.failed_gpu=true; return }
+        self.gpu_maps=handle
+    }
+    var balls=[material.Instance {};16]
+    var keys=[material.LayerId {};16]
+    loop i in 0..16 {
+        var s=opsurf.Surface.default()
+        s.specular_roughness=0.06+(i%8) as f64*0.13
+        s.base_metalness=(i/8) as f64
+        s.base_color=opcol.gray(0.56)
+        s.coat_weight=if self.glossy_coat {0.18} else {0.0}
+        if sstr.eq(test,"anisotropic") { s.specular_roughness_anisotropy=0.65; s.coat_roughness_anisotropy=0.45 }
+        if sstr.eq(test,"advanced") { s.fuzz_weight=0.25; s.thin_film_weight=0.45 }
+        let bound=adapter.bind_opaque(g,&s,false)
+        if bound==null { r.failed_gpu=true; return }
+        balls[i].surface=bound.surface
+        keys[i]=bound.key
+        balls[i].x=[0.295,0.0,0.0,((i%8) as f32-3.5)*0.66]
+        balls[i].y=[0.0,0.295,0.0,0.51-(i/8) as f32*0.59]
+        balls[i].z=[0.0,0.0,0.295,0.3-(i/8) as f32*0.79]
+        // The timing fixture keeps the original partial overlap to measure
+        // overdraw. In the study, separate the rows for direct comparison.
+        if !self.benchmark {
+            balls[i].x[3]=(3.5-(i%8) as f32)*0.68
+            balls[i].y[3]=0.66-(i/8) as f32*0.77
+            balls[i].z[3]=-0.20+(i/8) as f32*0.44
+        }
+        if i==15 { balls[i].y[3]+=0.13*m.sin(self.yaw*3.0) as f32 }
+    }
+    var floor=[material.Instance {}]
+    floor[0].x[0]=3.3; floor[0].y[1]=0.38; floor[0].z[2]=2.2; floor[0].y[3]=-0.6
+    floor[0].surface.base_color=[0.08,0.115,0.16]
+    floor[0].surface.specular_roughness=0.66
+    if textured {
+        loop i in 0..16 { balls[i].surface.maps=self.gpu_maps; balls[i].surface.emission_luminance=0.07 }
+        floor[0].surface.maps=self.gpu_maps; floor[0].surface.emission_luminance=0.07
+    }
+    if flat || simple {
+        let flags=if flat {material.UNLIT} else {0 as u32}
+        loop j in 0..16 { keys[j]=material.LayerId {}; balls[j].surface.flags=flags }
+        floor[0].surface.flags=flags
+    }
+    if sstr.eq(test,"far-sky") || sstr.eq(test,"far-water") || sstr.eq(test,"far-control") {
+        var distant=[material.Instance {}]
+        distant[0].x[3]=10000.0
+        distant[0].surface.flags= if sstr.eq(test,"far-sky") {material.SKY} else if sstr.eq(test,"far-water") {material.OCEAN} else {0 as u32}
+        if !g.enqueue(self.gpu_sphere,distant[0..1]) {r.failed_gpu=true;return}
+    }
+    if sstr.starts_with(test,"visible-") {
+        g.split_environment=sstr.eq(test,"visible-sky-split") || sstr.eq(test,"visible-water-split")
+        var specialist=[material.Instance {}]
+        specialist[0].surface.flags=if sstr.starts_with(test,"visible-sky") {material.SKY} else {material.OCEAN}
+        specialist[0].x[3]=1.0
+        g.scene.seconds=self.yaw as f32
+        if !g.enqueue(self.gpu_sphere,specialist[0..1]) { r.failed_gpu=true; return }
+    }
+    if sstr.starts_with(test,"dry") {
+        g.taa=false
+        g.indirect=true
+        g.occlusion=false
+        g.ssgi=false
+        if sstr.eq(test,"dry-kept-off") || sstr.eq(test,"dry-off") || sstr.eq(test,"dry-seeded-off") {g.indirect=false}
+        if (sstr.starts_with(test,"dry-seeded") || sstr.eq(test,"dry-kept-seeded")) && self.yaw==0.0 { g.occlusion=true; g.ssgi=true; g.hybrid=false; g.indirect=true }
+        if !sstr.eq(test,"dry") {
+            var far=[material.Instance {}]
+            far[0].x[3]=if sstr.starts_with(test,"dry-kept") {1.0} else {10000.0}
+            far[0].surface.flags=material.OCEAN
+            if !g.enqueue(self.gpu_sphere,far[0..1]) {r.failed_gpu=true;return}
+        }
+    }
+    let repeats=if sstr.eq(test,"overdraw") {8} else {1}
+    loop j in 0..repeats {
+        if !g.enqueue_layers(self.gpu_sphere,balls[0..16],keys[0..16]) { r.failed_gpu=true; return }
+        loop k in 0..16 { balls[k].z[3]-=0.07 }
+    }
+    if !g.enqueue(self.gpu_terrain_hi,floor[0..1]) { r.failed_gpu=true; return }
+    r.finish()
+    if self.show_hud {
+        hud.text(&r.canvas,20,20,2,"SURFACE LAB   /   ROUGHNESS SWEEP",0xe8edf4)
+        hud.text(&r.canvas,20,45,1,"DIELECTRIC + METAL    0.06 TO 0.97    F COAT    G GRAZING    SPACE MOTION",0x9bd2d8)
+    }
+}
+
+up fn OpenPbrStudy.draw(self: *OpenPbrStudy, r: *render.Renderer) {
+    let g = r.gpu
+    if g == null { return }
+    if g.meshes.len == 0 {
+        self.gpu_panel = -1; self.gpu_terrain_hi = -1; self.gpu_terrain_lo = -1; self.gpu_sphere = -1; self.gpu_maps = 0; self.dirty_maps = true
+    }
+    if self.gpu_panel < 0 {
+        let id = g.upload(&self.panel_mesh)
+        if id != null { self.gpu_panel = id }
+    }
+    if self.gpu_terrain_hi < 0 {
+        let id = g.upload(&self.terrain_hi)
+        if id != null { self.gpu_terrain_hi = id }
+    }
+    if self.gpu_terrain_lo < 0 {
+        let id = g.upload(&self.terrain_lo)
+        if id != null { self.gpu_terrain_lo = id }
+    }
+    if self.gpu_sphere < 0 {
+        var rings=36; var segments=56
+        if sstr.starts_with(self.trial,"dense") || sstr.eq(self.trial,"flat10m") { rings=501; segments=625 }
+        if sstr.eq(self.trial,"flat1m") { rings=126; segments=250 }
+        if sstr.eq(self.trial,"flat100k") { rings=51; segments=63 }
+        if self.grid_count>0 { rings=2; segments=4 }
+        var sp_m = geometry.sphere(rings,segments)
+        defer sp_m.destroy()
+        let id = g.upload(&sp_m)
+        if id != null { self.gpu_sphere = id }
+        if id!=null && sstr.eq(self.trial,"dense-proxy") {
+            var lower=geometry.sphere(64,128)
+            defer lower.destroy()
+            let proxy=g.upload(&lower)
+            if proxy==null || !g.set_lod(id,proxy,0.00065) { r.failed_gpu=true; return }
+        }
+    }
+    let start_draw=time.now_ns()
+    if self.specimen==3 { let t=time.now_ns(); self.sweep(r); self.prepare_us=((time.now_ns()-t)/1000) as i64; return }
+    if !r.configured || self.benchmark { g.shadows=false }
+    if self.dirty_maps && self.specimen<3 {
+        if self.specimen == 0 {
+            var ls = panel_layers()
+            let mid = specimens.bake_painted_maps(g, &self.panel_mesh, &self.panel_paint, &ls, true, self.gpu_maps)
+            if mid == null { r.failed_gpu = true; return }
+            self.gpu_maps = mid
+        } else if self.specimen == 1 {
+            if self.low_lod { let _ = self.reproject_terrain_lod() }
+            var ls = terrain_layers()
+            let m_ref = if self.low_lod { &self.terrain_lo } else { &self.terrain_hi }
+            let p_ref = if self.low_lod { &self.terrain_paint_lo } else { &self.terrain_paint_hi }
+            let mid = specimens.bake_painted_maps(g, m_ref, p_ref, &ls, false, self.gpu_maps)
+            if mid == null { r.failed_gpu = true; return }
+            self.gpu_maps = mid
+        }
+        self.dirty_maps = false
+    }
+
+    let land=self.specimen==1 || self.specimen==5
+    let cam_dist: f64 = if land { 2.75 } else { 2.35 }
+    let cam_eye = if land {
+        v.vec3(cam_dist * m.sin(self.yaw), 1.45, cam_dist * m.cos(self.yaw))
+    } else {
+        v.vec3(cam_dist * m.sin(self.yaw), 0.35 + self.pitch * 0.6, cam_dist * m.cos(self.yaw))
+    }
+    let cam = render.look_at(cam_eye, v.vec3(0.0, 0.0, 0.0), 1.66)
+
+    r.begin(cam, 0x10141c)
+    let lights = r.lights()
+    if lights != null {
+        lights.clear()
+        lights.ambient = if self.grazing { 0.22 } else { 0.62 }
+        if self.grazing {
+            lights.directional(v.vec3(-0.92, 0.16, 0.35).normalize(), v.vec3(3.4, 2.9, 2.4))
+            lights.directional(v.vec3(0.85, 0.20, -0.45).normalize(), v.vec3(0.6, 0.8, 1.1))
+        } else {
+            lights.directional(v.vec3(m.sin(self.light_angle), 0.78, m.cos(self.light_angle)).normalize(), v.vec3(2.5, 2.38, 2.22))
+            lights.directional(v.vec3(0.75, 0.45, 0.48).normalize(), v.vec3(0.85, 0.96, 1.12))
+            // Soft front-upper studio bounce so worn bare aluminium gleams silver!
+            lights.directional(v.vec3(0.12, 0.34, 0.93).normalize(), v.vec3(1.15, 1.18, 1.24))
+        }
+    }
+    g.curve = display.FILMIC
+    if !r.configured || self.benchmark {
+        g.indirect = self.indirect
+        g.bitmask_ao = self.sectors
+        g.taa = self.temporal
+    }
+
+    var inst: [1]material.Instance = [material.Instance {}]
+    if self.specimen>=4 {
+        let w=if land {&self.shore} else {&self.skin}
+        let id=if !land {self.gpu_panel} else if w.low {self.gpu_terrain_lo} else {self.gpu_terrain_hi}
+        if !w.submit(g,id,self.glossy_coat,if land {&self.terrain_hi} else {&self.panel_mesh},&self.terrain_lo) { r.failed_gpu=true; return }
+        r.finish()
+        if self.show_hud { w.overlay(r) }
+        self.prepare_us=((time.now_ns()-start_draw)/1000) as i64
+        return
+    }
+    if self.specimen == 0 && self.gpu_panel >= 0 {
+        var panel = oprend.preset_surface(2)
+        if !self.glossy_coat { panel.coat_weight = 0.0 }
+        panel.base_color = opcol.gray(1.0)
+        panel.base_metalness = 1.0
+        panel.specular_roughness = 1.0
+        let bound = adapter.bind_opaque(g,&panel,true)
+        if bound == null { r.failed_gpu = true; return }
+        inst[0].surface = bound.surface
+        inst[0].surface.maps = self.gpu_maps
+        if !g.enqueue_bound(self.gpu_panel,inst[0],bound.key) { r.failed_gpu = true; return }
+    } else if self.specimen == 1 && self.gpu_terrain_hi >= 0 {
+        var terrain = oprend.preset_surface(5)
+        terrain.base_color = opcol.gray(1.0)
+        terrain.base_metalness = 1.0
+        terrain.specular_roughness = 1.0
+        let bound = adapter.bind_opaque(g,&terrain,true)
+        if bound == null { r.failed_gpu = true; return }
+        inst[0].surface = bound.surface
+        inst[0].surface.maps = self.gpu_maps
+        let mid = if self.low_lod { self.gpu_terrain_lo } else { self.gpu_terrain_hi }
+        if !g.enqueue_bound(mid,inst[0],bound.key) { r.failed_gpu=true; return }
+    } else if self.gpu_sphere >= 0 {
+        let s = oprend.preset_surface(self.preset_idx)
+        let bound = adapter.bind_opaque(g,&s,false)
+        if bound == null { r.failed_gpu = true; return }
+        inst[0].surface = bound.surface
+        if !g.enqueue_bound(self.gpu_sphere,inst[0],bound.key) { r.failed_gpu=true; return }
+    }
+    r.finish()
+    if self.show_hud {
+        let p = &r.canvas
+        hud.text(p, 20, 20, 2, "OPENPBR 1.1.2 / MATERIAL LAB", 0xe8edf4)
+        let sp_lbl = if self.specimen == 0 { "SPECIMEN: RACING PANEL" } else if self.specimen == 1 { "SPECIMEN: COASTAL TERRAIN" } else { "SPECIMEN: MATERIAL BALL" }
+        hud.text(p, 20, 42, 1, sp_lbl, 0xffb47d)
+        let mode_lbl = if self.grazing { "LIGHT: GRAZING" } else { "LIGHT: STUDIO" }
+        hud.text(p, 20, 56, 1, mode_lbl, 0x9bd2d8)
+        hud.text(p, 20, 70, 1, "GPU LAYERED FORWARD+ / TRANS+SSS CPU-ONLY", 0xadc5d6)
+        hud.text(p, 20, 98, 1, "T TAA   A AO + GI   B GTAO / BITMASK   Q/E MATERIAL", 0x9bd2d8)
+        hud.text(p, 20, 84, 1, "TAB SPECIMEN  P PAINT  F COAT  G GRAZING  O LOD  Z/Y UNDO  S/L SAVE  H HUD", 0x7c93a8)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Mode: --smoke (End-to-End Automated Workflow + Negative Controls)
+
+// Measure a matte receiver behind a small sphere. Ignore its projected
+// silhouette so an occluder's own shading cannot pass the shadow tests.
+fn check_lighting() -> bool {
+    var r = render.Renderer { samples:1 }
+    defer r.destroy()
+    if !r.resize(256,256) || !r.select(render.Backend.Vulkan) { return false }
+    let g = r.gpu
+    if g==null { return false }
+    var sphere = geometry.sphere(24,40)
+    defer sphere.destroy()
+    var plane = geometry.Mesh.new()
+    defer plane.destroy()
+    let normal = v.vec3(0.0,0.0,-1.0)
+    let axis = v.vec3(1.0,0.0,0.0)
+    plane.add(v.vec3(-2.0,-2.0,1.0),normal,axis,0.0,0.0)
+    plane.add(v.vec3(2.0,-2.0,1.0),normal,axis,1.0,0.0)
+    plane.add(v.vec3(2.0,2.0,1.0),normal,axis,1.0,1.0)
+    plane.add(v.vec3(-2.0,2.0,1.0),normal,axis,0.0,1.0)
+    plane.face(0,2,1); plane.face(0,3,2)
+    let sid = g.upload(&sphere)
+    let pid = g.upload(&plane)
+    if sid==null || pid==null { return false }
+    var item = [material.Instance {}]
+    var ball = [material.Instance {}]
+    ball[0].x[0]=0.36; ball[0].y[1]=0.36; ball[0].z[2]=0.36
+    var surface = opsurf.Surface.default()
+    surface.specular_roughness=0.6
+    g.shadow_radius=2.8
+    let eye = v.vec3(0.0,0.0,-3.0)
+    let origin = v.vec3(1.5,0.0,-2.0)
+    let dir = origin.normalize()
+    let energy = v.vec3(18.0,18.0,18.0)
+    let before = mem.alloc_array[u32](&mem.heap,65536)
+    defer mem.free_array[u32](&mem.heap,before,65536)
+    loop kind in 0..5 {
+        var changed: i64 = 0
+        loop pass in 0..2 {
+            r.begin(render.Camera {eye:eye,focal:1.0},0)
+            g.scene.clear()
+            g.scene.ambient=if kind>=3 { 2.0 } else { 0.4 }
+            if kind==0 { g.scene.directional(dir,energy.scale(0.18)) }
+            if kind==1 { g.scene.spot(origin,dir.scale(-1.0),9.0,energy,0.91,0.7) }
+            if kind==2 { g.scene.point(origin,9.0,energy) }
+            g.shadows=kind<3 && pass==1
+            g.indirect=kind>=3 && pass==1
+            g.bitmask_ao=kind==4
+            g.ssgi=false
+            ball[0].z[3]=if kind>=3 { 0.61 } else { 0.0 }
+            let bound = adapter.bind_opaque(g,&surface,false)
+            if bound==null { return false }
+            item[0].surface=bound.surface
+            if !g.enqueue_bound(pid,item[0],bound.key) || !r.indexed(&sphere,sid,ball[0..1]) { return false }
+            r.finish()
+            if r.failed_gpu { return false }
+            let pixels = r.color.pixels.data_of()
+            loop i in 0..65536 {
+                if pass==0 { before[i]=pixels[i] } else {
+                    let x = i%256-128
+                    let y = i/256-128
+                    let radius:i64 = if kind>=3 { 27 } else { 33 }
+                    if x*x+y*y>radius*radius && (pixels[i]&255)+(if kind==4 { 0 as u32 } else { 2 as u32 })<(before[i]&255) { changed+=1 }
+                }
+            }
+        }
+        fmt.println("Receiver test {} darkened {} pixels near={} after={} shadow={}",kind,changed,before[128*256+170]&255,r.color.pixels.data_of()[128*256+170]&255,r.color.pixels.data_of()[128*256+80]&255)
+        if changed<12 || changed>12000 { return false }
+    }
+    // Compare a partially refreshed atlas with the same view redrawn from
+    // scratch. Two cascades abut the six cube faces. A moving, thin caster
+    // and a grazing sun exercise tile boundaries and receiver-plane bias.
+    g.profile.enabled=true
+    g.shadows=true; g.indirect=false; g.taa=false
+    g.shadow_cascades=2
+    ball[0].y[1]=0.025
+    ball[0].z[3]=0.0
+    loop step in 0..6 {
+        if step==5 { g.guard_cube=true; g.adaptive_pcf=true }
+        if step==2 { ball[0].x[3]=0.35 }
+        if step==3 { g.shadow_resolution=256 }
+        if step==4 { ball[0].x[0]= -0.36 }
+        let pt=if step==0 {origin} else {origin.add(v.vec3(-0.2,0.0,0.2))}
+        loop pass in 0..3 {
+            if pass==2 { g.lighting.cached_tiles=0 }
+            r.begin(render.Camera {eye:eye,focal:1.0},0)
+            g.scene.clear()
+            g.scene.directional(v.vec3(1.0,0.12,-0.33).normalize(),energy.scale(0.18))
+            g.scene.point(pt,9.0,energy)
+            if !g.enqueue(pid,item[0..1]) || !g.enqueue(sid,ball[0..1]) { return false }
+            r.finish()
+            if r.failed_gpu { return false }
+            let dirty=g.profile.shadow_views
+            if pass==0 && step==2 && g.profile.partial_tiles==0 { return false }
+            if pass==0 && (dirty==0 || (step==1 && dirty!=6)) { return false }
+            if (pass==1 && dirty!=0) || (pass==2 && dirty!=8) { return false }
+            let frame=r.color.pixels.data_of()
+            loop i in 0..65536 {
+                if pass==0 { before[i]=frame[i] } else if frame[i]!=before[i] { return false }
+            }
+        }
+    }
+    fmt.println("Two cascades, six cube faces, partial updates and forced shadow redraws match")
+    return true
+}
+
+// Full forward path with a moving clear-coated ball, planar sea and sky.
+type CaptureTest={ ball:i64 }
+fn CaptureTest.submit(s:*CaptureTest,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null { return false }
+    var items=[material.Instance {}]
+    items[0].surface.flags=material.UNLIT
+    items[0].surface.base_color=[0.95,0.23,0.08]
+    items[0].z[3]=2.2
+    return g.enqueue(s.ball,items[0..1])
+}
+// Shared rig for both live captures and the study view. Reflectors are
+// excluded explicitly. No callbacks can enter another capture recursively.
+type Rig = {sphere:i64,planar:bool=false,sky:outdoors.System=outdoors.System {enabled:false},saw_guard:bool=false}
+fn Rig.submit(s:*Rig,r:*render.Renderer) -> bool {
+    let g=r.gpu
+    if g==null {return false}
+    if g.live.recording && !g.live.diffuse && !s.sky.apply(r,false) {return false}
+    if g.live.recording && !g.capture_ready() {s.saw_guard=true}
+    var shapes=[material.Instance {};6]
+    loop i in 0..6 {
+        let angle=i as f64*1.04719755
+        let p=&shapes[i]
+        p.x[0]=0.55; p.y[1]=2.7; p.z[2]=0.55
+        p.x[3]=(m.sin(angle)*5.0) as f32; p.y[3]=0.5; p.z[3]=(m.cos(angle)*5.0) as f32
+        p.surface.flags=material.UNLIT
+        p.surface.base_color=if i%2==0 {[1.8 as f32,0.38,0.06]} else {[0.06 as f32,0.54,1.6]}
+    }
+    if !g.enqueue(s.sphere,shapes[0..6]) {return false}
+    // A cube excludes its subjects. The reflected camera excludes water
+    // but still needs the opaque subjects, including their coat.
+    if !g.live.recording || s.planar {
+        loop j in 0..3 {
+            var base=oprend.preset_surface(2)
+            base.coat_weight=0.7
+            var edit=opsurf.Surface {}
+            _=edit.set_float(6,0.08+j as f64*0.25)
+            let derived=adapter.inherit(&base,&edit)
+            if derived==null {return false}
+            var surface:opsurf.Surface=derived
+            let bound=adapter.bind_opaque(g,&surface,false)
+            if bound==null {return false}
+            var part=material.Instance {surface:bound.surface}
+            part.x[3]=((j-1) as f64*1.5) as f32; part.y[3]=1.0
+            part.x[0]=0.69; part.y[1]=0.69; part.z[2]=0.69
+            if !g.enqueue_bound(s.sphere,part,bound.key) {return false}
+        }
+    }
+    return true
+}
+fn rigs(world_gi:bool) -> i64 {
+    _=fs.mkdir_all("build/rigs")
+    var r=render.Renderer {samples:1}; defer r.destroy()
+    if !r.resize(800,450) || !r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null {return 2}
+    var ball=geometry.sphere(32,48); defer ball.destroy()
+    let id=g.upload(&ball)
+    if id==null {return 3}
+    var rig=Rig {sphere:id}
+    if world_gi {
+        var sources=transport.Scene.new();defer sources.destroy()
+        sources.sky=v.vec3(0.08,0.09,0.12)
+        var local=field.Volume.new(field.Grid {nx:5,ny:3,nz:3,pitch:1.25,origin:v.vec3(-2.5,-0.25,-1.25)})
+        defer local.destroy()
+        var raster=diffuse.Raster {owner:88}
+        if !raster.settle(&r,&rig,&local,&sources,v.vec3(0.0,1.0,0.0)) || raster.finished!=45 ||
+            !g.field.bind(88,&local,null,sources.sky,raster.last,1.0,0) {return 15}
+        fmt.println("Study GI probes={} faces={} payload={}",raster.finished,raster.faces,g.field.bytes())
+    }
+    var glass=opsurf.Surface {transmission_weight:1.0,geometry_thin_walled:true,transmission_depth:0.2}
+    glass.transmission_color=opcol.rgb(0.12,0.55,0.92)
+    let paint=adapter.thin_glass(&glass,0.15)
+    if paint==null {return 4}
+    glass.geometry_thin_walled=false
+    if adapter.thin_glass(&glass,0.15)!=null {return 5}
+    g.capture_hdr=true; g.profile.enabled=true; g.stable_history=true
+    g.use_probe=true; g.use_plane=true; g.trace=true
+    g.taa=true; g.indirect=true; g.split_environment=true; g.finish.enabled=true
+    g.finish.grade.bloom=0.17; g.finish.automatic=true; g.curve=display.FILMIC
+    let bounds=v.vec3(5.0,4.0,5.0)
+    loop i in 0..36 {
+        let t=i as f64*0.05
+        let eye=v.vec3(-0.45+m.sin(t),1.45,-4.3)
+        let cam=render.look_at(eye,v.vec3(0.0,1.1,0.0),0.95)
+        let exterior=i>=14
+        if i==14 {g.cut_history()}
+        rig.sky.enabled=exterior; rig.sky.time=t
+        let mirror:?render.Camera=if i%7==6 {capture.mirror(cam,0.0)} else {null}
+        rig.planar=mirror!=null
+        let result=capture.step(&r,&rig,v.vec3(0.1*t,1.2,0.0),bounds,mirror)
+        if result!=capture.Result.Submitted {fmt.println("capture failure i={} busy={} unsupported={} edits={} count={} pending={}",i,result==capture.Result.Busy,result==capture.Result.Unsupported,g.edit_bytes.len,g.instances.len,g.live.pending);return 6}
+        g.hybrid=i<24
+        r.begin(cam,0x182131)
+        let options=features.Options {sky:exterior,ocean:exterior,probe:true,planar:exterior,trace:true,contact:i>=24,specular_filter:true,stable:true,finish:g.finish}
+        if !features.apply(&r,&rig.sky,options) || !rig.submit(&r) {return 7}
+        _=g.translucent.panel(v.vec3(-1.25,1.1,-1.0),v.vec3(0.63,0.0,-0.16),cam.vertical.scale(0.92),paint,3.3)
+        r.finish()
+        if r.failed_gpu || g.linear_pixels()==null || !g.history.valid {return 11}
+        if world_gi && (g.scene.optics[1]&16)==0 {return 16}
+        if i==12 && !save_framebuffer_png(&r,800,450,"build/rigs/studio.png") {return 12}
+        if i==35 && !save_framebuffer_png(&r,800,450,"build/rigs/sea.png") {return 13}
+    }
+    if !g.live.plane || !g.live.cube || !rig.saw_guard || !g.timeline.export_csv("build/rigs/frames.csv") {return 14}
+    fmt.println("RIGS_OK captures={} faces_pending={}",g.live.submitted,g.live.face)
+    return 0
+}
+
+fn check_environment() -> bool {
+    var r = render.Renderer { samples:1 }
+    defer r.destroy()
+    if !r.resize(480,270) || !r.select(render.Backend.Vulkan) { return false }
+    let g = r.gpu
+    if g==null { return false }
+    var sphere = geometry.sphere(48,72)
+    defer sphere.destroy()
+    var plane = geometry.Mesh.new()
+    defer plane.destroy()
+    let normal = v.vec3(0.0,1.0,0.0)
+    let axis = v.vec3(1.0,0.0,0.0)
+    plane.add(v.vec3(-150.0,0.0,-50.0),normal,axis,0.0,0.0)
+    plane.add(v.vec3(150.0,0.0,-50.0),normal,axis,1.0,0.0)
+    plane.add(v.vec3(150.0,0.0,150.0),normal,axis,1.0,1.0)
+    plane.add(v.vec3(-150.0,0.0,150.0),normal,axis,0.0,1.0)
+    plane.face(0,2,1); plane.face(0,3,2)
+    let sid = g.upload(&sphere)
+    let pid = g.upload(&plane)
+    if sid==null || pid==null { return false }
+    var source=render.Renderer {}
+    defer source.destroy()
+    if !source.resize(16,16) || !source.select(render.Backend.Vulkan) { return false }
+    let device=source.gpu
+    if device==null { return false }
+    let id=device.upload(&sphere)
+    if id==null { return false }
+    var subject=CaptureTest { ball:id }
+    if !capture.refresh(&g.secondary,&source,&subject,v.Vec3 {},v.vec3(5.0,5.0,5.0)) { return false }
+    fmt.println("Captured HDR +Z and -Z center red = {} {}",g.secondary.data[4*256+136][0],g.secondary.data[5*256+136][0])
+    if g.secondary.data[4*256+136][0]<0.9 || g.secondary.data[5*256+136][0]>0.05 { return false }
+    var pixels: [1536][4]f32 = [[0.15,0.3,0.6,1.0];1536]
+    loop i in 512..768 { pixels[i]=[2.2,2.7,3.0,1.0] }
+    if !g.probe.bake(pixels[0..1536],v.Vec3 {},v.vec3(15.0,9.0,15.0)) { return false }
+    var item = [material.Instance {}]
+    var dome = [material.Instance {}]
+    var water = [material.Instance {}]
+    water[0].surface.flags=material.OCEAN
+    dome[0].surface.flags=material.SKY
+    dome[0].x[0]=250.0; dome[0].y[1]=250.0; dome[0].z[2]=250.0
+    let mat = oprend.preset_surface(2)
+    g.shadows=true
+    g.shadow_radius=5.0
+    g.shadow_cascades=2
+    g.indirect=true
+    var before:u64=0
+    loop frame in 0..10 {
+        if frame==8 {
+            if !r.resize(320,180) || g.history.valid { return false }
+        }
+        let step = if frame<3 { 0.0 } else { frame as f64*0.04 }
+        let eye = v.vec3(step,1.63,-4.8)
+        r.begin(render.look_at(eye,v.vec3(0.0,1.13,0.0),1.08),0)
+        g.scene.clear()
+        g.scene.seconds=step as f32
+        g.scene.directional(v.vec3(0.62,0.38,-0.65),v.vec3(4.1,3.6,3.0))
+        g.probe.center[3]=if frame==0 { 0.0 } else { 1.0 }
+        g.taa=frame>=2
+        if frame==6 { g.cut_history() }
+        let bound = adapter.bind_opaque(g,&mat,false)
+        if bound==null { return false }
+        item[0].surface=bound.surface
+        item[0].x[3]=(-step) as f32
+        item[0].y[3]=1.02
+        if !r.indexed(&sphere,sid,dome[0..1]) || !r.indexed(&plane,pid,water[0..1]) || !g.enqueue_bound(sid,item[0],bound.key) { return false }
+        let ids=[11 as u64,21,31]
+        if !g.track(ids[0..3]) { return false }
+        r.finish()
+        if r.failed_gpu || !g.water || g.taa!=g.history.valid { return false }
+        if (frame==2 || frame==6 || frame==8) && g.history.phase!=1 { return false }
+        if frame==5 && g.history.phase!=4 { return false }
+        if frame<2 {
+            let data = r.color.pixels.data_of()
+            var sum:u64=0
+            loop i in 0..129600 { sum+=data[i] as u64 }
+            if frame==0 { before=sum } else if sum==before || data[240+480*30]==0 || data[240+480*240]==0 { return false }
+        }
+        if frame==5 && !save_framebuffer_png(&r,480,270,"build/openpbr/environment.png") { return false }
+    }
+    if g.shadow_hits<1 { return false }
+    fmt.println("Environment, probe, camera and object motion, TAA reset and resize passed")
+    return true
+}
+
+// Stress resource lifetimes across frame, resize and device boundaries.
+fn soak_device(frames:i64) -> i64 {
+    var r=render.Renderer {samples:1}
+    defer r.destroy()
+    if !r.resize(192,108) || !r.select(render.Backend.Vulkan) { return 1 }
+    let g=r.gpu
+    if g==null { return 2 }
+    var fine=geometry.sphere(8,16)
+    defer fine.destroy()
+    var pose=geometry.sphere(8,16)
+    defer pose.destroy()
+    loop i in 0..pose.vertices.len { pose.vertices.ptr[i].position[1]*=0.875 }
+    var low=geometry.sphere(3,6)
+    defer low.destroy()
+    let id=g.upload(&fine); let proxy=g.upload(&low)
+    if id==null || proxy==null { return 3 }
+    if g.set_lod(id,id,0.1) || g.set_lod(proxy,id,0.1) || !g.set_lod(id,proxy,0.1) { return 4 }
+    var data=[128 as u8;60]
+    loop i in 0..15 { data[i*4+2]=255; data[i*4+3]=255 }
+    var pixels=texture.Pixels {width:5,height:3,rgba:data[0..60]}
+    let sampler=sampling.Sampler {}
+    if g.upload_normal(&pixels,sampler)==null || g.upload_normal(&pixels,sampler)==null || g.samplers.len!=1 { return 5 }
+    let old=g.texture_limit
+    let start=g.texture_bytes
+    g.texture_limit=start+80
+    if g.paint_maps(0,&pixels,&pixels,&pixels)!=null || g.texture_bytes!=start { return 6 }
+    g.texture_limit=old
+    let maps=g.paint_maps(0,&pixels,&pixels,&pixels)
+    if maps==null { return 7 }
+    // Two immutable asset handles compete for one replacement slot.
+    let budget=g.texture_bytes
+    let a=g.upload_sampled(&pixels,true,sampler); let b=g.upload_sampled(&pixels,true,sampler)
+    if a==null || b==null || !g.reloadable(a,1) || !g.reloadable(b,3) { return 14 }
+    let material_a=g.texture_set(texture.Maps {base:a})
+    if material_a==null { return 15 }
+    g.texture_limit=g.texture_bytes
+    if g.upload_sampled(&pixels,true,sampler)!=null { return 16 }
+    r.begin(render.Camera {eye:v.vec3(0.0,0.0,-4.0),focal:1.5},0)
+    var one=[material.Instance {}]
+    one[0].surface.maps=material_a
+    if !g.enqueue(id,one[0..1]) { return 17 }
+    r.finish()
+    if r.failed_gpu { return 18 }
+    r.begin(render.Camera {eye:v.vec3(0.0,0.0,-4.0),focal:1.5},0)
+    g.texture_limit=budget
+    if g.upload_sampled(&pixels,true,sampler)!=null || g.evicted!=0 { return 21 }
+    g.texture_limit=g.texture_bytes
+    let c=g.upload_sampled(&pixels,true,sampler)
+    if c==null || g.touch_texture(a) || !g.touch_texture(b) || g.enqueue(id,one[0..1]) ||
+        g.texture_set(texture.Maps {base:a})!=null || g.evicted!=1 || g.texture_bytes<=budget { return 19 }
+    g.texture_limit=old
+    var batch=[material.Instance {};513]
+    loop j in 1..513 { batch[j].x[3]=100.0 }
+    let cam=render.Camera { eye:v.vec3(0.0,0.0,-4.0),focal:1.5 }
+    g.profile.enabled=true
+    var stable:u64=0
+    loop k in 0..frames {
+        if k%64==0 && (!r.resize(192+(k/64%2) as i32*32,108) || r.failed_gpu) { return 8 }
+        r.begin(cam,0)
+        g.taa=true; g.shadows=true
+        g.indirect=k%64>=4
+        g.ssgi=k%64>=8
+        g.temporal_indirect=k%64>=9
+        g.normal_aware=g.temporal_indirect
+        g.half_indirect=k%64!=16
+        g.hybrid=k%64>=10
+        g.camera_error=if k%64<2 {1000.0} else {0.0}
+        g.shadow_resolution=if k%64<8 {128} else {512}
+        if k%64==10 {
+            data[0]=k as u8
+            let changed=g.paint_maps(maps,&pixels,&pixels,&pixels)
+            if changed==null || changed!=maps { return 9 }
+        }
+        if k%64==14 {
+            if g.deform(id,&low,&fine)!=null || g.deform(id,&pose,&fine)==null ||
+                g.meshes.ptr[id].prior_offset==0 { return 22 }
+        }
+        if k%64==15 && (g.store_mesh(id,&fine)==null || !g.set_lod(id,proxy,0.1)) { return 23 }
+        if k%64==12 { batch[0].x[3]=100.0 }
+        if k%64==13 { batch[0].x[3]=0.0 }
+        if !g.enqueue(id,batch[0..513]) { return 10 }
+        r.finish()
+        let empty=k%64==12
+        if r.failed_gpu || g.history.active==empty || g.rejected!=(if empty {513} else {512}) { return 11 }
+        if empty && (g.history.valid || g.plan.screens!=0 || g.shadow_slots!=0) { return 47 }
+        if k%64==13 && g.plan.prior_valid { return 48 }
+        if k%64==1 && g.visible.ptr[0].id!=proxy { return 12 }
+        if k%64==14 && g.meshes.ptr[id].prior_offset!=0 { return 24 }
+        if k%64==15 && g.history.phase==1 { return 25 }
+        if k%64==20 { stable=g.profile.resident_bytes }
+        if k%64>20 && (g.profile.resident_bytes!=stable || !g.reuse_bounds) { return 13 }
+    }
+    fmt.println("SOAK frames={} bytes={} samplers={} allocations={}",g.profile.samples,stable,g.samplers.len,g.profile.allocations)
+    return 0
+}
+
+fn check_mixed() -> bool {
+    if sizeof(material.Surface)!=80 || sizeof(material.Instance)!=128 || sizeof(material.Layers)!=256 ||
+        sizeof(geometry.Vertex)!=48 || offsetof(material.Surface,flags)!=72 || offsetof(material.Instance,surface)!=48 { return false }
+    var r = render.Renderer { samples:1 }
+    defer r.destroy()
+    if !r.resize(384,160) || !r.select(render.Backend.Vulkan) { return false }
+    let g=r.gpu
+    if g==null { return false }
+    var sphere=geometry.sphere(28,48)
+    defer sphere.destroy()
+    let id=g.upload(&sphere)
+    if id==null { return false }
+    var red=opsurf.Surface.default()
+    red.coat_weight=1.0
+    red.coat_color=opcol.rgb(0.92,0.35,0.15)
+    red.coat_roughness=0.52
+    var blue=red
+    blue.coat_color=opcol.rgb(0.15,0.35,0.92)
+    let cam=render.Camera { eye:v.vec3(0.0,0.0,-4.0),focal:1.6 }
+    var items=[material.Instance {};3]
+    var keys=[material.LayerId {};3]
+    loop i in 0..3 {
+        items[i].x[3]=(i as f32-1.0)*1.66
+        items[i].x[0]=0.69; items[i].y[1]=0.69; items[i].z[2]=0.69
+    }
+    loop swap in 0..2 {
+        r.begin(cam,0)
+        if swap==1 && g.enqueue_layers(id,items[0..3],keys[0..3]) { return false }
+        g.scene.clear()
+        g.scene.ambient=0.15
+        g.scene.directional(v.vec3(0.0,0.0,-1.0),v.vec3(2.0,2.0,2.0))
+        g.scene.point(v.vec3(0.0,1.0,-2.0),8.0,v.vec3(1.0,1.0,1.0))
+        g.indirect=true
+        let a=adapter.bind_opaque(g,&red,false)
+        let b=adapter.bind_opaque(g,&blue,false)
+        if a==null || b==null { return false }
+        items[0].surface=a.surface
+        items[2].surface=b.surface
+        keys[0]=if swap==0 { a.key } else { b.key }
+        keys[2]=if swap==0 { b.key } else { a.key }
+        if g.enqueue_layers(id,items[0..3],keys[0..2]) || g.instances.len!=0 { return false }
+        if !g.enqueue_layers(id,items[0..3],keys[0..3]) || g.draws.len!=1 { return false }
+        r.finish()
+        if r.failed_gpu { return false }
+        let row=r.color.pixels.row(80)
+        let l=row[86]
+        let rt=row[298]
+        let red_ok=(l>>16)>(l&255)+20 && (rt&255)>(rt>>16)+20
+        let blue_ok=(rt>>16)>(rt&255)+20 && (l&255)>(l>>16)+20
+        if (swap==0 && !red_ok) || (swap==1 && !blue_ok) || row[192]==0 { return false }
+    }
+    fmt.println("Mixed legacy and layered instances, swapped selectors and stale keys passed")
+    return true
+}
+
+fn check_window() -> bool {
+    var lab=OpenPbrStudy.init()
+    defer lab.destroy()
+    lab.checking=true
+    var h=host.Host { game:&lab,config:run.WindowConfig { visible:false,width:800,height:450 } }
+    let app=run.App.new(&mem.heap) catch { return false }
+    defer app.free()
+    defer h.renderer.destroy()
+    var cx=run.Context { app:app,flow:run.ControlFlow.Poll,exit:false,close_on_request:true,
+        exit_when_no_windows:true,frame:0,dt:0.016,time:0.0 }
+    h.ready(&cx)
+    if h.failed || !h.renderer.select(render.Backend.Vulkan) { return false }
+    let keys=[run.P,run.Z,run.Y,run.F,run.S,run.F,run.Z,run.L,run.T,run.A,run.B,run.P,run.P,run.TAB,run.O,run.P,run.TAB,run.E]
+    loop i in 0..keys.len {
+        h.event(&cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(keys[i],0,false) })
+        if i==10 { lab.win.request_size(1280) }
+        h.dirty=true
+        h.frame(&cx)
+        let g=h.renderer.gpu
+        if g==null || !h.native || h.failed || h.renderer.failed_gpu || g.textures.len!=4 || g.map_sets.len!=2 { return false }
+        if i==7 && (lab.glossy_coat || lab.panel_paint.weights.ptr[300][1]<0.01) { return false }
+        if i==12 && (!g.history.valid || !g.indirect || !g.bitmask_ao) { return false }
+        if i==17 && (lab.specimen!=2 || lab.preset_idx!=3 || g.width!=1280) { return false }
+    }
+    h.renderer.panel.path="build/openpbr/preferences.test"
+    // The preset occupies row zero. Change MSAA in row one, reopen
+    // at the retained focus, then change scene scale in row four.
+    let testkeys=[run.F9,run.F8,run.ARROW_DOWN,run.ARROW_LEFT,run.ENTER,
+        run.F8,run.ARROW_DOWN,run.ARROW_DOWN,run.ARROW_DOWN,run.ARROW_LEFT,run.ENTER,run.F9,run.F9,run.F9]
+    loop i in 0..testkeys.len {
+        h.event(&cx,run.Event { window:h.id,mods:0,kind:run.EventKind.KeyDown(testkeys[i],0,false) })
+        h.dirty=true
+        h.frame(&cx)
+        if h.failed || h.renderer.gpu==null || h.renderer.failed_gpu { return false }
+        if i==1 && (!h.renderer.panel.active || !h.renderer.panel.content.ready) { return false }
+    }
+    let prefs=settings.load(h.renderer.panel.path)
+    if prefs==null || prefs.samples!=4 || prefs.scale!=99 { return false }
+    if !h.renderer.select(render.Backend.Software) || !h.renderer.select(render.Backend.Vulkan) { return false }
+    h.dirty=true; h.frame(&cx)
+    if h.renderer.failed_gpu { return false }
+    h.event(&cx,run.Event { window:h.id,mods:0,kind:run.EventKind.CloseRequested })
+    fmt.println("Window paint, undo, redo, save, reload, temporal and AO toggles, resize and teardown passed")
+    return h.renderer.gpu==null
+}
+
+fn check_workshop() -> bool {
+    var lab=OpenPbrStudy.init()
+    defer lab.destroy()
+    lab.checking=true; lab.show_hud=false
+    var r=render.Renderer { samples:1 }
+    defer r.destroy()
+    if !r.resize(640,360) || !r.select(render.Backend.Vulkan) { return false }
+    let g=r.gpu
+    if g==null { return false }
+    loop scene in 4..6 {
+        lab.specimen=scene
+        g.compress_color=scene==5
+        lab.draw(&r)
+        if r.failed_gpu || g.layers.len!=4 { return false }
+        let w=if scene==4 {&lab.skin} else {&lab.shore}
+        let file=if scene==4 {"build/openpbr/skin.png"} else {"build/openpbr/shore.png"}
+        if !save_framebuffer_png(&r,640,360,file) { return false }
+        let before=r.color.pixels.row(180)[320]
+        let textures=g.textures.len
+        if scene==4 {
+            let picked=r.color.pixels.row(176)[223]
+            w.decals=false
+            lab.draw(&r)
+            if r.color.pixels.row(176)[223]==picked { return false }
+            w.decals=true
+        } else {
+            w.low=true
+            lab.draw(&r)
+            if !w.preview_active || r.failed_gpu { return false }
+            w.low=false; lab.draw(&r)
+            if w.preview_active || r.color.pixels.row(180)[320]!=before { return false }
+        }
+        loop k in 0..2 {
+            if k==1 { w.vertex=false; w.br.channel=2 }
+            lab.event(run.Event { window:0,mods:0,kind:run.EventKind.MouseDown(run.MouseButton.Left,320,180) },&r)
+            lab.event(run.Event { window:0,mods:0,kind:run.EventKind.MouseMoved(324,180) },&r)
+            lab.event(run.Event { window:0,mods:0,kind:run.EventKind.MouseUp(run.MouseButton.Left,324,180) },&r)
+            lab.draw(&r)
+            let after=r.color.pixels.row(180)[320]
+            if r.failed_gpu || after==before || g.textures.len!=textures || !w.canvas.restore(false) { return false }
+            lab.draw(&r)
+            if r.color.pixels.row(180)[320]!=before || !w.canvas.restore(true) { return false }
+            if !w.canvas.save("build/openpbr/test.spt") || !w.canvas.restore(false) || !w.canvas.load("build/openpbr/test.spt") { return false }
+            lab.draw(&r)
+            if r.color.pixels.row(180)[320]!=after || !w.canvas.restore(false) { return false }
+        }
+        lab.event(run.Event {window:0,mods:0,kind:run.EventKind.KeyDown(run.X,0,false)},&r)
+        let pool=w.pool; let ticket=w.ticket
+        if pool==null || ticket==null || ticket.wait(pool)==null { return false }
+        lab.draw(&r)
+        if w.ticket!=null || g.textures.len!=textures { return false }
+        loop j in 0..6 { w.projection=j; lab.draw(&r); if r.failed_gpu { return false } }
+    }
+    fmt.println("Four finish arrays, six projections, vertex and texture strokes, undo, redo, persistence passed")
+    return true
+}
+
+type UnitField={ radius:f64=1.0 }
+fn UnitField.distance(self:*UnitField,p:v.Vec3) -> f64 { return p.length()-self.radius }
+
+fn check_geometry() -> bool {
+    var field=UnitField {}
+    let mask=masks.volume(&field,v.vec3(1.0,0.0,0.0),v.vec3(1.0,0.0,0.0),3.0,16)
+    if mask.access<0.99 || mask.thickness<0.65 || mask.thickness>0.68 || mask.wear<0.95 { return false }
+    var mesh=geometry.Mesh.new()
+    defer mesh.destroy()
+    let n=v.vec3(0.0,0.0,1.0)
+    let t=v.vec3(1.0,0.0,0.0)
+    mesh.add(v.vec3(0.0,0.0,0.0),n,t,0.0,0.0)
+    mesh.add(v.vec3(1.0,0.0,0.0),n,t,1.0,0.0)
+    mesh.add(v.vec3(0.0,1.0,0.0),n,t,0.0,1.0)
+    mesh.add(v.vec3(1.0,1.0,0.0),n,t,0.0,0.0)
+    mesh.face(0,1,2); mesh.face(1,3,2)
+    meshopt.generate_tangents(&mesh)
+    if mesh.vertices.len!=6 || meshopt.split_mirrors(&mesh)!=0 || mesh.vertices.ptr[0].tangent[3]*mesh.vertices.ptr[3].tangent[3]>=0.0 { return false }
+    let pool=jobs.Pool.new(&mem.heap,2)
+    defer pool.destroy()
+    var samples=[masks.Mask {};6]
+    if !masks.bake(&mesh,0.35,8,samples[0..6],pool) || samples[0].access<0.99 { return false }
+    var r=render.Renderer {}
+    defer r.destroy()
+    if !r.resize(144,144) || !r.select(render.Backend.Vulkan) { return false }
+    let g=r.gpu
+    if g==null { return false }
+    g.scene_pool=pool
+    let id=g.upload(&mesh)
+    if id==null { return false }
+    let items=mem.alloc_array[material.Instance](&mem.heap,512)
+    defer mem.free_array[material.Instance](&mem.heap,items,512)
+    // Force both layouts on the same tiny, sheared and mirrored draws.
+    let reference=mem.alloc_array[u32](&mem.heap,144*144)
+    defer mem.free_array[u32](&mem.heap,reference,144*144)
+    loop i in 0..64 {
+        items[i]=material.Instance {}
+        items[i].x=[if i%2==0 {0.15 as f32} else { -0.15 as f32},0.02,0.01,((i%8) as f32-3.5)*0.32]
+        items[i].y=[0.0,0.22,0.03,((i/8) as f32-3.5)*0.32]
+        items[i].z=[0.02,0.04,0.4,0.0]
+    }
+    loop pass in 0..2 {
+        r.begin(render.Camera {eye:v.vec3(0.0,0.0,-3.0),focal:0.9},0)
+        g.scene.clear()
+        g.scene.directional(v.vec3(0.2,0.3,1.0).normalize(),v.vec3(1.0,1.0,1.0))
+        g.compact_min=if pass==0 {16384} else {1}
+        if !g.enqueue(id,items[0..64]) { return false }
+        r.finish()
+        if r.failed_gpu || g.visible.len!=1 { return false }
+        var hits=0
+        let frame=r.color.pixels.data_of()
+        loop i in 0..(144*144) {
+            if (frame[i]&0xffffff)!=0 { hits+=1 }
+            if pass==0 { reference[i]=frame[i] } else {
+                loop j in 0..3 {
+                    let shift=(j*8) as u32
+                    let diff=((frame[i]>>shift)&255) as i64-((reference[i]>>shift)&255) as i64
+                    if diff< -1 || diff>1 { return false }
+                }
+            }
+        }
+        if hits<500 { return false }
+    }
+    g.compact_min=16384
+    fmt.println("Compact and prepared normal streams match on mirrored and sheared meshes")
+    var ids=[0 as u64;512]
+    loop i in 0..512 { items[i]=material.Instance {}; items[i].x[3]=i as f32*100.0-0.5; ids[i]=i as u64+1 }
+    g.taa=true
+    loop k in 0..2 {
+        r.begin(render.Camera { eye:v.vec3(0.0,0.25,-2.0) },0)
+        if !g.enqueue(id,items[0..512]) || !g.track(ids[0..512]) { return false }
+        r.finish()
+        if r.failed_gpu || g.rejected!=511 || g.visible.len!=1 || g.history.phase!=k+1 { return false }
+        if k==1 && g.reordered.ptr[511].x[3]!=-0.5 { return false }
+        let first=items[0]; items[0]=items[511]; items[511]=first
+        ids[0]=512; ids[511]=1
+    }
+    ids[0]=0
+    if g.track(ids[0..512]) { return false }
+    ids[0]=1
+    if g.track(ids[0..512]) { return false }
+    ids[0]=512
+    loop k in 0..3 {
+        r.begin(render.Camera { eye:v.vec3(0.0,0.25,-2.0) },0)
+        let size=if k==1 {511} else {512}
+        if !g.enqueue(id,items[0..size]) { return false }
+        if k==0 {
+            let more=[material.Instance {}]
+            if !g.enqueue(id,more[0..1]) { return false }
+            var list=[0 as u64;513]
+            loop i in 0..513 { list[i]=i as u64+1 }
+            if !g.track(list[0..513]) { return false }
+        } else {
+            loop j in 0..size { ids[j]=j as u64+1 }
+            if !g.track(ids[0..size]) { return false }
+        }
+        r.finish()
+        if r.failed_gpu || !g.history.valid || g.history.phase!=3+k { return false }
+        if k==2 && g.reordered.ptr[511].x[0]!=0.0 { return false }
+    }
+    fmt.println("Mirror splits, SDF and mesh masks, 512 parallel bounds and reordered IDs passed")
+    return true
+}
+
+fn run_smoke() -> i64 {
+    if !check_geometry() { return 24 }
+    if !check_workshop() { return 23 }
+    if !check_mixed() { return 19 }
+    if !check_window() { return 20 }
+    if !check_environment() { return 18 }
+    if !check_lighting() { return 17 }
+    fs.mkdir_all("build/openpbr") catch {}
+    var study = OpenPbrStudy.init()
+    defer study.destroy()
+    var r = render.Renderer { samples: 4 }
+    defer r.destroy()
+    if !r.resize(640, 360) || !r.select(render.Backend.Vulkan) {
+        fmt.println("ERROR: Vulkan renderer unavailable for smoke")
+        return 1
+    }
+
+    // 1. Render pristine racing aircraft panel & capture checksum
+    study.specimen = 0
+    study.draw(&r)
+    if r.failed_gpu { return 2 }
+    var sum_before: u64 = 0
+    let px0 = r.color.pixels.data_of()
+    loop i in 0..(640 * 360) { sum_before = sum_before +% (px0[i] as u64) }
+
+    // 2. Wear paint through to brushed aluminium & verify weights + pixels changed!
+    let aff = study.apply_wear_stroke(1, -0.15, 0.05, 0.45)
+    if aff < 10 { fmt.println("ERROR: paint stroke affected too few verts: {}", aff); return 3 }
+    study.draw(&r)
+    var sum_after: u64 = 0
+    let px1 = r.color.pixels.data_of()
+    loop i in 0..(640 * 360) { sum_after = sum_after +% (px1[i] as u64) }
+    if sum_before == sum_after { fmt.println("ERROR: paint stroke did not change rendered image!"); return 4 }
+
+    // 3. Save .opbr + .opbr_paint, close/reopen, reproduce identical weights!
+    var doc = opio.MaterialDoc { name: "RacingPanel", id: "panel_01", surface: oprend.preset_surface(2) }
+    let doc_txt = opio.save_opbr(&mem.heap, &doc)
+    defer mem.heap.free(doc_txt.ptr, doc_txt.len as u64, 1)
+    let _ = fs.write_file("build/openpbr/panel_smoke.opbr", doc_txt) catch { return 5 }
+    let pnt_txt = study.panel_paint.to_text(&mem.heap)
+    defer mem.heap.free(pnt_txt.ptr, pnt_txt.len as u64, 1)
+    let _ = fs.write_file("build/openpbr/panel_smoke.opbr_paint", pnt_txt) catch { return 5 }
+
+    let _ = opio.load_opbr(doc_txt) catch { return 6 }
+    let reloaded_opt = oppnt.PaintLayer.from_text(&mem.heap, pnt_txt)
+    if reloaded_opt == null { return 7 }
+    var reloaded_p = reloaded_opt
+    defer reloaded_p.free()
+    if !reloaded_p.matches_mesh(2001, 1, study.panel_mesh.vertices.len) { return 8 }
+    // Negative control: stale revision MUST be rejected!
+    if reloaded_p.matches_mesh(2001, 999, study.panel_mesh.vertices.len) { return 9 }
+
+    // 4. Undo & Redo check
+    if !study.panel_paint.undo() || !study.panel_paint.redo() { return 10 }
+
+    // 5. Coastal terrain 4-material seam paint + LOD reprojection
+    study.specimen = 1
+    let _ = study.apply_wear_stroke(1, 0.0, 0.0, 0.55)
+    let _ = study.apply_wear_stroke(2, 0.0, 0.35, 0.50)
+    let _ = study.apply_wear_stroke(3, 0.0, -0.35, 0.50)
+    // Verify seam continuity at x == 0 across duplicated left/right chunk vertices!
+    var seam_checks: i64 = 0
+    loop i in 0..study.terrain_hi.vertices.len {
+        let vi = study.terrain_hi.vertices.ptr[i]
+        if m.abs_f64(vi.position[0] as f64) < 1.0e-5 {
+            loop j in (i + 1)..study.terrain_hi.vertices.len {
+                let vj = study.terrain_hi.vertices.ptr[j]
+                if m.abs_f64(vj.position[0] as f64) < 1.0e-5 && m.abs_f64((vi.position[2] - vj.position[2]) as f64) < 1.0e-5 {
+                    let diff = m.abs_f64(study.terrain_paint_hi.weights.ptr[i][1] - study.terrain_paint_hi.weights.ptr[j][1])
+                    if diff > 1.0e-6 { fmt.println("ERROR: terrain seam discontinuity = {}", diff); return 11 }
+                    seam_checks += 1
+                }
+            }
+        }
+    }
+    let matched_lod = study.reproject_terrain_lod()
+    if matched_lod < study.terrain_lo.vertices.len / 2 { fmt.println("ERROR: LOD reprojection matched too few verts"); return 12 }
+    study.low_lod = true
+    study.grazing = true
+    study.draw(&r)
+    if r.failed_gpu { return 13 }
+
+    // 6. Negative control: OpenPBR -> engine adapter loss report must flag unsupported transmission!
+    let glass = oprend.preset_surface(6)
+    let gpu = r.gpu
+    if gpu == null || gpu.textures.len != 4 || gpu.map_sets.len != 2 || gpu.layers.len != 1 { return 15 }
+    if adapter.bind_opaque(gpu,&glass,false) != null { return 16 }
+    let rep = adapter.to_engine_surface(&glass)
+    if !rep.loss.unsupported_transmission || rep.loss.unsupported_count == 0 { return 14 }
+
+    fmt.println("OPENPBR_SMOKE_OK: panel_aff={} seam_pairs={} lod_matched={} gpu_ok=true", aff, seam_checks, matched_lod)
+    return 0
+}
+
+// -----------------------------------------------------------------------------
+// Mode: --compare (Matched CPU Reference vs CPU Approx vs Live Vulkan GPU Parity)
+
+// RGBA16F scene attachment, before exposure, tone mapping and quantization.
+fn radiance(x: u16) -> f64 {
+    let b = x as u32
+    let e = b >> 10
+    if e >= 31 { return 1.0e12 }
+    if e == 0 { return b as f64 / 16777216.0 }
+    return m.f32_from_bits(((e+112)<<23) | ((b&1023)<<13)) as f64
+}
+
+// A flat, front-facing patch isolates BRDF error from the sphere's silhouette
+// and tessellation. Compare paired inputs and require measurable sensitivity.
+fn white_furnace() -> bool {
+    let n=v.vec3(0.0,0.0,1.0)
+    let point=opcol.ShadingPoint.make(v.vec3(0.0,0.0,0.0),n,n,v.vec3(1.0,0.0,0.0),1.0,n)
+    var s=opsurf.Surface.default()
+    s.base_color=opcol.gray(1.0)
+    var peak=0.0
+    loop k in 0..6 {
+        s.base_metalness=(k%2) as f64
+        s.specular_roughness=0.45
+        if k>=2 { s.specular_roughness_anisotropy=0.47 }
+        if k>=4 { s.coat_weight=0.5; s.coat_roughness=0.45 }
+        let p=opbsdf.prepare(&s,point)
+        var sum=0.0
+        loop y in 0..128 {
+            let z=(y as f64+0.5)/128.0
+            let radius=m.sqrt(1.0-z*z)
+            loop x in 0..32 {
+                let angle=(x as f64+0.5)*6.283185307179586/32.0
+                let light=v.vec3(radius*m.cos(angle),radius*m.sin(angle),z)
+                let value=opbsdf.evaluate(&p,light).f_cos
+                if !(value.r>=0.0 && value.g>=0.0 && value.b>=0.0) { return false }
+                sum+=m.max_f64(value.r,m.max_f64(value.g,value.b))
+            }
+        }
+        let rho=sum*(6.283185307179586/4096.0)
+        fmt.println("White furnace {} reflectance {}",k,rho)
+        if !(rho>0.1 && rho<=1.005) { return false }
+        peak=m.max_f64(peak,rho)
+    }
+    return peak>0.75
+}
+
+fn check_lobes() -> bool {
+    var r=render.Renderer { samples:1 }
+    defer r.destroy()
+    if !r.resize(96,96) || !r.select(render.Backend.Vulkan) { return false }
+    let g=r.gpu
+    if g==null { return false }
+    var patch=geometry.Mesh.new()
+    defer patch.destroy()
+    let n=v.vec3(0.0,0.0,-1.0)
+    let t=v.vec3(1.0,0.0,0.0)
+    patch.add(v.vec3(-4.0,-4.0,0.0),n,t,0.0,0.0)
+    patch.add(v.vec3(4.0,-4.0,0.0),n,t,1.0,0.0)
+    patch.add(v.vec3(0.0,4.0,0.0),n,t,0.5,1.0)
+    patch.face(0,2,1)
+    let id=g.upload(&patch)
+    if id==null { return false }
+    g.capture_hdr=true
+    let eye=v.vec3(0.0,0.0,-1.0)
+    var l=v.vec3(-0.42,0.21,-1.0).normalize()
+    let light=v.vec3(1.3,1.9,2.4)
+    var material_in=opsurf.Surface.default()
+    material_in.base_color=opcol.rgb(0.82,0.44,0.27)
+    material_in.specular_roughness=0.41
+    var last=[0.0;27]
+    var worst=0.0
+    var relative=0.0
+    loop k in 0..16 {
+        if k==1 { material_in.base_diffuse_roughness=0.89 }
+        if k==2 { material_in.specular_weight=1.65 }
+        if k==3 { material_in.base_metalness=0.48 }
+        if k==4 { material_in.specular_roughness_anisotropy=0.57 }
+        if k==5 { material_in.coat_weight=0.61; material_in.coat_roughness=0.33 }
+        if k==6 { material_in.coat_color=opcol.rgb(0.97,0.73,0.32) }
+        if k==7 { material_in.coat_darkening=0.13 }
+        if k==8 {
+            let _=material_in.set_vec3(opsurf.P_GEOMETRY_COAT_NORMAL,v.vec3(-0.21,0.06,-1.0).normalize())
+            let _=material_in.set_vec3(opsurf.P_GEOMETRY_COAT_TANGENT,v.vec3(0.0,1.0,0.0))
+            material_in.coat_roughness_anisotropy=0.36
+        }
+        if k==9 { material_in.fuzz_weight=0.42; material_in.fuzz_color=opcol.rgb(0.31,0.71,0.19) }
+        if k==10 { material_in.thin_film_weight=0.67; material_in.thin_film_thickness=0.34 }
+        if k==11 { material_in.emission_luminance=6.5; material_in.emission_color=opcol.rgb(0.35,0.84,0.15) }
+        if k==12 { material_in.geometry_opacity=0.1 }
+        if k==13 {
+            material_in=opsurf.Surface.default()
+            material_in.specular_roughness=0.41
+            material_in.specular_roughness_anisotropy=0.999
+            l=v.vec3(-0.42,-0.007,-1.0).normalize()
+        }
+        if k==14 { material_in.specular_roughness_anisotropy=0.99 }
+        if k==15 { material_in.coat_weight=0.95; material_in.coat_ior=1.0001; material_in.specular_roughness_anisotropy=0.0 }
+        r.begin(render.Camera {eye:eye,focal:0.8},0)
+        g.scene.clear()
+        g.scene.ambient=0.0
+        g.scene.directional(l,light)
+        let b=adapter.bind_opaque(g,&material_in,false)
+        if b==null { return false }
+        if !g.enqueue_bound(id,material.Instance {surface:b.surface},b.key) { return false }
+        r.finish()
+        let raw=g.linear_pixels()
+        if raw==null || r.failed_gpu { return false }
+        var change=0.0
+        loop j in 0..9 {
+            let x=16+32*(j%3)
+            let y=16+32*(j/3)
+            let pos=v.vec3((x as f64-47.5)/76.8,(47.5-y as f64)/76.8,0.0)
+            let sp=opcol.ShadingPoint.make(pos,n,n,t,1.0,eye.sub(pos).normalize())
+            let p=opbsdf.prepare(&material_in,sp)
+            let ref=opbsdf.evaluate(&p,l).f_cos.mul(opcol.rgb(1.3,1.9,2.4)).add(opbsdf.emitted(&p))
+            let expected=[ref.r,ref.g,ref.b]
+            loop c in 0..3 {
+                let actual=radiance(raw[4*(96*y+x)+c])
+                let target=if k==12 { 0.0 } else { expected[c] }
+                let delta_error=m.abs_f64(actual-target)
+                worst=m.max_f64(delta_error,worst)
+                if target>=0.02 { relative=m.max_f64(relative,delta_error/target) }
+                if !(delta_error<=0.0005+0.003*target) {
+                    fmt.println("FAILED material {} point {} channel {} expected {} got {}",k,j,c,target,actual)
+                    return false
+                }
+                change+=m.abs_f64(actual-last[3*j+c])
+                last[3*j+c]=actual
+            }
+        }
+        if change<0.001 { fmt.println("Inactive material input {}",k); return false }
+    }
+    fmt.println("Linear parity: 16 cases x 9 samples x RGB, worst abs={} relative(>=0.02)={}",worst,relative)
+    return true
+}
+
+fn display_channel(x: f64) -> f64 {
+    if x<=0.0 { return 0.0 }
+    return m.pow_f64(x/(1.0+x),1.0/2.2)
+}
+
+fn run_compare() -> i64 {
+    if !white_furnace() || !check_lobes() { return 21 }
+    fs.mkdir_all("build/openpbr") catch {}
+    let w: i64 = 256
+    let h: i64 = 256
+    var r = render.Renderer { samples: 1 }
+    defer r.destroy()
+    if !r.resize(w as i32, h as i32) || !r.select(render.Backend.Vulkan) { return 1 }
+    let g = r.gpu
+    if g == null { return 2 }
+
+    var sp_mesh = geometry.sphere(48, 72)
+    defer sp_mesh.destroy()
+    let sid = g.upload(&sp_mesh)
+    if sid == null { return 3 }
+
+    // Copper-like opaque metallic-dielectric sphere under isolated single directional light!
+    var mat = opsurf.Surface.default()
+    let _ = mat.set_color(opsurf.P_BASE_COLOR, opcol.rgb(0.75, 0.42, 0.28))
+    let _ = mat.set_float(opsurf.P_BASE_METALNESS, 0.5)
+    let _ = mat.set_float(opsurf.P_SPECULAR_ROUGHNESS, 0.35)
+    mat.coat_weight = 0.53
+    mat.coat_color = opcol.rgb(0.81,0.98,0.92)
+    mat.coat_roughness = 0.30
+    mat.coat_roughness_anisotropy = 0.25
+    mat.specular_roughness_anisotropy = 0.45
+    mat.fuzz_weight = 0.24
+    mat.thin_film_weight = 0.33
+    mat.base_diffuse_roughness = 0.46
+    g.capture_hdr = true
+
+    let ldir = v.vec3(-0.55, 0.62, -0.56).normalize()
+    let lrgb = v.vec3(2.4, 2.4, 2.4)
+    let cam_eye = v.vec3(0.0, 0.0, -2.8)
+    let cam = render.Camera { eye: cam_eye, focal: 1.0 }
+
+    r.begin(cam, 0)
+    let lights = r.lights()
+    if lights != null {
+        lights.clear()
+        lights.ambient = 0.0 // Isolate direct lighting!
+        lights.directional(ldir, lrgb)
+    }
+    g.indirect = false
+    g.curve = display.REINHARD
+    g.scene.exposure = 1.0
+    let ad = adapter.bind_opaque(g,&mat,false)
+    if ad == null { return 8 }
+    var inst: [1]material.Instance = [material.Instance { surface: ad.surface }]
+    if !g.enqueue_bound(sid,inst[0],ad.key) { return 23 }
+    r.finish()
+    if r.failed_gpu { return 4 }
+    if !save_framebuffer_png(&r, w, h, "build/openpbr/compare_gpu.png") { return 22 }
+
+    // Render matched CPU Reference & CPU Real-Time Approx with identical camera, light & Reinhard tone map!
+    let cpu_px = mem.alloc_array[u8](&mem.heap, w * h * 4)
+    let diff_px = mem.alloc_array[u8](&mem.heap, w * h * 4)
+    defer mem.free_array[u8](&mem.heap, cpu_px, w * h * 4)
+    defer mem.free_array[u8](&mem.heap, diff_px, w * h * 4)
+
+    let hdr = g.linear_pixels()
+    if hdr == null { return 9 }
+    let gpu_px = r.color.pixels.data_of()
+    var sum_abs_gpu_vs_apx: f64 = 0.0
+    var max_abs_gpu_vs_apx: f64 = 0.0
+    var max_interior_err: f64 = 0.0
+    var worst_ix: i64 = 0
+    var worst_iy: i64 = 0
+    var worst_x: i64 = 0
+    var worst_y: i64 = 0
+    var sum_lin_err: f64 = 0.0
+    var lin_cnt: i64 = 0
+    var sum_abs_ref_vs_apx: f64 = 0.0
+    var lit_pixels: i64 = 0
+    var hist: [256]i64 = [0; 256]
+    let inv_focal: f64 = 0.5 // matches Camera { focal: 1.0 } looking down +Z!
+
+    loop py in 0..h {
+        let ny = 1.0 - 2.0 * (((py as f64) + 0.5) / (h as f64))
+        loop px in 0..w {
+            let nx = 2.0 * (((px as f64) + 0.5) / (w as f64)) - 1.0
+            let rd = v.vec3(nx * inv_focal, ny * inv_focal, 1.0).normalize()
+            let b = cam_eye.dot(rd)
+            let c = cam_eye.dot(cam_eye) - 1.0
+            let disc = b * b - c
+            let idx = (py * w + px) * 4
+            if disc >= 0.0 {
+                let t = -b - m.sqrt(disc)
+                let p = cam_eye.add(rd.scale(t))
+                let n = p.normalize()
+                let tan = v.vec3(-n.z, 0.0, n.x)
+                let sp = opcol.ShadingPoint.make(p, n, n, tan, 1.0, rd.scale(-1.0))
+                let prep = opbsdf.prepare(&mat, sp)
+                let rad_ref = opbsdf.evaluate(&prep, ldir).f_cos.mul(opcol.rgb(2.4, 2.4, 2.4))
+                let rad_apx = opbsdf.eval_realtime_approx(&prep, ldir, opcol.rgb(2.4, 2.4, 2.4))
+
+                // Reinhard display mapping matching display.REINHARD
+                let rr_r = display_channel(rad_ref.r)
+                let rr_g = display_channel(rad_ref.g)
+                let rr_b = display_channel(rad_ref.b)
+                let ra_r = display_channel(rad_apx.r)
+                let ra_g = display_channel(rad_apx.g)
+                let ra_b = display_channel(rad_apx.b)
+
+                cpu_px[idx] = (rr_r * 255.0 + 0.5) as u8
+                cpu_px[idx + 1] = (rr_g * 255.0 + 0.5) as u8
+                cpu_px[idx + 2] = (rr_b * 255.0 + 0.5) as u8
+                cpu_px[idx + 3] = 255
+
+                let gp = gpu_px[py * w + px]
+                let gr = ((gp >> 16) & 255) as f64 / 255.0
+                let gg = ((gp >> 8) & 255) as f64 / 255.0
+                let gb = (gp & 255) as f64 / 255.0
+                let err_ga = (m.abs_f64(gr - ra_r) + m.abs_f64(gg - ra_g) + m.abs_f64(gb - ra_b)) / 3.0
+                let err_ra = (m.abs_f64(rr_r - ra_r) + m.abs_f64(rr_g - ra_g) + m.abs_f64(rr_b - ra_b)) / 3.0
+                if gr > 0.05 || ra_r > 0.05 {
+                    sum_abs_gpu_vs_apx += err_ga
+                    let bin = m.clamp_i64((err_ga * 255.0) as i64, 0, 255)
+                    hist[bin] += 1
+                    if err_ga > max_abs_gpu_vs_apx {
+                        max_abs_gpu_vs_apx = err_ga
+                        worst_x = px; worst_y = py
+                    }
+                    if gr > 0.05 && ra_r > 0.05 && err_ga > max_interior_err {
+                        max_interior_err = err_ga
+                        worst_ix = px; worst_iy = py
+                    }
+                    if disc > 0.025 {
+                        sum_lin_err += m.abs_f64(radiance(hdr[idx]) - rad_ref.r)
+                        sum_lin_err += m.abs_f64(radiance(hdr[idx+1]) - rad_ref.g)
+                        sum_lin_err += m.abs_f64(radiance(hdr[idx+2]) - rad_ref.b)
+                        lin_cnt += 3
+                    }
+                    sum_abs_ref_vs_apx += err_ra
+                    lit_pixels += 1
+                }
+                let amp = opcol.clamp_f64(err_ga * 4.0, 0.0, 1.0)
+                diff_px[idx] = (amp * 255.0) as u8
+                diff_px[idx + 1] = (opcol.clamp_f64((amp - 0.35) * 1.5, 0.0, 1.0) * 255.0) as u8
+                diff_px[idx + 2] = ((1.0 - amp) * 40.0) as u8
+                diff_px[idx + 3] = 255
+            } else {
+                cpu_px[idx] = 0; cpu_px[idx + 1] = 0; cpu_px[idx + 2] = 0; cpu_px[idx + 3] = 255
+                diff_px[idx] = 8; diff_px[idx + 1] = 10; diff_px[idx + 2] = 16; diff_px[idx + 3] = 255
+            }
+        }
+    }
+    if !oprend.write_rgba8_png(&mem.heap, "build/openpbr/compare_cpu_ref.png", cpu_px, w, h) { return 22 }
+    if !oprend.write_rgba8_png(&mem.heap, "build/openpbr/compare_diff_4x.png", diff_px, w, h) { return 22 }
+
+    // Compute median & p95 from histogram
+    var med_err: f64 = -1.0
+    var p95_err: f64 = 0.0
+    var cum: i64 = 0
+    loop bi in 0..256 {
+        cum += hist[bi]
+        if med_err < 0.0 && cum >= lit_pixels / 2 { med_err = (bi as f64) / 255.0 }
+        if p95_err == 0.0 && cum >= (lit_pixels * 95) / 100 { p95_err = (bi as f64) / 255.0 }
+    }
+
+    // Negative control: Swapped ORM channel (Roughness <-> Metalness) MUST visibly fail parity!
+    var orm_ok_bytes: [16]u8 = [255, 50, 230, 255, 255, 50, 230, 255, 255, 50, 230, 255, 255, 50, 230, 255]
+    var orm_bad_bytes: [16]u8 = [255, 230, 50, 255, 255, 230, 50, 255, 255, 230, 50, 255, 255, 230, 50, 255]
+    let p_ok = texture.Pixels { width: 2, height: 2, rgba: orm_ok_bytes[0..16] }
+    let p_bad = texture.Pixels { width: 2, height: 2, rgba: orm_bad_bytes[0..16] }
+    let t_ok = g.upload_texture(&p_ok, false)
+    let t_bad = g.upload_texture(&p_bad, false)
+    if t_ok == null || t_bad == null { return 6 }
+    let m_ok = g.texture_set(texture.Maps { orm: t_ok })
+    let m_bad = g.texture_set(texture.Maps { orm: t_bad })
+    if m_ok == null || m_bad == null { return 6 }
+    var orm_inst: [1]material.Instance = [material.Instance {
+        surface: material.Surface { base_color: [0.85, 0.55, 0.30], base_metalness: 1.0, specular_roughness: 1.0, maps: m_ok },
+    }]
+    r.begin(cam, 0)
+    if lights != null { lights.clear(); lights.ambient = 0.0; lights.directional(ldir, lrgb) }
+    if !g.enqueue(sid, orm_inst[0..1]) { return 23 }
+    r.finish()
+    var sum_orm_ok: u64 = 0
+    loop i in 0..(w * h) { sum_orm_ok = sum_orm_ok +% (r.color.pixels.data_of()[i] as u64) }
+    orm_inst[0].surface.maps = m_bad
+    r.begin(cam, 0)
+    if lights != null { lights.clear(); lights.ambient = 0.0; lights.directional(ldir, lrgb) }
+    if !g.enqueue(sid, orm_inst[0..1]) { return 23 }
+    r.finish()
+    var sum_orm_bad: u64 = 0
+    loop i in 0..(w * h) { sum_orm_bad = sum_orm_bad +% (r.color.pixels.data_of()[i] as u64) }
+    if sum_orm_ok == sum_orm_bad { fmt.println("ERROR: swapped ORM negative control did not diverge!"); return 7 }
+
+    let mean_impl = if lit_pixels > 0 { sum_abs_gpu_vs_apx / (lit_pixels as f64) } else { 1.0 }
+    let mean_lin = if lin_cnt > 0 { sum_lin_err / (lin_cnt as f64) } else { 1.0 }
+    let mean_model = if lit_pixels > 0 { sum_abs_ref_vs_apx / (lit_pixels as f64) } else { 1.0 }
+    if r.failed_gpu || mean_impl>=0.06 || mean_lin>=0.012 || lin_cnt<=30000 || p95_err>0.025 { return 5 }
+    fmt.println("OPENPBR_COMPARE_OK: lit_px={} mean={} median={} p95={} interior_max={}@({},{}) edge_max={}@({},{}) lin_hdr_err={} model_err={} orm_swap_detected=true",
+        lit_pixels, mean_impl, med_err, p95_err, max_interior_err, worst_ix, worst_iy, max_abs_gpu_vs_apx, worst_x, worst_y, mean_lin, mean_model)
+    return 0
+}
+
+// -----------------------------------------------------------------------------
+// Mode: --gallery (Curved Panel Before/After, Terrain Seam+LOD+Grazing, CPU Glass)
+
+fn run_gallery() -> i64 {
+    fs.mkdir_all("build/openpbr/gallery") catch {}
+    var study = OpenPbrStudy.init()
+    defer study.destroy()
+    var r = render.Renderer { samples: 4 }
+    defer r.destroy()
+    if !r.resize(960, 540) || !r.select(render.Backend.Vulkan) { return 1 }
+
+    // 1. Curved Racing Aircraft Panel — Before & After wear-to-aluminium (HUD-free gallery!)
+    study.show_hud = false
+    study.specimen = 0; study.yaw = 0.28; study.grazing = false; study.glossy_coat = true
+    study.draw(&r)
+    if !save_framebuffer_png(&r, 960, 540, "build/openpbr/gallery/panel_before.png") { return 22 }
+    let _ = study.apply_wear_stroke(1, -0.22, 0.12, 0.36)
+    let _ = study.apply_wear_stroke(1,  0.14, -0.10, 0.28)
+    let _ = study.apply_wear_stroke(3,  0.08, 0.0, 0.18)
+    study.draw(&r)
+    if !save_framebuffer_png(&r, 960, 540, "build/openpbr/gallery/panel_after_wear.png") { return 22 }
+    study.grazing = true
+    study.draw(&r)
+    if !save_framebuffer_png(&r, 960, 540, "build/openpbr/gallery/panel_grazing.png") { return 22 }
+
+    // 2. Coastal Terrain Patch — Before, 4-Material Seam Paint, Reprojected Low LOD, Grazing
+    study.specimen = 1; study.yaw = 0.42; study.grazing = false; study.low_lod = false; study.dirty_maps = true
+    study.draw(&r)
+    if !save_framebuffer_png(&r, 960, 540, "build/openpbr/gallery/terrain_before.png") { return 22 }
+    let _ = study.apply_wear_stroke(1, -0.04, 0.05, 0.65)
+    let _ = study.apply_wear_stroke(2,  0.06, 0.45, 0.62)
+    let _ = study.apply_wear_stroke(3,  0.00, -0.45, 0.58)
+    study.draw(&r)
+    if !save_framebuffer_png(&r, 960, 540, "build/openpbr/gallery/terrain_after_4layer.png") { return 22 }
+    let _ = study.reproject_terrain_lod()
+    study.low_lod = true
+    study.draw(&r)
+    if !save_framebuffer_png(&r, 960, 540, "build/openpbr/gallery/terrain_lod_low.png") { return 22 }
+    study.low_lod = false; study.grazing = true; study.dirty_maps = true
+    study.draw(&r)
+    if !save_framebuffer_png(&r, 960, 540, "build/openpbr/gallery/terrain_grazing.png") { return 22 }
+
+    // 3. Nontrivial CPU Transparent & Thin-Walled Reference Renders
+    let rig = oprend.StudioRig {}
+    let glass = oprend.preset_surface(6)
+    let px_g = oprend.render_sphere_rgba8(&mem.heap, &glass, rig, 256, 256, false)
+    defer mem.free_array[u8](&mem.heap, px_g, 256 * 256 * 4)
+    if !oprend.write_rgba8_png(&mem.heap, "build/openpbr/gallery/cpu_frosted_glass.png", px_g, 256, 256) { return 22 }
+
+    let leaf = oprend.preset_surface(7)
+    let px_l = oprend.render_sphere_rgba8(&mem.heap, &leaf, rig, 256, 256, false)
+    defer mem.free_array[u8](&mem.heap, px_l, 256 * 256 * 4)
+    if !oprend.write_rgba8_png(&mem.heap, "build/openpbr/gallery/cpu_thin_leaf.png", px_l, 256, 256) { return 22 }
+
+    let views=["build/openpbr/gallery/sweep.png","build/openpbr/gallery/panel_stack.png","build/openpbr/gallery/terrain_stack.png"]
+    study.indirect=true; study.grazing=false; study.yaw=0.24
+    loop i in 0..3 {
+        study.specimen=3+i
+        study.draw(&r)
+        if r.failed_gpu || !save_framebuffer_png(&r,960,540,views[i]) { return 22 }
+    }
+    fmt.println("OPENPBR_GALLERY_OK: wrote 12 PNGs to build/openpbr/gallery/")
+    return 0
+}
+
+// -----------------------------------------------------------------------------
+// Mode: --bench (Vulkan Frame Timing Comparison)
+
+fn report(label: str, data: []i64) {
+    loop i in 1..data.len {
+        let value=data[i]
+        var j=i
+        loop j>0 && data[j-1]>value { data[j]=data[j-1]; j-=1 }
+        data[j]=value
+    }
+    let units=if sstr.eq(label,"Instance rows staged") || sstr.eq(label,"Renderer allocations") {"count"} else {"us"}
+    fmt.println("{} {}  p50={} p95={} p99={}",label,units,data[(data.len-1)/2],data[(95*data.len-1)/100],data[(99*data.len-1)/100])
+}
+
+fn OpenPbrStudy.init_grid(lab:*OpenPbrStudy,trial:str) {
+    if sstr.starts_with(trial,"instances") {
+        let count=if sstr.eq(trial,"instances100") || sstr.contains(trial,"-tiny-") {100} else if sstr.eq(trial,"instances100k") || sstr.contains(trial,"-large-") {100000} else {10000}
+        let items=mem.alloc_array[material.Instance](&mem.heap,count)
+        let side=if count==100 {10} else if count==10000 {100} else {317}
+        let size=(1.3/side as f64) as f32
+        loop j in 0..count {
+            items[j]=material.Instance {}
+            items[j].x=[size,0.0,0.0,((j%side) as f32/side as f32-0.5)*5.0]
+            items[j].y=[0.0,size,0.0,((j/side) as f32/side as f32-0.5)*3.0]
+            items[j].z[2]=size
+            if sstr.contains(trial,"-sparse-") && j%10>=2 {items[j].x[3]+=1000.0}
+            if sstr.contains(trial,"-over-") {items[j].x[3]*=0.18;items[j].y[3]*=0.18;items[j].z[3]=j as f32*0.00003}
+        }
+        lab.grid_count=count; lab.grid_items=items
+    }
+}
+
+fn measure(full:bool,scene:i64,trial:str,stats:bool,visible:bool) -> i64 {
+    var lab=OpenPbrStudy.init()
+    defer lab.destroy()
+    lab.benchmark=true; lab.specimen=scene; lab.temporal=true; lab.indirect=true; lab.show_hud=false
+    lab.trial=trial
+    lab.sectors=sstr.eq(trial,"sectors")
+    lab.glossy_coat=!sstr.eq(trial,"bare")
+    lab.init_grid(trial)
+    defer { let items=lab.grid_items; if items!=null { mem.free_array[material.Instance](&mem.heap,items,lab.grid_count) } }
+    var h=host.Host { game:&lab, config:run.WindowConfig { visible:visible,width:if sstr.eq(trial,"low") {960} else if sstr.eq(trial,"med") {1280} else {1920},height:if sstr.eq(trial,"low") {540} else if sstr.eq(trial,"med") {720} else {1080} } }
+    let app=run.App.new(&mem.heap) catch { return 1 }
+    defer app.free()
+    defer h.renderer.destroy()
+    var cx=run.Context { app:app,flow:run.ControlFlow.Poll,exit:false,close_on_request:true,
+        exit_when_no_windows:true,frame:0,dt:0.016,time:0.0 }
+    // Set device options before opening a visible window too.
+    if !h.renderer.apply(settings.RenderSettings {samples:if sstr.eq(trial,"msaa4") {4} else {1},
+        profile:true,vsync:false,scale:if sstr.eq(trial,"scale75") {75} else {100},
+        post_aa:if sstr.eq(trial,"fxaa") {settings.POST_AA_FXAA} else {settings.POST_AA_NONE}}) { return 14 }
+    h.ready(&cx)
+    if h.failed || !h.renderer.select(render.Backend.Vulkan) { return 2 }
+    let g=h.renderer.gpu
+    if g==null { return 3 }
+    g.profile.enabled=true
+    h.renderer.vsync=sstr.eq(trial,"fifo") || sstr.eq(trial,"empty-fifo")
+    var workers:?*jobs.Pool=null
+    if sstr.ends_with(trial,"-jobs") && sstr.starts_with(trial,"instances") {
+        let pool=jobs.Pool.new(&mem.heap,4)
+        workers=pool; g.scene_pool=pool
+    }
+    defer { let pool=workers; if pool!=null { if g!=null { g.scene_pool=null }; pool.destroy() } }
+    if sstr.eq(trial,"pressure") {
+        var prior:u64=0
+        loop cycle in 0..3 {
+            loop i in 0..24 {
+                if i==4 || i==16 {
+                    let size=if i==4 {480} else {640}
+                    app.set_size(h.id,size,size*9/16)
+                    h.event(&cx,run.Event {window:h.id,mods:0,kind:run.EventKind.Resized(size,size*9/16)})
+                    if !h.renderer.apply(settings.RenderSettings {samples:1,vsync:false,profile:true,scale:if i==4 {75} else {100}}) {return 71}
+                }
+                if i==12 {
+                    let frame=g.timeline.serial
+                    h.event(&cx,run.Event {window:h.id,mods:0,kind:run.EventKind.Minimized(true)})
+                    h.frame(&cx)
+                    if !h.minimized || g.timeline.serial!=frame {return 72}
+                    h.event(&cx,run.Event {window:h.id,mods:0,kind:run.EventKind.Minimized(false)})
+                }
+                if !g.select_view((i%2) as u64) {return 73}
+                g.finish.enabled=(i%4)<2; g.finish.automatic=true; g.finish.grade.bloom=0.25
+                h.dirty=true
+                h.frame(&cx)
+                if h.failed || h.renderer.failed_gpu || h.renderer.gpu==null || !h.native {fmt.println("pressure fail frame={} failed={} gpu={} native={}",i,h.failed,h.renderer.failed_gpu,h.native);return 74}
+            }
+            if !g.complete_stats() || !g.select_view(0) || !h.renderer.trim() || g.retired.len!=0 {return 75}
+            fmt.println("DRAIN {} bytes={} evictions={} views={}",cycle,g.profile.resident_bytes,g.evicted,g.parked.len)
+            if cycle>0 && g.profile.resident_bytes>prior {return 76}
+            prior=g.profile.resident_bytes
+        }
+        if g.evicted<60 || !h.renderer.select(render.Backend.Software) || !h.renderer.select(render.Backend.Vulkan) {return 77}
+        return 0
+    }
+    g.profile.statistics=stats
+    g.hybrid=!sstr.eq(trial,"forward")
+    g.visibility_trial=sstr.eq(trial,"visibility")
+    g.coverage=sstr.eq(trial,"coverage")
+    g.guard_cube=sstr.eq(trial,"guarded")
+    g.adaptive_pcf=sstr.eq(trial,"adaptive")
+    g.penumbra=sstr.eq(trial,"penumbra")
+    g.contact=sstr.eq(trial,"contact")
+    if g.contact {g.hybrid=false}
+    g.specular_filter=sstr.eq(trial,"filtered")
+    g.stable_history=g.specular_filter || sstr.eq(trial,"stable")
+    if sstr.eq(trial,"cascade") {
+        g.shadow_cascades=3;g.shadow_radius=12.0
+        g.shadow_order.camera_fit=true;g.shadow_order.fade=0.12
+    }
+    if sstr.eq(trial,"shadow256") { g.shadow_resolution=256 }
+    g.compute_horizon=sstr.eq(trial,"compute")
+    g.occlusion=!sstr.eq(trial,"gi-only")
+    g.temporal_indirect=sstr.starts_with(trial,"denoise")
+    g.normal_aware=g.temporal_indirect
+    if sstr.eq(trial,"denoise-forward") { g.hybrid=false }
+    if g.compute_horizon && g.light.gather==null { return 11 }
+    g.reference_ao=sstr.eq(trial,"reference")
+    g.interleaved_ao=sstr.eq(trial,"interleaved")
+    g.half_indirect=!full
+    lab.skin.vertex=false; lab.shore.vertex=false
+    var waits=[[0 as i64;120];7]
+    var calls:u64=0; var bytes:u64=0
+    var heap_samples=[0 as i64;120]
+    var uploads=[0 as i64;120]; var scheduling=[0 as i64;120]
+    var allocs:u64=0
+    var faces=[[0 as i64;120];8]
+    var parts=[[0 as i64;120];6]
+    var cpu=[0 as i64;120]
+    var wall=[0 as i64;120]
+    var total=[0 as i64;120]
+    var pre=[0 as i64;120]
+    var forward=[0 as i64;120]
+    var post=[0 as i64;120]
+    var strokes:u64=0; var uploaded:u64=0
+    loop k in 0..144 {
+        if k==24 { allocs=g.profile.allocations; strokes=g.paint_updates; uploaded=g.paint_bytes }
+        let allocations=g.heap.calls
+        if k==24 { calls=allocations; bytes=g.heap.bytes }
+        let n=g.profile.samples
+        let t=time.now_ns()
+        h.dirty=true
+        if scene==3 { lab.yaw=k as f64*0.009 } else if k>0 {
+            let x=400+(105.0*m.sin(k as f64*0.06)) as i64
+            let y=225+(50.0*m.sin(k as f64*0.11)) as i64
+            if k==1 { lab.event(run.Event {window:h.id,mods:0,kind:run.EventKind.MouseDown(run.MouseButton.Left,x,y)},&h.renderer) }
+            lab.event(run.Event {window:h.id,mods:0,kind:run.EventKind.MouseMoved(x,y)},&h.renderer)
+        }
+        if sstr.contains(trial,"-views-") && !h.renderer.select_view((k%2) as u64,h.renderer.color.pixels.width,h.renderer.color.pixels.height) {return 63}
+        h.frame(&cx)
+        if h.failed || h.renderer.failed_gpu || !h.native { return 4 }
+        let us=((time.now_ns()-t)/1000) as i64
+        if k==0 { fmt.println("Cold frame us={}",us) }
+        if k<24 { continue }
+        if g.profile.samples==n { fmt.println("No GPU timestamp results"); return 5 }
+        let i=k-24
+        heap_samples[i]=(g.heap.calls-allocations) as i64
+        uploads[i]=if g.instances.len>0 {g.store.copied} else {0}
+        scheduling[i]=g.profile.parallel_ns/1000
+        waits[0][i]=g.profile.fence_us
+        waits[1][i]=g.profile.acquire_us
+        waits[2][i]=g.profile.record_us
+        waits[3][i]=g.profile.submit_us
+        waits[4][i]=g.profile.present_us
+        waits[5][i]=g.profile.visibility_us
+        waits[6][i]=g.profile.lights_us
+        if stats { loop j in 0..8 { faces[j][i]=g.profile.projections[j] } }
+        parts[0][i]=g.profile.shadow_us
+        parts[1][i]=g.profile.motion_us
+        parts[2][i]=g.profile.radiance_us
+        parts[3][i]=g.profile.hierarchy_us
+        parts[4][i]=g.profile.horizon_us
+        parts[5][i]=g.profile.temporal_us
+        cpu[i]=lab.prepare_us
+        wall[i]=us
+        pre[i]=g.profile.incident_us+g.profile.lights_us
+        forward[i]=g.profile.forward_us
+        post[i]=g.profile.display_us
+        total[i]=pre[i]+forward[i]+post[i]
+    }
+    if g.indexed_packets && !g.remap {return 61}
+    if g.compute_packets && g.indirect_first && !g.compact_active {return 62}
+    fmt.println("Presented specimen {} at {}x{} samples={}, 24 warmup + 120 measured",scene,g.width,g.height,g.samples)
+    fmt.println("Material payload bytes={} shadow enabled={}",g.texture_bytes,g.shadows)
+    if scene>=4 {
+        fmt.println("Paint updates={} region bytes={}",g.paint_updates-strokes,g.paint_bytes-uploaded)
+        if g.paint_updates-strokes<100 { return 6 }
+    }
+    if !g.complete_stats() { return 16 }
+    g.plan.dump()
+    if !h.renderer.export_csv("frames.csv") { return 15 }
+    let prefs=h.renderer.requested
+    fmt.println("COUNTERS vendor={} device={} driver={} textureLimit={} anisotropy={} lodPixels={}",g.cache_key.vendor,g.cache_key.device,g.cache_key.driver,g.texture_limit,g.sampling_layout.anisotropy as u32,g.camera_error as u32)
+    fmt.println("COUNTERS scene={} submitted={} rejected={} lights={} sunLights={} assigned={} dropped={} shadowSize={} cascades={} scale={} requestSamples={} requestVsync={} displayW={} displayH={}",
+        scene,g.instances.len,g.rejected,g.scene.count,g.scene.distant,g.shadow_slots,g.dropped_shadows,g.shadow_resolution,g.shadow_cascades,g.scale,prefs.samples,if h.renderer.vsync {1} else {0},g.display_w,g.display_h)
+    let flags=(if g.shadows {1} else {0}) | (if g.taa {2} else {0}) | (if g.indirect {4} else {0}) | (if g.ssgi {8} else {0}) |
+        (if g.occlusion {16} else {0}) | (if g.adaptive_pcf {32} else {0}) | (if g.half_indirect {64} else {0}) |
+        (if g.bitmask_ao {128} else {0}) | (if g.temporal_indirect {256} else {0}) | (if g.reference_ao {512} else {0}) |
+        (if g.interleaved_ao {1024} else {0}) | (if g.compute_horizon {2048} else {0}) | (if g.hybrid {4096} else {0})
+    fmt.println("COUNTERS effects={} reasons={} actualFlags={} materialRows={} reduced={}",flags,h.renderer.effective.reasons,g.scene.flags,g.layers.len,if g.scale<100 {1} else {0})
+    fmt.println("COUNTERS presentMode={} samples={} width={} height={}",g.mode,g.samples,g.width,g.height)
+    fmt.println("COUNTERS plan={} rebuilds={} history={} filter={}",g.plan.live,g.plan.builds,if g.history.active {1} else {0},if g.half_indirect {2} else {1})
+    fmt.println("Trial {} taa={} indirect={} gi={} lights={} instances={}",trial,g.history.active,g.indirect,g.ssgi,g.scene.count,g.instances.len)
+    let timings=["CPU fence","CPU acquire","CPU record","CPU submit","CPU present","CPU bounds","GPU clusters"]
+    loop j in 0..7 { report(timings[j],waits[j][0..120]) }
+    let p=&g.profile
+    fmt.println("COUNTERS cacheRead={}",g.cache_read)
+    fmt.println("COUNTERS cpuAllocations={} cpuBytes={} cpuPeak={} activeThreads={} parallelNs={} workNs={}",
+        g.heap.calls-calls,g.heap.bytes-bytes,g.heap.peak,p.threads,p.parallel_ns,p.worker_ns)
+    loop j in 0..p.threads {
+        fmt.println("COUNTERS thread{}Groups={} thread{}Ns={}",j,p.tasks[j],j,p.active_ns[j])
+    }
+    report("Parallel visibility",scheduling[0..120])
+    if sstr.eq(trial,"instances-edit") {
+        loop j in 0..120 { if uploads[j]!=64 { return 12 } }
+    }
+    report("Instance rows staged",uploads[0..120])
+    report("Renderer allocations",heap_samples[0..120])
+    fmt.println("COUNTERS workers={} pipelineUs={} workGroups={} masked={} layered={} standard={} coat={} advanced={} unlit={}",
+        p.workers,p.pipeline_us,p.groups,p.families[0],p.families[1],p.families[2],p.families[3],p.families[4],p.families[5])
+    fmt.println("COUNTERS shadowPixels={} partialTiles={} evictions={}",p.shadow_pixels,p.partial_tiles,g.evicted)
+    fmt.println("COUNTERS draws={} switches={} bindings={} triangles={} shadowTriangles={} shadowViews={}",p.draws,p.switches,p.bindings,p.triangles,p.shadow_triangles,p.shadow_views)
+    fmt.println("COUNTERS resident={} targets={} textures={} allocations={} uploadBytes={} uploadUs={}",p.resident_bytes,p.attachment_bytes,g.texture_bytes,p.allocations-allocs,p.upload_bytes,p.upload_us)
+    if p.stats_valid { fmt.println("COUNTERS ia={} vs={} fs={}",p.primitives,p.vertices,p.fragments) }
+    if stats {
+        let labels=["Projection 0","Projection 1","Projection 2","Projection 3","Projection 4","Projection 5","Projection 6","Projection 7"]
+        loop j in 0..8 { report(labels[j],faces[j][0..120]) }
+    }
+    if stats && p.supported && !p.stats_valid { return 7 }
+    report("Draw preparation",cpu[0..120])
+    report("Queued frame",wall[0..120])
+    report("GPU total",total[0..120])
+    fmt.println("Half resolution indirect={} shadow cache hits={}",g.half_indirect,g.shadow_hits)
+    let names=["Shadows","Velocity","Surface source","Depth hierarchy","Horizon AO + GI","TAA"]
+    loop i in 0..6 { report(names[i],parts[i][0..120]) }
+    report("GPU prepasses",pre[0..120])
+    report("GPU forward",forward[0..120])
+    report("GPU resolve/display",post[0..120])
+    return 0
+}
+
+fn run_bench() -> i64 {
+    var study = OpenPbrStudy.init()
+    defer study.destroy()
+    var r = render.Renderer { samples: 4 }
+    defer r.destroy()
+    if !r.resize(1280, 720) || !r.select(render.Backend.Vulkan) { return 1 }
+
+    let labels = ["LayeredSphere", "PaintedRacingPanel", "CoastalTerrain4Layer"]
+    let specs = [2, 0, 1]
+    loop k in 0..3 {
+        study.specimen = specs[k]
+        study.dirty_maps = true
+        // Warmup 3 frames
+        loop w in 0..3 { study.draw(&r) }
+        let N: i64 = 20
+        let t0 = time.now_ns()
+        loop i in 0..N {
+            study.yaw += 0.01
+            study.draw(&r)
+        }
+        if r.failed_gpu { return 2 }
+        let dt_ms = ((time.now_ns() - t0) as f64) / 1.0e6
+        fmt.println("GPU+Readback bench [1280x720 4xMSAA] {}: avg={} ms/frame ({} frames)",
+            labels[k], dt_ms / (N as f64), N)
+    }
+    return 0
+}
+
+fn profile_window(full:bool,scene:i64) -> i64 {
+    return measure(full,scene,"study",false,false)
+}
+
+fn audit_frames(trial:str) -> i64 {
+    var lab=OpenPbrStudy.init()
+    lab.init_grid(trial)
+    defer { let items=lab.grid_items; if items!=null { mem.free_array[material.Instance](&mem.heap,items,lab.grid_count) } }
+    defer lab.destroy()
+    lab.benchmark=true; lab.specimen=3; lab.temporal=true; lab.indirect=true; lab.show_hud=false
+    var r=render.Renderer { samples:1 }
+    defer r.destroy()
+    if !r.resize(1920,1080) || !r.select(render.Backend.Vulkan) { return 1 }
+    let names=["one.raw","two.raw","three.raw"]
+    let gpu=r.gpu
+    if gpu==null { return 4 }
+    let buffers=sstr.starts_with(trial,"instances-pair-color") || sstr.eq(trial,"buffers") || sstr.eq(trial,"compute") || sstr.eq(trial,"reference")
+    gpu.compute_horizon=sstr.eq(trial,"compute")
+    gpu.capture_motion=buffers; gpu.capture_hdr=buffers
+    gpu.visibility_trial=sstr.eq(trial,"visibility")
+    gpu.coverage=sstr.eq(trial,"coverage")
+    gpu.hybrid=!sstr.eq(trial,"forward")
+    // The visible-* pairs check that forward and hybrid compose sky and water alike; forward's
+    // previous-frame GI source would add one frame of GI lag under this rotating camera.
+    gpu.forward_bounce=!sstr.starts_with(trial,"visible-")
+    gpu.temporal_indirect=sstr.eq(trial,"denoise")
+    gpu.stable_history=sstr.eq(trial,"stable") || sstr.eq(trial,"filtered")
+    gpu.specular_filter=sstr.eq(trial,"filtered")
+    gpu.normal_aware=gpu.temporal_indirect
+    gpu.reference_ao=sstr.eq(trial,"reference")
+    gpu.interleaved_ao=sstr.eq(trial,"interleaved")
+    lab.trial=trial
+    loop k in 0..15 {
+        lab.yaw=(k*9) as f64*0.009
+        lab.draw(&r)
+        if r.failed_gpu { return 2 }
+        if gpu.compute_packets && gpu.indirect_first && !gpu.compact_active {return 14}
+        if sstr.contains(trial,"-lit-") && (!gpu.indirect || !gpu.shadows || gpu.shadow_slots==0) {return 15}
+        if gpu.compute_horizon && !gpu.plan.compute {return 13}
+        if k==14 {fmt.println("rejected={} plan={} flags={}",gpu.rejected,gpu.plan.live,gpu.scene.flags)}
+        if k%5==4 {
+            let pixels=r.color.pixels.data_of() as *u8
+            let n=fs.write_file(names[k/5],pixels[0..8294400]) catch { return 3 }
+            if n!=8294400 { return 4 }
+            if buffers {
+                let mv=gpu.motion_pixels()
+                let hdr=gpu.linear_pixels()
+                let raw=gpu.output_pixels()
+                if mv==null || hdr==null || raw==null { return 5 }
+                if sstr.contains(trial,"-lit-") || sstr.eq(trial,"buffers") || sstr.eq(trial,"compute") || sstr.eq(trial,"reference") {
+                    let radiance=["one.hdr16","two.hdr16","three.hdr16"]
+                    let count=fs.write_file(radiance[k/5],(hdr as *u8)[0..16588800]) catch {return 7}
+                    if count!=16588800 {return 8}
+                }
+                var velocity:u64=1; var depth:u64=1; var reject:u64=1; var linear:u64=1; var alpha:u64=1
+                var hits=0; var disoccluded=0
+                loop i in 0..2073600 {
+                    let z=mv[4*i+3]
+                    if z!=0 { hits+=1 }
+                    if z!=0 && mv[4*i+2]==0 { disoccluded+=1 }
+                    velocity=(velocity^((mv as *u32)[2*i] as u64))*%1099511628211
+                    depth=(depth^((mv as *u32)[2*i+1] as u64))*%1099511628211
+                    reject=(reject^(if z!=0 && mv[4*i+2]==0 {1 as u64} else {0 as u64}))*%1099511628211
+                    linear=(linear^(hdr as *u64)[i])*%1099511628211
+                    alpha=(alpha^((raw[i]>>24) as u64))*%1099511628211
+                }
+                if hits==0 || (lab.grid_count>0 && disoccluded==0) { return 6 }
+                fmt.println("BUFFERS frame={} velocity={} depth={} reject={} hdr={} alpha={} hits={} disoccluded={}",k,velocity,depth,reject,linear,alpha,hits,disoccluded)
+            }
+        }
+    }
+    return 0
+}
+fn compare_capture(a:str,b:str) -> i64 {
+    var arena=mem.Arena.new(&mem.heap)
+    defer arena.destroy()
+    let left=fs.read_file(a,&arena) catch { return 1 }
+    let right=fs.read_file(b,&arena) catch { return 1 }
+    if left.len!=8294400 || right.len!=left.len { return 2 }
+    var peak=0; var sum=0; var changed=0; var alpha=0
+    loop i in 0..left.len {
+        let d=left.ptr[i] as i64-right.ptr[i] as i64
+        let error=if d<0 {0-d} else {d}
+        if i%4==3 { alpha+=error }
+        if error>peak { peak=error }
+        if error>0 { changed+=1 }
+        sum+=error
+    }
+    fmt.println("Capture peak={} changed={} mean={} alphaError={}",peak,changed,sum as f64/left.len as f64,alpha)
+    if peak>1 || sum>left.len/50 || alpha>0 { return 3 }
+    return 0
+}
+
+fn deep() -> i64 {
+    var r=render.Renderer {samples:1}
+    defer r.destroy()
+    if !r.resize(960,540)||!r.select(render.Backend.Vulkan) {return 1}
+    let g=r.gpu
+    if g==null{return 2}
+    g.profile.enabled=true
+    var sphere=geometry.sphere(8,12)
+    defer sphere.destroy()
+    let id=g.upload(&sphere)
+    if id==null{return 3}
+    var item=[material.Instance {}]
+    let cam=render.Camera {eye:v.vec3(0.0,0.0,-4.0),focal:1.5}
+    loop k in 0..8 {
+        r.begin(cam,0)
+        g.indirect=k==2 || k==3 || k==6
+        g.shadows=k==2 || k==3
+        g.taa=g.shadows
+        g.ssgi=g.shadows
+        g.occlusion=g.shadows
+        if k==1 {
+            var s=opsurf.Surface.default()
+            var total=0
+            loop i in 0..1024 {if adapter.bind_opaque(g,&s,false)!=null { total+=1 }}
+            if total!=1024 { return 40 }
+            loop i in 0..1024 {
+                let reg=adapter.create(g,&s,false)
+                if reg.status!=adapter.Status.Ready || !g.release_material(reg.bound.key) { return 41 }
+            }
+            if g.catalog.rows.len!=1 { return 42 }
+            fmt.println("identical binds={} transient={} resident={}",total,g.layers.len,g.catalog.rows.len)
+        }
+        if k==6 {
+            var other=[material.Instance {}]
+            other[0].x[3]=10000.0
+            other[0].surface.flags=material.OCEAN
+            if !g.enqueue(id,other[0..1]) { return 9 }
+        }
+        if !g.enqueue(id,item[0..1]) {return 4}
+        r.finish()
+        if r.failed_gpu {return 5}
+        fmt.println("frame {} live={} rejected={} resident={} attachment={} flags={}",k,g.plan.live,g.rejected,g.profile.resident_bytes,g.profile.attachment_bytes,g.scene.flags)
+    }
+    let retained=g.profile.attachment_bytes
+    if !r.trim() || g.profile.attachment_bytes>=retained { return 30 }
+    if !r.export_csv("telemetry.csv") || r.gpu_percentile(50)==null { return 31 }
+    let latest=r.latest()
+    if latest==null || latest.frame!=8 || latest.plan!=g.plan.live || latest.gpu_us<=0 { return 32 }
+    if !r.resize(128,72) { return 6 }
+    r.begin(cam,0)
+    var surface=opsurf.Surface.default()
+    let held=adapter.create(g,&surface,false)
+    if held.status!=adapter.Status.Ready { return 20 }
+    loop i in 0..1024 {
+        surface.coat_weight=(i+1) as f64/1024.0
+        let def=adapter.bind_opaque(g,&surface,false)
+        if def==null { return 21 }
+        var obj=material.Instance {surface:def.surface}
+        obj.x[3]=if i==1023 {0.0} else {2000.0}
+        if !g.enqueue_bound(id,obj,def.key) { return 22 }
+    }
+    r.finish()
+    if r.failed_gpu || g.profile.material_bytes<262144 { return 23 }
+    fmt.println("Material table {} rows, {} bytes",g.catalog.rows.len,g.profile.material_bytes)
+    r.begin(cam,0)
+    if !g.enqueue_bound(id,material.Instance {surface:held.bound.surface},held.bound.key) { return 24 }
+    r.finish()
+    if r.failed_gpu || g.profile.material_bytes!=0 || !g.release_material(held.bound.key) { return 25 }
+    r.begin(cam,0)
+    if g.enqueue_bound(id,material.Instance {},held.bound.key) { return 26 }
+    var data=[255 as u8;64]
+    var pixels=texture.Pixels {width:4,height:4,rgba:data[0..64]}
+    let sampler=sampling.Sampler {}
+    var colored=[128 as u8;64]
+    loop j in 0..16 { colored[4*j+3]=255 }
+    var color=texture.Pixels {width:4,height:4,rgba:colored[0..64]}
+    let painted=g.paint_maps(0,&color,&pixels,&pixels)
+    if painted==null {return 11}
+    g.shadows=true
+    g.shadow_radius=5.0
+    g.shadow_cascades=2
+    loop i in 0..6 {
+        r.begin(cam,0)
+        if i==2 || i==4 {
+            colored[0]=i as u8
+            if g.paint_maps(painted,&color,&pixels,&pixels)==null { return 12 }
+        }
+        if i==0 {
+            var test=opsurf.Surface.default()
+            test.transmission_weight=0.00005
+            let report=adapter.to_engine_surface(&test)
+            if report.loss.unsupported_count==0 || adapter.bind_opaque(g,&test,false)!=null { return 18 }
+            fmt.println("transmission 0.00005 valid={} unsupported={} accepted={}",opsurf.validate(&test).valid,report.loss.unsupported_count,adapter.bind_opaque(g,&test,false)!=null)
+            test=opsurf.Surface.default()
+            test.geometry_opacity=0.61
+            test.specular_weight=2.0
+            let report2=adapter.to_engine_surface(&test)
+            if report2.loss.exact_base || !report2.loss.clamped_weight || !report2.loss.binary_coverage { return 19 }
+            fmt.println("opacity/spec valid={} exact={} approx={} unsupported={} spec={}",opsurf.validate(&test).valid,report2.loss.exact_base,report2.loss.approx_count,report2.loss.unsupported_count,report2.surface.specular_weight)
+        }
+        if !g.enqueue(id,item[0..1]) {return 13}
+        r.finish()
+        if r.failed_gpu { return 14 }
+        if i>0 && g.profile.shadow_pixels!=0 { return 15 }
+        fmt.println("shadow test k={} views={} pixels={} hits={} revision={}",i,g.profile.shadow_views,g.profile.shadow_pixels,g.shadow_hits,g.mesh_revision)
+    }
+    // Replacing a mesh that no caster references must preserve the atlas.
+    let spare=g.upload(&sphere)
+    if spare==null { return 56 }
+    loop k in 0..2 {
+        let replace=if k==0 {spare} else {id}
+        if g.store_mesh(replace,&sphere)==null { return 57 }
+        r.begin(cam,0)
+        if !g.enqueue(id,item[0..1]) { return 58 }
+        r.finish()
+        if r.failed_gpu || (g.profile.shadow_pixels>0)!=(k==1) { return 59 }
+        fmt.println("remesh bound={} pixels={}",k,g.profile.shadow_pixels)
+    }
+    // Now bind that same editable map. RGB-only changes still preserve
+    // coverage. A real cutout invalidates the caster and prior pose.
+    item[0].surface.maps=painted
+    g.taa=true; g.capture_motion=true
+    var previous_tag:u64=0
+    loop k in 0..4 {
+        r.begin(cam,0)
+        if k==1 { colored[0]=199 }
+        if k==2 { colored[3]=0 }
+        if k==1 || k==2 {
+            if g.paint_maps(painted,&color,&pixels,&pixels)==null { return 49 }
+        }
+        if !g.enqueue(id,item[0..1]) { return 50 }
+        r.finish()
+        if r.failed_gpu || g.generations.len!=1 { return 51 }
+        let tag=g.generations.ptr[0]
+        if k>0 && ((g.profile.shadow_pixels>0)!=(k==2) || (tag!=previous_tag)!=(k==2)) { return 52 }
+        if k==2 {
+            let motion=g.motion_pixels()
+            if motion==null { return 53 }
+            var rejected=0
+            loop j in 0..9216 { if motion[4*j+3]!=0 && motion[4*j+2]==0 { rejected+=1 } }
+            if rejected==0 { return 54 }
+        }
+        previous_tag=tag
+    }
+    item[0].surface.maps=0; g.taa=false; g.capture_motion=false
+    g.shadows=false
+    g.texture_limit=g.texture_bytes+84
+    let before=g.meshes.len
+    let revision=g.mesh_revision
+    let limit=g.upload_limit
+    g.begin_uploads()
+    if g.store_mesh(id,&sphere)==null || g.upload(&sphere)==null { return 27 }
+    g.upload_limit=1
+    if g.upload(&sphere)!=null || g.end_uploads() || g.meshes.len!=before || g.mesh_revision!=revision { return 28 }
+    g.upload_limit=limit
+    let faults=[vulkan.UploadFault.Stage,vulkan.UploadFault.Record,vulkan.UploadFault.Submit]
+    loop k in 0..3 {
+        g.begin_uploads()
+        if g.store_mesh(id,&sphere)==null || g.upload(&sphere)==null { return 43 }
+        g.upload_fault=faults[k]
+        if g.end_uploads() || g.meshes.len!=before || g.mesh_revision!=revision { return 44 }
+        r.begin(cam,0)
+        if !g.enqueue(id,item[0..1]) { return 45 }
+        r.finish()
+        if r.failed_gpu { return 46 }
+    }
+    loop i in 0..8 {
+        g.begin_uploads()
+        if g.store_mesh(id,&sphere)==null || !g.end_uploads() { return 29 }
+    }
+    var first_texture:u32=0
+    var first_set:u32=0
+    let max_images=g.textures.len+1
+    let max_sets=g.map_sets.len+1
+    loop k in 0..10001 {
+        r.begin(cam,0)
+        let tid=g.upload_sampled(&pixels,true,sampler)
+        if tid==null {fmt.println("failed tid {} payload={}",k,g.texture_bytes);return 7}
+        _=g.reloadable(tid,1)
+        let mid=g.texture_set(texture.Maps {base:tid})
+        if mid==null {return 8}
+        if k==0 { first_texture=tid; first_set=mid } else {
+            item[0].surface.maps=first_set
+            if g.touch_texture(first_texture) || g.enqueue(id,item[0..1]) || g.texture_set(texture.Maps {base:first_texture})!=null { return 16 }
+        }
+        if g.textures.len>max_images || g.map_sets.len>max_sets { return 17 }
+        item[0].surface.maps=mid
+        if !g.enqueue(id,item[0..1]) {return 9}
+        r.finish()
+        if r.failed_gpu {return 10}
+        if k%2500==0 {
+            // Time only existing-set lookup. Exclude upload, eviction and queue waits.
+            let start=time.now_ns()
+            loop probe in 0..8192 {
+                let found=g.texture_set(texture.Maps {base:tid})
+                if found==null || found!=mid { return 60 }
+            }
+            fmt.println("lookup checkpoint={} ns_per_hit={}",k,(time.now_ns()-start)/8192)
+        }
+        if k%2500==0 {fmt.println("churn {} evicted={} textures={} sets={} heap={} payload={} resident={}",k,g.evicted,g.textures.len,g.map_sets.len,g.heap.live,g.texture_bytes,g.profile.resident_bytes)}
+    }
+    return 0
+}
+
+up fn main() -> i64 {
+    var mode: i64 = 0 // 0=lab, 1=smoke, 2=compare, 3=gallery, 4=bench
+    var argv = env.args(&mem.heap)
+    defer env.free_args(&argv, &mem.heap)
+    loop i in 1..argv.len {
+        let a = argv.ptr[i]
+        if sstr.eq(a,"--deep") {return deep()}
+        if sstr.eq(a,"--soak") || sstr.eq(a,"--endurance") {
+            loop j in 0..2 {
+                let result=soak_device(if sstr.eq(a,"--endurance") {4096} else {256})
+                if result!=0 { fmt.println("Soak failed at {}",result); return result }
+            }
+            return 0
+        }
+        if sstr.eq(a,"--pressure") {return measure(false,3,"pressure",false,false)}
+        if sstr.eq(a,"--rigs") {return rigs(false)}
+        if sstr.eq(a,"--diffuse") {return rigs(true)}
+        if sstr.eq(a,"--diff") && i+2<argv.len { return compare_capture(argv.ptr[i+1],argv.ptr[i+2]) }
+        if sstr.eq(a,"--audit") { return audit_frames(if i+1<argv.len {argv.ptr[i+1]} else {"study"}) }
+        if sstr.eq(a,"--measure") || sstr.eq(a,"--stats") || sstr.eq(a,"--visible") {
+            if i+1>=argv.len { return 9 }
+            let test=argv.ptr[i+1]
+            let scene=if sstr.eq(test,"panel") {4} else if sstr.eq(test,"terrain") {5} else {3}
+            return measure(sstr.eq(test,"full"),scene,test,sstr.eq(a,"--stats"),sstr.eq(a,"--visible"))
+        }
+        if sstr.eq(a, "--smoke")   { mode = 1 }
+        if sstr.eq(a, "--compare") { mode = 2 }
+        if sstr.eq(a, "--gallery") { mode = 3 }
+        if sstr.eq(a, "--profile") { return profile_window(false,3) }
+        if sstr.eq(a, "--full") { return profile_window(true,3) }
+        if sstr.eq(a, "--stroke") { let code=profile_window(false,4); if code!=0 { return code }; return profile_window(false,5) }
+        if sstr.eq(a, "--bench")   { mode = 4 }
+    }
+    if mode == 1 { return run_smoke() }
+    if mode == 2 { return run_compare() }
+    if mode == 3 { return run_gallery() }
+    if mode == 4 { return run_bench() }
+
+    var study = OpenPbrStudy.init()
+    defer study.destroy()
+    study.specimen=4
+    return host.play_options(&study, run.WindowConfig {
+        title: "OpenPBR Material Lab  /  Strata3D", width: 1280, height: 720,
+        min_width: 640, min_height: 360,
+    },"openpbr.graphics",settings.RenderSettings {samples:1,ao:false,gi:false,taa:false})
+}
